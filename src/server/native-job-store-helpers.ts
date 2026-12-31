@@ -32,9 +32,75 @@ export const SnapshotSchema = z.object({
 export type DiskEvent = ReturnType<typeof DiskEventSchema.parse>;
 export type Snapshot = ReturnType<typeof SnapshotSchema.parse>;
 
-const WORKER_PHASE_TRANSITIONS: Readonly<
-  Record<NonNullable<NativeJobRecord['workerSession']>['phase'], readonly NonNullable<NativeJobRecord['workerSession']>['phase'][]>
-> = {
+export type FileHandle = Awaited<ReturnType<typeof open>>;
+
+export interface FileIdentity {
+  dev: number | bigint;
+  ino: number | bigint;
+}
+
+export interface PrivateReadHandle {
+  handle: FileHandle;
+  stat: Stats;
+}
+
+export interface ByteRange {
+  offset: number;
+  length: number;
+}
+
+export interface JobIdempotencyScope {
+  projectId: string;
+  key: string;
+}
+
+export interface BoundarySpan {
+  byteOffset: number;
+  lineByteLength: number;
+}
+
+export interface BoundaryEventExpectation {
+  sequence: number;
+  digest: string;
+}
+
+export interface BoundaryEventReadRequest {
+  handle: FileHandle;
+  span: BoundarySpan;
+  expected: BoundaryEventExpectation;
+  onMismatch: () => Error;
+  onUncommittedTail?: () => Error;
+}
+
+export interface LineagePlanContext {
+  issuePlanId: string;
+  issuePlanVersion: number;
+  issuePlanDigest: string;
+}
+
+export interface LineageVerificationRequest {
+  current: NativeJobRecord | undefined;
+  lineageInput: IdmlInddLineageRecord;
+  currentPlan: LineagePlanContext;
+  nowMs: number;
+  approvalStore?: LocalApprovalStore;
+}
+
+type WorkerSession = NonNullable<NativeJobRecord['workerSession']>;
+type HostChannelSession = NonNullable<NativeJobRecord['hostChannelSession']>;
+type EventUpdateValidator = (prior: NativeJobRecord, event: DiskEvent) => string | null;
+
+interface BoundaryReadWindow {
+  range: ByteRange;
+  prefixBytes: 0 | 1;
+}
+
+const NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
+const TAIL_SCAN_CHUNK_BYTES = 65536;
+const LINEAGE_APPROVAL_MISMATCH_ERROR =
+  'Persisted consumed lineage approval is missing or does not match the job and lineage scope';
+
+const WORKER_PHASE_TRANSITIONS: Readonly<Record<WorkerSession['phase'], readonly WorkerSession['phase'][]>> = {
   starting: ['ready', 'dispatched', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'],
   ready: ['dispatched', 'cancellation-requested', 'worker-exited', 'worker-exited-unexpectedly', 'unknown-outcome', 'reconciliation-required'],
   dispatched: ['cancellation-requested', 'termination-acknowledged', 'worker-exited', 'worker-exited-unexpectedly', 'response-received', 'unknown-outcome', 'reconciliation-required'],
@@ -47,9 +113,7 @@ const WORKER_PHASE_TRANSITIONS: Readonly<
   'reconciliation-required': [],
 };
 
-const HOST_CHANNEL_PHASE_TRANSITIONS: Readonly<
-  Record<NonNullable<NativeJobRecord['hostChannelSession']>['phase'], readonly NonNullable<NativeJobRecord['hostChannelSession']>['phase'][]>
-> = {
+const HOST_CHANNEL_PHASE_TRANSITIONS: Readonly<Record<HostChannelSession['phase'], readonly HostChannelSession['phase'][]>> = {
   'pairing-active': ['request-dispatched', 'revoked', 'expired', 'refused', 'reconciliation-required'],
   'request-dispatched': ['response-received', 'refused', 'unknown-outcome', 'reconciliation-required'],
   'response-received': [],
@@ -60,7 +124,7 @@ const HOST_CHANNEL_PHASE_TRANSITIONS: Readonly<
   'reconciliation-required': [],
 };
 
-const TERMINATION_ACKNOWLEDGED_PHASES: ReadonlySet<NonNullable<NativeJobRecord['workerSession']>['phase']> = new Set([
+const TERMINATION_ACKNOWLEDGED_PHASES: ReadonlySet<WorkerSession['phase']> = new Set([
   'termination-acknowledged',
   'worker-exited',
   'worker-exited-unexpectedly',
@@ -81,16 +145,21 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function idempotencyKey(projectId: string, key: string): string {
-  return `${projectId}\u0000${key}`;
+export function idempotencyKey(scope: JobIdempotencyScope): string {
+  return `${scope.projectId}\u0000${scope.key}`;
 }
 
 export function transitionEventType(state: NativeJobState): 'job-recovered' | 'job-transitioned' {
   return state === 'unknown-outcome' || state === 'reconciliation-required' ? 'job-recovered' : 'job-transitioned';
 }
 
+function hasErrorCode(error: unknown, code: string): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  return 'code' in error && error.code === code;
+}
+
 export function isMissing(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+  return hasErrorCode(error, 'ENOENT');
 }
 
 export async function lstatOptional(filePath: string) {
@@ -107,24 +176,23 @@ export function assertGenesisCheckpoint(checkpoint: Snapshot | undefined, corrup
 export function hasSnapshotByteOffsets(
   checkpoint: Snapshot | undefined,
 ): checkpoint is Snapshot & { journalByteOffset: number; lastLineByteLength: number } {
-  return Boolean(
-    checkpoint &&
-    checkpoint.sequence > 0 &&
-    checkpoint.journalByteOffset !== undefined &&
-    checkpoint.lastLineByteLength !== undefined,
-  );
+  if (!checkpoint || checkpoint.sequence <= 0) return false;
+  return checkpoint.journalByteOffset !== undefined && checkpoint.lastLineByteLength !== undefined;
 }
 
 export function isPrivateDirectoryStat(st: Stats): boolean {
-  return st.isDirectory() && !st.isSymbolicLink() && (st.mode & 0o077) === 0;
+  if (!st.isDirectory() || st.isSymbolicLink()) return false;
+  return (st.mode & 0o077) === 0;
 }
 
 export function matchesEventHeader(event: DiskEvent): boolean {
-  return event.jobId === event.job.jobId && event.jobVersion === event.job.jobVersion && event.state === event.job.state;
+  if (event.jobId !== event.job.jobId) return false;
+  return event.jobVersion === event.job.jobVersion && event.state === event.job.state;
 }
 
 export function isValidNewCreatedJob(prior: NativeJobRecord | undefined, job: NativeJobRecord): boolean {
-  return !prior && job.state === 'queued' && job.jobVersion === 1 && !job.idmlInddLineage;
+  if (prior || job.idmlInddLineage) return false;
+  return job.state === 'queued' && job.jobVersion === 1;
 }
 
 export function lineageMutatedOutsideEvent(prior: NativeJobRecord, event: DiskEvent): boolean {
@@ -132,48 +200,62 @@ export function lineageMutatedOutsideEvent(prior: NativeJobRecord, event: DiskEv
   return canonicalJson(prior.idmlInddLineage ?? null) !== canonicalJson(event.job.idmlInddLineage ?? null);
 }
 
+function validateLineageUpdate(prior: NativeJobRecord, event: DiskEvent): string | null {
+  return isValidLineageAttachmentEvent(prior, event.job.idmlInddLineage)
+    ? null
+    : 'invalid, duplicate or job-unbound IDML-to-INDD lineage event';
+}
+
+function validateWorkerLifecycleUpdate(prior: NativeJobRecord, event: DiskEvent): string | null {
+  const after = event.job.workerSession;
+  if (!after || event.job.state !== prior.state) return 'invalid worker lifecycle event';
+  return isValidWorkerSessionUpdate(prior.workerSession, after) ? null : 'invalid worker lifecycle event';
+}
+
+function validateHostChannelUpdate(prior: NativeJobRecord, event: DiskEvent): string | null {
+  const after = event.job.hostChannelSession;
+  if (!after || event.job.state !== prior.state) return 'invalid host channel session event';
+  return isValidHostChannelSessionUpdate(prior.hostChannelSession, after)
+    ? null
+    : 'invalid host channel session event';
+}
+
+const EVENT_UPDATE_VALIDATORS: Partial<Record<DiskEvent['eventType'], EventUpdateValidator>> = {
+  'idml-indd-lineage': validateLineageUpdate,
+  'worker-lifecycle': validateWorkerLifecycleUpdate,
+  'host-channel-session': validateHostChannelUpdate,
+};
+
 export function findEventUpdateFailure(prior: NativeJobRecord, event: DiskEvent): string | null {
-  if (event.eventType === 'idml-indd-lineage') {
-    return isValidLineageAttachmentEvent(prior, event.job.idmlInddLineage)
-      ? null
-      : 'invalid, duplicate or job-unbound IDML-to-INDD lineage event';
-  }
-  if (event.eventType === 'worker-lifecycle') {
-    const after = event.job.workerSession;
-    return after && event.job.state === prior.state && isValidWorkerSessionUpdate(prior.workerSession, after)
-      ? null
-      : 'invalid worker lifecycle event';
-  }
-  if (event.eventType === 'host-channel-session') {
-    return event.job.state === prior.state && isValidHostChannelSessionUpdate(prior.hostChannelSession, event.job.hostChannelSession!)
-      ? null
-      : 'invalid host channel session event';
-  }
+  const validator = EVENT_UPDATE_VALIDATORS[event.eventType];
+  if (validator) return validator(prior, event);
   return isAllowedNativeJobTransition(prior.state, event.job.state) ? null : 'invalid transition event';
 }
 
 export function isPrivateRegularFile(st: Stats): boolean {
-  return st.isFile() && !st.isSymbolicLink() && st.nlink === 1 && (st.mode & 0o077) === 0;
+  if (!st.isFile() || st.isSymbolicLink()) return false;
+  return st.nlink === 1 && (st.mode & 0o077) === 0;
 }
 
-export function hasSameDevInode(a: { dev: number | bigint; ino: number | bigint }, b: { dev: number | bigint; ino: number | bigint }): boolean {
+export function hasSameDevInode(a: FileIdentity, b: FileIdentity): boolean {
   return Number(a.dev) === Number(b.dev) && Number(a.ino) === Number(b.ino);
+}
+
+function matchesOpenedJournalStat(after: Stats | undefined, opened: Stats): boolean {
+  if (!after) return false;
+  if (!isPrivateRegularFile(after)) return false;
+  if (!hasSameDevInode(after, opened)) return false;
+  return after.size === opened.size;
 }
 
 export async function verifyPostSyncJournalStat(journalPath: string, opened: Stats): Promise<void> {
   const after = await lstatOptional(journalPath);
-  if (!after || !isPrivateRegularFile(after) || !hasSameDevInode(after, opened) || after.size !== opened.size) {
+  if (!matchesOpenedJournalStat(after, opened)) {
     throw new Error('Native job journal changed during recovery synchronization');
   }
 }
 
-export async function verifyNewJobLineageRecord(params: {
-  current: NativeJobRecord | undefined;
-  lineageInput: IdmlInddLineageRecord;
-  currentPlan: { issuePlanId: string; issuePlanVersion: number; issuePlanDigest: string };
-  nowMs: number;
-  approvalStore?: LocalApprovalStore;
-}): Promise<IdmlInddLineageRecord> {
+export async function verifyNewJobLineageRecord(params: LineageVerificationRequest): Promise<IdmlInddLineageRecord> {
   const { current, lineageInput, currentPlan, nowMs, approvalStore } = params;
   if (!current || current.state !== 'succeeded') throw new Error('IDML-to-INDD lineage requires a succeeded native job');
   if (current.idmlInddLineage) throw new Error('IDML-to-INDD lineage is already attached and immutable');
@@ -194,11 +276,10 @@ function assertLineageMatchesJobAndScope(current: NativeJobRecord, lineage: Idml
   if (!matchesJobLineageIdentity(current, lineage)) {
     throw new Error('IDML-to-INDD lineage does not match immutable job identity or approval');
   }
-  const lineageScopeDigest = idmlInddLineageScopeDigest(lineage.scope);
   if (lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(lineage.approval.scope)) {
     throw new Error('IDML-to-INDD lineage approval scope digest mismatch');
   }
-  if (!matchesJobLineageApprovalScope(current, lineage, lineageScopeDigest)) {
+  if (!matchesJobLineageApprovalScope(current, lineage)) {
     throw new Error('IDML-to-INDD lineage approval scope does not match the immutable job and lineage');
   }
 }
@@ -208,104 +289,144 @@ async function assertConsumedLineageApproval(
   lineage: IdmlInddLineageRecord,
   approvalStore?: LocalApprovalStore,
 ): Promise<void> {
-  const verified = approvalStore && current.approvalId && current.operationDigest &&
-    await approvalStore.verifyConsumedLineageApproval({
-      approvalId: lineage.approval.approvalId,
-      actorId: lineage.approval.actorId,
-      approvedAt: lineage.approval.approvedAt,
-      expiresAt: lineage.approval.expiresAt,
-      consumedAt: lineage.approval.consumedAt,
-      scope: lineage.approval.scope,
-    });
-  if (!verified) {
-    throw new Error('Persisted consumed lineage approval is missing or does not match the job and lineage scope');
+  if (!approvalStore) throw new Error(LINEAGE_APPROVAL_MISMATCH_ERROR);
+  if (!current.approvalId || !current.operationDigest) throw new Error(LINEAGE_APPROVAL_MISMATCH_ERROR);
+  const verified = await approvalStore.verifyConsumedLineageApproval({
+    approvalId: lineage.approval.approvalId,
+    actorId: lineage.approval.actorId,
+    approvedAt: lineage.approval.approvedAt,
+    expiresAt: lineage.approval.expiresAt,
+    consumedAt: lineage.approval.consumedAt,
+    scope: lineage.approval.scope,
+  });
+  if (!verified) throw new Error(LINEAGE_APPROVAL_MISMATCH_ERROR);
+}
+
+function assertPrivateRegularBeforeOpen(filePath: string, stat: Stats): void {
+  if (!isPrivateRegularFile(stat)) {
+    throw new Error(`Native job store file is not private and regular: ${path.basename(filePath)}`);
   }
 }
 
-export async function openPrivateReadHandle(filePath: string) {
-  const before = await lstat(filePath);
-  if (!isPrivateRegularFile(before)) {
-    throw new Error(`Native job store file is not private and regular: ${path.basename(filePath)}`);
+async function verifyOpenedReadHandle(
+  filePath: string,
+  before: Stats,
+  handle: FileHandle,
+): Promise<PrivateReadHandle> {
+  const after = await handle.stat();
+  if (!isPrivateRegularFile(after) || !hasSameDevInode(before, after)) {
+    throw new Error(`Native job store file changed during read: ${path.basename(filePath)}`);
   }
-  const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  return { handle, stat: after };
+}
+
+export async function openPrivateReadHandle(filePath: string): Promise<PrivateReadHandle> {
+  const before = await lstat(filePath);
+  assertPrivateRegularBeforeOpen(filePath, before);
+  const handle = await open(filePath, constants.O_RDONLY | NOFOLLOW_FLAG);
   try {
-    const after = await handle.stat();
-    if (!isPrivateRegularFile(after) || !hasSameDevInode(before, after)) {
-      throw new Error(`Native job store file changed during read: ${path.basename(filePath)}`);
-    }
-    return { handle, stat: after };
+    return await verifyOpenedReadHandle(filePath, before, handle);
   } catch (error) {
     await handle.close().catch(() => undefined);
     throw error;
   }
 }
 
-export async function readExact(handle: Awaited<ReturnType<typeof open>>, offset: number, length: number): Promise<Buffer> {
-  if (length === 0) return Buffer.alloc(0);
-  const buffer = Buffer.allocUnsafe(length);
+export async function readExact(handle: FileHandle, range: ByteRange): Promise<Buffer> {
+  if (range.length === 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(range.length);
   let total = 0;
-  while (total < length) {
-    const { bytesRead } = await handle.read(buffer, total, length - total, offset + total);
+  while (total < range.length) {
+    const { bytesRead } = await handle.read(buffer, total, range.length - total, range.offset + total);
     if (bytesRead <= 0) throw new Error('Unexpected EOF while reading native job journal');
     total += bytesRead;
   }
   return buffer;
 }
 
-export async function findCompleteJournalLength(
-  handle: Awaited<ReturnType<typeof open>>,
-  fileSize: number,
-): Promise<{ completeLength: number; tailBytes: Buffer }> {
-  if (fileSize === 0) return { completeLength: 0, tailBytes: Buffer.alloc(0) };
-  const lastByte = await readExact(handle, fileSize - 1, 1);
-  if (lastByte[0] === 0x0a) return { completeLength: fileSize, tailBytes: Buffer.alloc(0) };
-  const chunkSize = 65536;
-  let cursor = fileSize;
+async function findLastNewlineEndOffset(opened: PrivateReadHandle): Promise<number> {
+  let cursor = opened.stat.size;
   while (cursor > 0) {
-    const start = Math.max(0, cursor - chunkSize);
-    const chunk = await readExact(handle, start, cursor - start);
+    const start = Math.max(0, cursor - TAIL_SCAN_CHUNK_BYTES);
+    const chunk = await readExact(opened.handle, { offset: start, length: cursor - start });
     const nl = chunk.lastIndexOf(0x0a);
-    if (nl !== -1) {
-      const completeLength = start + nl + 1;
-      const tailBytes = await readExact(handle, completeLength, fileSize - completeLength);
-      return { completeLength, tailBytes };
-    }
+    if (nl !== -1) return start + nl + 1;
     cursor = start;
   }
-  const tailBytes = await readExact(handle, 0, fileSize);
-  return { completeLength: 0, tailBytes };
+  return 0;
 }
 
-export async function readAndVerifyBoundaryEvent(
-  handle: Awaited<ReturnType<typeof open>>,
-  byteOffset: number,
-  lineByteLength: number,
-  expectedSequence: number,
-  expectedDigest: string,
-  onMismatch: () => Error,
-  onUncommittedTail?: () => Error,
-): Promise<DiskEvent> {
-  if (lineByteLength <= 0 || lineByteLength > byteOffset) throw onMismatch();
-  const lineStart = byteOffset - lineByteLength;
-  const readStart = lineStart > 0 ? lineStart - 1 : 0;
-  const readLen = lineByteLength + (lineStart > 0 ? 1 : 0);
-  const slice = await readExact(handle, readStart, readLen);
-  if (slice.at(-1) !== 0x0a) throw (onUncommittedTail ?? onMismatch)();
-  if (lineStart > 0 && slice[0] !== 0x0a) throw onMismatch();
-  const lineBytes = slice.subarray(lineStart > 0 ? 1 : 0, slice.length - 1);
-  let event: DiskEvent;
+export async function findCompleteJournalLength(
+  opened: PrivateReadHandle,
+): Promise<{ completeLength: number; tailBytes: Buffer }> {
+  const fileSize = opened.stat.size;
+  if (fileSize === 0) return { completeLength: 0, tailBytes: Buffer.alloc(0) };
+  const lastByte = await readExact(opened.handle, { offset: fileSize - 1, length: 1 });
+  if (lastByte[0] === 0x0a) return { completeLength: fileSize, tailBytes: Buffer.alloc(0) };
+  const completeLength = await findLastNewlineEndOffset(opened);
+  const tailBytes = await readExact(opened.handle, {
+    offset: completeLength,
+    length: fileSize - completeLength,
+  });
+  return { completeLength, tailBytes };
+}
+
+function computeBoundaryReadWindow(span: BoundarySpan, onMismatch: () => Error): BoundaryReadWindow {
+  if (span.lineByteLength <= 0 || span.lineByteLength > span.byteOffset) {
+    throw onMismatch();
+  }
+  const lineStart = span.byteOffset - span.lineByteLength;
+  const prefixBytes: 0 | 1 = lineStart > 0 ? 1 : 0;
+  return {
+    prefixBytes,
+    range: { offset: lineStart - prefixBytes, length: span.lineByteLength + prefixBytes },
+  };
+}
+
+function extractBoundaryLineBytes(
+  slice: Buffer,
+  window: BoundaryReadWindow,
+  request: BoundaryEventReadRequest,
+): Buffer {
+  if (slice.at(-1) !== 0x0a) {
+    const makeError = request.onUncommittedTail ?? request.onMismatch;
+    throw makeError();
+  }
+  if (window.prefixBytes === 1 && slice[0] !== 0x0a) {
+    throw request.onMismatch();
+  }
+  return slice.subarray(window.prefixBytes, slice.length - 1);
+}
+
+function parseBoundaryEvent(lineBytes: Buffer, onMismatch: () => Error): DiskEvent {
   try {
-    event = DiskEventSchema.parse(JSON.parse(lineBytes.toString('utf8')));
+    return DiskEventSchema.parse(JSON.parse(lineBytes.toString('utf8')));
   } catch {
     throw onMismatch();
   }
-  if (event.sequence !== expectedSequence || event.digest !== expectedDigest) throw onMismatch();
+}
+
+function assertBoundaryEventMatches(
+  event: DiskEvent,
+  expected: BoundaryEventExpectation,
+  onMismatch: () => Error,
+): void {
+  if (event.sequence !== expected.sequence) throw onMismatch();
+  if (event.digest !== expected.digest) throw onMismatch();
   const { digest, ...body } = event;
   if (hash(canonicalJson(body)) !== digest) throw onMismatch();
+}
+
+export async function readAndVerifyBoundaryEvent(request: BoundaryEventReadRequest): Promise<DiskEvent> {
+  const window = computeBoundaryReadWindow(request.span, request.onMismatch);
+  const slice = await readExact(request.handle, window.range);
+  const lineBytes = extractBoundaryLineBytes(slice, window, request);
+  const event = parseBoundaryEvent(lineBytes, request.onMismatch);
+  assertBoundaryEventMatches(event, request.expected, request.onMismatch);
   return event;
 }
 
-export async function openPrivateReadHandleOptional(filePath: string) {
+export async function openPrivateReadHandleOptional(filePath: string): Promise<PrivateReadHandle | null> {
   try { return await openPrivateReadHandle(filePath); }
   catch (error) {
     if (isMissing(error)) return null;
@@ -329,40 +450,46 @@ export async function readPrivateFileOptional(filePath: string): Promise<Buffer 
 }
 
 function matchesJobLineageIdentity(job: NativeJobRecord, lineage: IdmlInddLineageRecord): boolean {
-  return lineage.jobId === job.jobId &&
-    lineage.scope.projectId === job.projectId &&
-    lineage.scope.sourceArtifactId === job.sourceArtifactId &&
-    lineage.scope.sourceSha256 === job.sourceSha256 &&
-    lineage.scope.issuePlanId === job.issuePlanId &&
-    lineage.scope.issuePlanVersion === job.issuePlanVersion &&
-    lineage.scope.operationDigest === job.operationDigest &&
-    lineage.approval.approvalId === job.approvalId;
+  const checks: readonly [unknown, unknown][] = [
+    [lineage.jobId, job.jobId],
+    [lineage.scope.projectId, job.projectId],
+    [lineage.scope.sourceArtifactId, job.sourceArtifactId],
+    [lineage.scope.sourceSha256, job.sourceSha256],
+    [lineage.scope.issuePlanId, job.issuePlanId],
+    [lineage.scope.issuePlanVersion, job.issuePlanVersion],
+    [lineage.scope.operationDigest, job.operationDigest],
+    [lineage.approval.approvalId, job.approvalId],
+  ];
+  return checks.every(([actual, expected]) => actual === expected);
 }
 
-function matchesJobLineageApprovalScope(
-  job: NativeJobRecord,
-  lineage: IdmlInddLineageRecord,
-  lineageScopeDigest: string,
-): boolean {
+function matchesJobLineageApprovalScope(job: NativeJobRecord, lineage: IdmlInddLineageRecord): boolean {
+  const lineageScopeDigest = idmlInddLineageScopeDigest(lineage.scope);
   const approvalScope = lineage.approval.scope;
-  return approvalScope.projectId === job.projectId &&
-    approvalScope.documentId === job.documentId &&
-    approvalScope.sourceSha256 === job.sourceSha256 &&
-    approvalScope.operationDigest === job.operationDigest &&
-    approvalScope.planId === job.issuePlanId &&
-    approvalScope.planVersion === job.issuePlanVersion &&
-    approvalScope.idmlInddLineageScopeDigest === lineageScopeDigest &&
-    lineage.approval.scopeDigest === lineageScopeDigest;
+  const checks: readonly [unknown, unknown][] = [
+    [approvalScope.projectId, job.projectId],
+    [approvalScope.documentId, job.documentId],
+    [approvalScope.sourceSha256, job.sourceSha256],
+    [approvalScope.operationDigest, job.operationDigest],
+    [approvalScope.planId, job.issuePlanId],
+    [approvalScope.planVersion, job.issuePlanVersion],
+    [approvalScope.idmlInddLineageScopeDigest, lineageScopeDigest],
+    [lineage.approval.scopeDigest, lineageScopeDigest],
+  ];
+  return checks.every(([actual, expected]) => actual === expected);
 }
 
 function isValidLineageAttachmentEvent(
   prior: NativeJobRecord,
   lineage: NativeJobRecord['idmlInddLineage'],
 ): boolean {
-  if (prior.state !== 'succeeded' || prior.idmlInddLineage || !lineage) return false;
+  if (prior.state !== 'succeeded') return false;
+  if (prior.idmlInddLineage || !lineage) return false;
   if (!matchesJobLineageIdentity(prior, lineage)) return false;
-  if (lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(lineage.approval.scope)) return false;
-  return matchesJobLineageApprovalScope(prior, lineage, idmlInddLineageScopeDigest(lineage.scope));
+  if (lineage.approval.approvalScopeDigest !== idmlInddLineageApprovalScopeDigest(lineage.approval.scope)) {
+    return false;
+  }
+  return matchesJobLineageApprovalScope(prior, lineage);
 }
 
 export function immutableIdentity(job: NativeJobRecord): string {
@@ -394,59 +521,74 @@ function matchesImmutableFields<T extends object>(before: T, after: T, keys: rea
   return keys.every((key) => before[key] === after[key]);
 }
 
-function isValidWorkerTerminationState(after: NonNullable<NativeJobRecord['workerSession']>): boolean {
+function isValidWorkerTerminationState(after: WorkerSession): boolean {
   const hasExitEvidence = after.exitCode != null || after.exitSignal !== undefined;
-  if (after.phase === 'termination-acknowledged') return after.terminationAcknowledged === true && hasExitEvidence;
-  return after.terminationAcknowledged !== true || (hasExitEvidence && TERMINATION_ACKNOWLEDGED_PHASES.has(after.phase));
+  if (after.phase === 'termination-acknowledged') {
+    return after.terminationAcknowledged === true && hasExitEvidence;
+  }
+  if (after.terminationAcknowledged !== true) return true;
+  return hasExitEvidence && TERMINATION_ACKNOWLEDGED_PHASES.has(after.phase);
 }
 
-function preservesMonotonicWorkerFields(
-  before: NonNullable<NativeJobRecord['workerSession']>,
-  after: NonNullable<NativeJobRecord['workerSession']>,
-): boolean {
-  const optOk = WORKER_MONOTONIC_OPT_KEYS.every((k) => !before[k] || before[k] === after[k]);
-  const defOk = WORKER_MONOTONIC_DEF_KEYS.every((k) => before[k] === undefined || before[k] === after[k]);
-  const ackOk = before.terminationAcknowledged !== true || after.terminationAcknowledged === true;
-  return optOk && defOk && ackOk;
+function preservesMonotonicWorkerFields(before: WorkerSession, after: WorkerSession): boolean {
+  if (!WORKER_MONOTONIC_OPT_KEYS.every((k) => !before[k] || before[k] === after[k])) return false;
+  if (!WORKER_MONOTONIC_DEF_KEYS.every((k) => before[k] === undefined || before[k] === after[k])) return false;
+  return before.terminationAcknowledged !== true || after.terminationAcknowledged === true;
+}
+
+function isValidInitialWorkerSession(after: WorkerSession): boolean {
+  if (after.phase !== 'starting') return false;
+  if (after.terminationAcknowledged === true) return false;
+  return after.exitCode === undefined && after.responseDigest === undefined;
+}
+
+function isValidWorkerSessionTransition(before: WorkerSession, after: WorkerSession): boolean {
+  if (!matchesImmutableFields(before, after, WORKER_IMMUTABLE_KEYS)) return false;
+  if (!preservesMonotonicWorkerFields(before, after)) return false;
+  return WORKER_PHASE_TRANSITIONS[before.phase].includes(after.phase);
 }
 
 export function isValidWorkerSessionUpdate(
   before: NativeJobRecord['workerSession'],
-  after: NonNullable<NativeJobRecord['workerSession']>,
+  after: WorkerSession,
 ): boolean {
-  if (after.hostContacted !== false || !isValidWorkerTerminationState(after)) return false;
-  if (!before) {
-    return after.phase === 'starting' && after.terminationAcknowledged !== true && after.exitCode === undefined && after.responseDigest === undefined;
-  }
-  return matchesImmutableFields(before, after, WORKER_IMMUTABLE_KEYS) &&
-    preservesMonotonicWorkerFields(before, after) &&
-    WORKER_PHASE_TRANSITIONS[before.phase].includes(after.phase);
+  if (after.hostContacted !== false) return false;
+  if (!isValidWorkerTerminationState(after)) return false;
+  return before ? isValidWorkerSessionTransition(before, after) : isValidInitialWorkerSession(after);
+}
+
+function isValidInitialHostChannelSession(after: HostChannelSession): boolean {
+  return after.phase === 'pairing-active' && after.responseDigest === undefined;
+}
+
+function isValidHostChannelSessionTransition(before: HostChannelSession, after: HostChannelSession): boolean {
+  if (!matchesImmutableFields(before, after, HOST_CHANNEL_IMMUTABLE_KEYS)) return false;
+  if (before.responseDigest !== undefined && before.responseDigest !== after.responseDigest) return false;
+  return HOST_CHANNEL_PHASE_TRANSITIONS[before.phase].includes(after.phase);
 }
 
 export function isValidHostChannelSessionUpdate(
   before: NativeJobRecord['hostChannelSession'],
-  after: NonNullable<NativeJobRecord['hostChannelSession']>,
+  after: HostChannelSession,
 ): boolean {
   if (!after) return false;
   if (after.phase === 'response-received' && after.responseDigest === undefined) return false;
-  if (before === undefined) return after.phase === 'pairing-active' && after.responseDigest === undefined;
-  const responsePreserved = before.responseDigest === undefined || before.responseDigest === after.responseDigest;
-  return matchesImmutableFields(before, after, HOST_CHANNEL_IMMUTABLE_KEYS) &&
-    responsePreserved &&
-    HOST_CHANNEL_PHASE_TRANSITIONS[before.phase].includes(after.phase);
+  return before === undefined
+    ? isValidInitialHostChannelSession(after)
+    : isValidHostChannelSessionTransition(before, after);
 }
 
 export function canonicalJobs(jobs: NativeJobRecord[]): string {
   return JSON.stringify([...jobs].sort((a, b) => a.jobId.localeCompare(b.jobId)));
 }
 
-export async function writeLockOwnerPid(lock: Awaited<ReturnType<typeof acquireWriterLock>>): Promise<void> {
+export async function writeLockOwnerPid(lock: FileHandle): Promise<void> {
   await lock.writeFile(`${process.pid}\n`);
   await lock.sync();
 }
 
 function isMissingProcessError(probeError: unknown): boolean {
-  return typeof probeError === 'object' && probeError !== null && 'code' in probeError && probeError.code === 'ESRCH';
+  return hasErrorCode(probeError, 'ESRCH');
 }
 
 function assertProcessNotRunning(ownerPid: number): void {
@@ -472,8 +614,8 @@ async function clearStaleWriterLock(lockPath: string): Promise<void> {
   await rm(lockPath);
 }
 
-async function openExclusivePrivateLock(lockPath: string) {
-  const handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+async function openExclusivePrivateLock(lockPath: string): Promise<FileHandle> {
+  const handle = await open(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | NOFOLLOW_FLAG, 0o600);
   const stat = await handle.stat();
   if (!isPrivateRegularFile(stat)) {
     await handle.close();
@@ -482,7 +624,7 @@ async function openExclusivePrivateLock(lockPath: string) {
   return handle;
 }
 
-export async function acquireWriterLock(lockPath: string) {
+export async function acquireWriterLock(lockPath: string): Promise<FileHandle> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return await openExclusivePrivateLock(lockPath);
@@ -495,10 +637,10 @@ export async function acquireWriterLock(lockPath: string) {
 }
 
 function isAlreadyExists(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST';
+  return hasErrorCode(error, 'EEXIST');
 }
 
-export async function unlinkOwnedLock(lockPath: string, expected: { dev: number; ino: number }): Promise<void> {
+export async function unlinkOwnedLock(lockPath: string, expected: FileIdentity): Promise<void> {
   try {
     const current = await lstat(lockPath);
     const sameRegularFile = current.isFile() && !current.isSymbolicLink() && hasSameDevInode(current, expected);

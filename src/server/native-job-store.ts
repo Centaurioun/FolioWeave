@@ -167,7 +167,7 @@ export class NativeJobStore {
     opened: Awaited<ReturnType<typeof openPrivateReadHandle>>,
     checkpoint: Snapshot | undefined,
   ): Promise<void> {
-    const { completeLength, tailBytes } = await findCompleteJournalLength(opened.handle, opened.stat.size);
+    const { completeLength, tailBytes } = await findCompleteJournalLength(opened);
     if (tailBytes.length > 0) {
       await this.recoverTornJournalTail(journalPath, completeLength, tailBytes);
     }
@@ -187,18 +187,16 @@ export class NativeJobStore {
     const { journalByteOffset: snapOffset, lastLineByteLength: snapLineLen } = checkpoint;
     if (snapOffset > completeLength) throw this.corrupt('snapshot checkpoint is beyond valid journal history');
     if (snapLineLen <= 0 || snapLineLen > snapOffset) throw this.corrupt('snapshot does not match journal checkpoint');
-    const boundaryEvent = await readAndVerifyBoundaryEvent(
+    const boundaryEvent = await readAndVerifyBoundaryEvent({
       handle,
-      snapOffset,
-      snapLineLen,
-      checkpoint.sequence,
-      checkpoint.lastDigest,
-      () => this.corrupt('snapshot does not match journal checkpoint'),
-    );
+      span: { byteOffset: snapOffset, lineByteLength: snapLineLen },
+      expected: { sequence: checkpoint.sequence, digest: checkpoint.lastDigest },
+      onMismatch: () => this.corrupt('snapshot does not match journal checkpoint'),
+    });
     this.assertSnapshotBoundaryJobMatches(checkpoint, boundaryEvent);
     this.restoreSnapshotProjection(checkpoint, snapOffset, snapLineLen);
     if (completeLength > snapOffset) {
-      const tailRegion = await readExact(handle, snapOffset, completeLength - snapOffset);
+      const tailRegion = await readExact(handle, { offset: snapOffset, length: completeLength - snapOffset });
       this.replayBufferLines(tailRegion, snapOffset);
     }
   }
@@ -223,7 +221,7 @@ export class NativeJobStore {
     completeLength: number,
     checkpoint: Snapshot | undefined,
   ): Promise<void> {
-    const completeBytes = completeLength > 0 ? await readExact(handle, 0, completeLength) : Buffer.alloc(0);
+    const completeBytes = completeLength > 0 ? await readExact(handle, { offset: 0, length: completeLength }) : Buffer.alloc(0);
     this.replayFullJournalWithCheckpoint(completeBytes, checkpoint, false);
   }
 
@@ -358,7 +356,7 @@ export class NativeJobStore {
   }
 
   private resolveIdempotentJob(projectId: string, key: string, requestDigest: string): NativeJobRecord | null {
-    const existingId = this.idempotency.get(idempotencyKey(projectId, key));
+    const existingId = this.idempotency.get(idempotencyKey({ projectId, key }));
     if (!existingId) return null;
     const existing = this.jobs.get(existingId)!;
     if (existing.requestDigest !== requestDigest) throw new IdempotencyConflictError();
@@ -373,7 +371,7 @@ export class NativeJobStore {
 
   async findIdempotent(projectId: string, key: string): Promise<NativeJobRecord | null> {
     this.assertLoaded();
-    const jobId = this.idempotency.get(idempotencyKey(projectId, key));
+    const jobId = this.idempotency.get(idempotencyKey({ projectId, key }));
     return jobId ? this.get(jobId) : null;
   }
 
@@ -547,11 +545,11 @@ export class NativeJobStore {
   }
 
   private async replayAppendedTail(handle: Awaited<ReturnType<typeof open>>, stat: Stats): Promise<void> {
-    const lastByte = await readExact(handle, stat.size - 1, 1);
+    const lastByte = await readExact(handle, { offset: stat.size - 1, length: 1 });
     if (lastByte[0] !== 0x0a) {
       this.poisonAndThrow('Native job journal has an uncommitted tail; writes are blocked');
     }
-    const tailBytes = await readExact(handle, this.journalByteOffset, stat.size - this.journalByteOffset);
+    const tailBytes = await readExact(handle, { offset: this.journalByteOffset, length: stat.size - this.journalByteOffset });
     try {
       this.replayBufferLines(tailBytes, this.journalByteOffset);
     } catch (error) {
@@ -647,14 +645,12 @@ export class NativeJobStore {
       throw new Error('Native job journal content changed after replay');
     }
     if (replayed.sequence > 0) {
-      await readAndVerifyBoundaryEvent(
+      await readAndVerifyBoundaryEvent({
         handle,
-        replayed.size,
-        replayed.lastLineByteLength,
-        replayed.sequence,
-        replayed.lastDigest,
-        () => new Error('Native job journal content changed after replay'),
-      );
+        span: { byteOffset: replayed.size, lineByteLength: replayed.lastLineByteLength },
+        expected: { sequence: replayed.sequence, digest: replayed.lastDigest },
+        onMismatch: () => new Error('Native job journal content changed after replay'),
+      });
     }
     return opened;
   }
@@ -761,7 +757,7 @@ export class NativeJobStore {
     if (!isValidNewCreatedJob(prior, job)) {
       throw this.corrupt('invalid job creation event');
     }
-    if (this.idempotency.has(idempotencyKey(job.projectId, job.idempotencyKey))) {
+    if (this.idempotency.has(idempotencyKey({ projectId: job.projectId, key: job.idempotencyKey }))) {
       throw this.corrupt('duplicate idempotency key in journal');
     }
   }
@@ -780,7 +776,7 @@ export class NativeJobStore {
 
   private installProjection(job: NativeJobRecord): void {
     this.jobs.set(job.jobId, job);
-    this.idempotency.set(idempotencyKey(job.projectId, job.idempotencyKey), job.jobId);
+    this.idempotency.set(idempotencyKey({ projectId: job.projectId, key: job.idempotencyKey }), job.jobId);
   }
 
   private async writeSnapshot(): Promise<void> {
@@ -858,15 +854,13 @@ export class NativeJobStore {
     distinguishUncommittedTail: boolean,
   ): Promise<void> {
     try {
-      await readAndVerifyBoundaryEvent(
+      await readAndVerifyBoundaryEvent({
         handle,
-        this.journalByteOffset,
-        this.lastLineByteLength,
-        this.sequence,
-        this.lastDigest,
-        () => new Error('head mismatch'),
-        distinguishUncommittedTail ? () => new Error('uncommitted tail') : undefined,
-      );
+        span: { byteOffset: this.journalByteOffset, lineByteLength: this.lastLineByteLength },
+        expected: { sequence: this.sequence, digest: this.lastDigest },
+        onMismatch: () => new Error('head mismatch'),
+        onUncommittedTail: distinguishUncommittedTail ? () => new Error('uncommitted tail') : undefined,
+      });
     } catch (error) {
       if (distinguishUncommittedTail && error instanceof Error && error.message === 'uncommitted tail') {
         this.poisonAndThrow('Native job journal has an uncommitted tail; writes are blocked');
@@ -876,7 +870,7 @@ export class NativeJobStore {
   }
 
   private async poisonForUnexpectedGrowth(handle: Awaited<ReturnType<typeof open>>, size: number): Promise<never> {
-    const lastByte = await readExact(handle, size - 1, 1);
+    const lastByte = await readExact(handle, { offset: size - 1, length: 1 });
     if (lastByte[0] !== 0x0a) {
       this.poisonAndThrow('Native job journal has an uncommitted tail; writes are blocked');
     }
