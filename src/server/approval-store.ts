@@ -8,6 +8,7 @@ import {
   releaseWriterLock,
   unlinkLockIfSameInode,
   WriterLockUnsafeError,
+  type PublishedWriterLock,
 } from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
@@ -498,17 +499,17 @@ export class LocalApprovalStore {
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
     assertWriterFenceToken(this.fenceToken);
-    const lockHandle = await this.acquireWriterLock();
+    const lock = await this.acquireWriterLock();
     try {
       this.records = await this.readStore();
       this.loaded = true;
       return await action();
     } finally {
-      await releaseWriterLock(this.lockPath, lockHandle);
+      await releaseWriterLock(this.lockPath, lock);
     }
   }
 
-  private async acquireWriterLock() {
+  private async acquireWriterLock(): Promise<PublishedWriterLock> {
     await mkdir(path.dirname(this.lockPath), { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockTimeoutMs;
     while (true) {
