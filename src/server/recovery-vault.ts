@@ -10,7 +10,7 @@ const receipt = z.object({
   manifestSha256: z.string().regex(/^[a-f0-9]{64}$/),
   fileCount: z.number().int().nonnegative(), totalBytes: z.number().int().nonnegative(),
 }).strict();
-const namePattern = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+const namePattern = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d[.-]\d{3}Z-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const FATAL_RECOVERY_ERROR_CODES = new Set(['ENOSPC', 'EROFS', 'EDQUOT', 'EIO', 'EMFILE']);
 
 type RecoveryReceipt = z.infer<typeof receipt>;
@@ -158,15 +158,28 @@ async function tryRecoverGeneration(
   }
 }
 
-export async function recoverLatest(vault: string, destinationParent: string) {
+export async function recoverLatest(vault: string, destinationParent: string, cursor?: string) {
   await privateDirectory(vault);
   await privateDirectory(destinationParent);
   if (pathsOverlap(vault, destinationParent)) throw new Error('SEPARATE_RECOVERY_PARENT_REQUIRED');
-  const names = (await readdir(vault)).filter(name => namePattern.test(name)).sort().reverse();
+  const names = (await readdir(vault)).filter(name => namePattern.test(name))
+    .sort((a,b) => {
+      // The writer uses ISO milliseconds. Accept earlier hyphen-form names as well.
+      const left = a.slice(0,19) + a.slice(20);
+      const right = b.slice(0,19) + b.slice(20);
+      return left < right ? 1 : left > right ? -1 : a.localeCompare(b);
+    });
+  const snapshot = createHash('sha256').update(JSON.stringify([vault, destinationParent, names])).digest('hex');
+  const offset = cursor === undefined ? 0 : Number(cursor.split('.')[1]);
+  if (cursor !== undefined && (!Number.isSafeInteger(offset) || offset < 12 || offset % 12 !== 0 ||
+      offset >= names.length || cursor !== snapshot + '.' + offset)) throw new Error('RESTART_RECOVERY_SEARCH');
   const skipped: SkippedGeneration[] = [];
-  for (const name of names.slice(0, 12)) {
+  for (const name of names.slice(offset, offset + 12)) {
     const outcome = await tryRecoverGeneration(vault, destinationParent, name, skipped);
-    if (outcome) return outcome;
+    if (outcome) return { ...outcome, previouslySkipped:offset,
+      ...(outcome.verified ? { usedOlderGeneration: offset > 0 || skipped.length > 0 } : {}) };
   }
-  return { verified: false, activated: false, skipped, olderGenerationsRemaining: names.length > skipped.length };
+  const next = offset + skipped.length;
+  return { verified:false, activated:false, skipped, previouslySkipped:offset,
+    olderGenerationsRemaining: names.length > next, nextCursor:names.length > next ? snapshot + '.' + next : null };
 }
