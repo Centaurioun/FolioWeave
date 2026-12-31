@@ -1,3 +1,4 @@
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { accessSync, constants as fsConstants, lstatSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -358,7 +359,8 @@ export async function startStdioMcpServer(
     );
   }
 
-  const proposalsRequested = env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
+  const proposalsRequested = proposalMode === '1';
   if (proposalsRequested && (!hostSession.agentProposalsEnabled || !hostSession.proposalSessionToken)) {
     throw new McpPreflightError(
       'PROPOSAL_SESSION_REQUIRED',
@@ -366,6 +368,12 @@ export async function startStdioMcpServer(
       preflight.source,
     );
   }
+  const automaticProposalsEnabled =
+    proposalMode === undefined &&
+    hostSession.agentProposalsEnabled &&
+    Boolean(hostSession.proposalSessionToken) &&
+    (await localDraftWriterRunning(preflight.canonicalDataDir));
+  const proposalsActive = proposalsRequested || automaticProposalsEnabled;
 
   let ipcChannel: Awaited<ReturnType<typeof connectReadIpc>>;
   try {
@@ -401,7 +409,7 @@ export async function startStdioMcpServer(
     );
     const hostReadToolNames = new Set(hostReadTools.map((tool) => tool.name));
 
-    const writeClient = proposalsRequested && hostSession.proposalSessionToken
+    const writeClient = proposalsActive && hostSession.proposalSessionToken
       ? createLoopbackWriteClient({
           origin: hostSession.loopbackOrigin,
           token: hostSession.proposalSessionToken,

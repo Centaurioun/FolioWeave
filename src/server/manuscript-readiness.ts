@@ -1,3 +1,5 @@
+import { reviewWordTransfer, TransferReviewRequired } from './word-template-transfer.ts';
+import { embeddedObjectLabel, unsupportedBlockLabel } from '../../packages/docx-core/src/index.ts';
 import { createHash } from 'node:crypto';
 import {
   ManuscriptReadinessSchema,
@@ -140,9 +142,22 @@ function hasParagraphRevisions(block: DocxFidelityParagraphBlock): boolean {
   return block.revisions.length > 0 || block.runs.some((run) => run.revision != null);
 }
 
+// Display labels have no authored characters. Require independent compiler
+// evidence and keep the object on hold. Never strip labels from source text.
+function matchesObjectLabel(block: DocxFidelityParagraphBlock, segment: VisibleBlockContext['segment']) {
+  if (!segment || segment.charCount !== 0 || block.text !== '' || block.runs.length) return false;
+  if (block.media.length && segment.text === embeddedObjectLabel) return true;
+  const tag = segment.styleName;
+  return segment.role === 'unsupported' && segment.preservationStatus === 'unsupported' &&
+    !!tag && /^w:bookmark(Start|End)$/.test(tag) && block.unsupportedConstructs.includes(tag) &&
+    segment.unsupportedFormattingFlags.includes(tag) && segment.text === unsupportedBlockLabel(tag);
+}
+
 function recordParagraphIssues(ctx: VisibleBlockContext<DocxFidelityParagraphBlock>): void {
   const { block, segment, position, hasTrackedCoverage, issues } = ctx;
-  if (!segment || block.text !== segment.text) recordIssue(issues, 'paragraph_alignment', position);
+  if (block.text !== segment?.text && !matchesObjectLabel(block, segment)) {
+    recordIssue(issues, 'paragraph_alignment', position);
+  }
   for (const { key, issue } of PARAGRAPH_ARRAY_ISSUES) {
     if (block[key].length) recordIssue(issues, issue, position);
   }
@@ -163,6 +178,17 @@ function inspectVisibleBlock(ctx: VisibleBlockContext): void {
   recordParagraphIssues({ ...ctx, block });
 }
 
+export function isReviewSpacer(block: DocxFidelityBlock) {
+  // A paragraph mark can carry formatting without consuming a source segment.
+  // Retain its original position and loss findings for reviewed spacer placement.
+  const markOnly = block.kind === 'paragraph' && block.text === '' && !block.runs.length &&
+    !block.revisions.length && !block.media.length && !block.noteReferences.length &&
+    !block.hyperlinks.length && !block.fieldReferences.length && block.classification !== 'unsupported' &&
+    block.unsupportedConstructs.every(c => c.startsWith('paragraph-property:') ||
+      c.startsWith('run-property:') || /^unhandled-word-element:w:bookmark(Start|End)$/.test(c));
+  return markOnly || !hasCompiledBlockContent(block);
+}
+
 function inspectCompiledBlocks(params: {
   ir: DocxFidelityIR;
   article: StructuredArticle;
@@ -171,24 +197,42 @@ function inspectCompiledBlocks(params: {
 }): Map<string, number> {
   const { ir, article, hasTrackedCoverage, issues } = params;
   const positions = new Map<string, number>();
+  // The parser emits notes as separate segments. The compiler accounts for them
+  // through ir.notes. Keep the note hold without shifting every subsequent paragraph.
+  const body = article.segments.filter(s => s.role !== 'footnote' && s.role !== 'endnote');
+  if (body.length !== article.segments.length && !hasIrNotes(ir)) recordIssue(issues, 'paragraph_alignment');
   let projected = 0;
   for (const [index, block] of ir.blocks.entries()) {
     const position = index + 1;
     positions.set(block.id, position);
-    if (!hasCompiledBlockContent(block)) {
+    // Extra package text is evidence, not a body segment. Keep it on hold even
+    // when the body is otherwise a character-for-character match.
+    if (block.sourcePart !== 'word/document.xml') {
+      const code = /^word\/header\d*\.xml$/i.test(block.sourcePart) ? 'header_text'
+        : /^word\/footer\d*\.xml$/i.test(block.sourcePart) ? 'footer_text' : 'other_part_text';
+      recordIssue(issues, code, position);
+      continue;
+    }
+    if (block.unsupportedConstructs.some(c => /^(?:[^:]+:)?AlternateContent$/.test(c))) {
+      recordIssue(issues, 'alternate_content', position);
+    }
+    if (block.unsupportedConstructs.some(c => /^(?:unhandled-word-element:)?w:bookmark(Start|End)$/.test(c))) {
+      recordIssue(issues, 'bookmark', position);
+    }
+    if (isReviewSpacer(block)) {
       recordIssue(issues, 'blank_paragraph', position);
       continue;
     }
     inspectVisibleBlock({
       block,
-      segment: article.segments[projected++],
+      segment: body[projected++],
       position,
       hasTrackedCoverage,
       issues,
     });
   }
   if (!projected) recordIssue(issues, 'empty_manuscript');
-  if (projected !== article.segments.length) recordIssue(issues, 'paragraph_alignment');
+  if (projected !== body.length) recordIssue(issues, 'paragraph_alignment');
   return positions;
 }
 
@@ -263,12 +307,21 @@ async function compileAndAssessManuscript(params: {
   bytes: Buffer;
   sourceSha256: string;
   issues: IssueMap;
-}): Promise<{ status: ManuscriptReadiness['status']; sourceBlocks: number | null }> {
+}): Promise<{ status: ManuscriptReadiness['status']; sourceBlocks: number | null; compiled?: CompiledSource }> {
   const { article, bytes, sourceSha256, issues } = params;
-  const { compilation: { ir }, lossReport, coverage } = await compileArticleForComposition({
+  const seen = new Set<string>();
+  for (const [index, segment] of article.segments.entries()) {
+    if (segment.orderIndex !== index || seen.has(segment.sourceBlockId)) {
+      recordIssue(issues, 'identity_mismatch');
+      return { status: 'blocked', sourceBlocks: null };
+    }
+    seen.add(segment.sourceBlockId);
+  }
+  const compiled = await compileArticleForComposition({
     article,
     sourceDocxBytes: bytes,
   });
+  const { compilation: { ir }, lossReport, coverage } = compiled;
   if (lossReport.sourceSha256 !== sourceSha256 || ir.fingerprints.sourceBytesSha256 !== sourceSha256) {
     recordIssue(issues, 'identity_mismatch');
     return { status: 'unavailable', sourceBlocks: null };
@@ -279,7 +332,7 @@ async function compileAndAssessManuscript(params: {
   recordLossReportIssues({ lossReport, ir, positions, issues });
   return {
     status: resolveReadinessStatus(issues, lossReport.overallDisposition),
-    sourceBlocks: ir.blocks.length,
+    sourceBlocks: ir.blocks.length, compiled,
   };
 }
 
@@ -293,12 +346,14 @@ function resolveCompileErrorStatus(error: unknown, issues: IssueMap): Manuscript
 }
 
 // Never expose author text, XML names, paths, compiler exceptions or style values to an agent.
-export async function inspectManuscriptSource(
+type CompiledSource = Awaited<ReturnType<typeof compileArticleForComposition>>;
+
+async function assessSource(
   fileId: string,
   sourceSha256: string,
   article?: StructuredArticle,
   bytes?: Buffer,
-): Promise<ManuscriptReadiness> {
+): Promise<{report: ManuscriptReadiness; compiled?: CompiledSource}> {
   const issues: IssueMap = new Map();
   const articleBlocks = article?.segments.length ?? 0;
   const finish = (status: ManuscriptReadiness['status'], sourceBlocks: number | null = null) =>
@@ -306,17 +361,64 @@ export async function inspectManuscriptSource(
 
   if (!bytes || !article) {
     recordIssue(issues, 'source_unavailable');
-    return finish('unavailable');
+    return {report: finish('unavailable')};
   }
   if (!matchesSourceIdentity({ fileId, sourceSha256, article, bytes })) {
     recordIssue(issues, 'identity_mismatch');
-    return finish('unavailable');
+    return {report: finish('unavailable')};
   }
 
   try {
     const assessed = await compileAndAssessManuscript({ article, bytes, sourceSha256, issues });
-    return finish(assessed.status, assessed.sourceBlocks);
+    return {report: finish(assessed.status, assessed.sourceBlocks), compiled: assessed.compiled};
   } catch (error) {
-    return finish(resolveCompileErrorStatus(error, issues));
+    return {report: finish(resolveCompileErrorStatus(error, issues))};
   }
+}
+
+export async function inspectManuscriptSource(...input: Parameters<typeof assessSource>) {
+  return (await assessSource(...input)).report;
+}
+
+const reviewAction: Record<TransferReviewRequired['reason'] | 'editorial_structure', string> = {
+  section_layout: 'Word bölüm sonlarını, sütunları ve okuma sırasını inceleyin.',
+  text_direction: 'Word’de yazı yönünü, noktalama ve sayıların sırasını inceleyin.',
+  word_structure: 'Şablonun karşılayamadığı Word öğelerini kaynak kopyada inceleyin.',
+  complex_script_format: 'Farklı yazı sistemleri için kalın ve italik ayarlarını inceleyin.',
+  bookmark: 'Yer imlerinin kapsadığı metni ve bağlantılarını inceleyin.',
+  property: 'Paragraf ve karakter biçimlerini kaynak kopyada inceleyin.',
+  loss_accounting: 'Aktarımda korunamayan öğeleri kayıp raporunda inceleyin.',
+  paragraph_identity: 'Kaynakla aktarım arasındaki metin ve paragraf sırası farklarını inceleyin.',
+  editorial_structure: 'Dipnot, tablo ve diğer editoryal öğeler için bulguları inceleyin.',
+};
+
+export async function inspectInboxManuscript(fileId: string, sha: string, article: StructuredArticle, bytes: Buffer, findingOffset = 0) {
+  const { report, compiled } = await assessSource(fileId, sha, article, bytes);
+  const preview = async () => {
+    if (!compiled || report.status === 'unavailable') return { state: 'unavailable' };
+    if (compiled.coverage.requiresReview) {
+      const { findings } = compiled.coverage;
+      const end = findingOffset + 8;
+      return {
+        state: 'held', reason: 'editorial_structure', nextAction: reviewAction.editorial_structure,
+        structure: {
+          total: findings.length,
+          nextOffset: end < findings.length ? end : null,
+          items: findings.slice(findingOffset, end).map(({ kind, part, count, positions }) => ({
+            kind, part, count, firstSourcePositions: positions.slice(0, 5),
+          })),
+        },
+      };
+    }
+    try {
+      const transfer = await reviewWordTransfer(article, bytes, compiled.compilation,
+        compiled.lossReportDigest, null, true);
+      return { state: 'preview-only', spacers: transfer.blankPositions.length,
+        formattingDecisions: transfer.properties.length };
+    } catch (error) {
+      return error instanceof TransferReviewRequired
+        ? { state: 'held', reason: error.reason, nextAction: reviewAction[error.reason] } : { state: 'unavailable' };
+    }
+  };
+  return { ...report, templatePreview: { ...await preview(), approved: false } };
 }

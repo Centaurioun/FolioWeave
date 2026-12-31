@@ -88,11 +88,14 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       storageMode: 'local-durable-projects-sources-and-artifacts',
       deploymentScope: 'loopback-single-user-dev-only',
       localPairingEnabled: localPairing.enabled,
+      automaticLocal: Boolean(app.locals.automaticLocal),
       ...(agentProposalsEnabled ? { agentProposalsEnabled } : {}),
       nativeMutationEnabled: false,
       jobRecoveryDiagnostics: jobStore.getRecoveryDiagnostics(),
       approvalClaimDiagnostics: claimJournal.getRecoveryDiagnostics(),
-      securityNotice:
+      securityNotice: app.locals.automaticLocal
+        ? 'Yerel taslak işlemleri otomatik uygulanır. Yayın kararı editöre aittir.'
+        :
         'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.',
       aiProvider: aiStatus,
       renderers: [

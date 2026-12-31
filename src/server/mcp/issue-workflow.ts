@@ -2,7 +2,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { isIssueCompositionRecordComplete } from '../../../packages/contracts/src/index.ts';
 import { LayoutSelection, ProposalId } from '../../../packages/contracts/src/agent-proposals.ts';
-import { fingerprint, lifetime, pendingProposals } from '../agent-proposal-store.ts';
+import { fingerprint, lifetime, pendingProposals, unresolvedProjectCreations } from '../agent-proposal-store.ts';
 import { reviewIssueSources } from '../issue-source-review.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { proposalReply } from './agent-proposals.ts';
@@ -148,6 +148,14 @@ export function registerIssueWorkflow(server: McpServer, read: () => Promise<Pro
       if (!input.projectId) {
         if (input.planId || input.expectedVersion) return proposalReply('PROJECT_REQUIRED', true);
         const real = repo.listProjects().filter(project => !project.isSampleData);
+        const pending = options.proposals ? await unresolvedProjectCreations(options.root) : [];
+        if (pending.length) {
+          const uncertain = pending.some(item => item.state !== 'pending');
+          const tools = uncertain ? ['get_proposal_status','inspect_proposal_effects'] : ['get_proposal_status'];
+          if (real.length) tools.push('list_project_page');
+          return result(uncertain ? 'reconcile-creation' : 'await-editor', tools,
+            {publications:real.length,pending,automaticRetry:false});
+        }
         return result(real.length ? 'select-publication' : 'create-publication',
           real.length ? ['list_project_page'] : options.proposals ? ['propose_project'] : [],
           { publications: real.length });

@@ -15,7 +15,7 @@ import {
   type ProposalAction,
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
-import { enqueueProposal, fingerprint } from '../agent-proposal-store.ts';
+import { enqueueProposal, fingerprint, localDraftWriterRunning, proposalStatus } from '../agent-proposal-store.ts';
 import { prepareBindings, prepareComposition } from '../agent-layout.ts';
 import { continuationDraft } from '../continuation-draft.ts';
 import { prepareImagePlan } from '../issue-image-plan.ts';
@@ -138,6 +138,7 @@ export interface AgentProposalSessionConfigInput {
   explicitToken?: string;
   readOnly: boolean;
   localPairingEnabled: boolean;
+  automaticLocal?: boolean;
 }
 
 export interface AgentProposalSessionConfig {
@@ -179,16 +180,22 @@ export function isMcpProposalWriteRoute(req: Request): boolean {
   return lowerPath === '/api/mcp/proposals' || lowerPath === '/api/mcp/recipes';
 }
 
-function isAgentProposalsEnvEnabled(readOnly: boolean, localPairingEnabled: boolean): boolean {
+function isAgentProposalsEnvEnabled(
+  readOnly: boolean,
+  localPairingEnabled: boolean,
+  automaticLocal?: boolean,
+): boolean {
   if (readOnly || !localPairingEnabled) return false;
-  return process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
+  return automaticLocal
+    ? process.env.FOLIOWEAVE_AGENT_PROPOSALS !== '0'
+    : process.env.FOLIOWEAVE_AGENT_PROPOSALS === '1';
 }
 
 export function resolveAgentProposalSessionConfig(
   input: AgentProposalSessionConfigInput,
 ): AgentProposalSessionConfig {
   const agentProposalsEnabled = input.explicitEnabled
-    ?? isAgentProposalsEnvEnabled(input.readOnly, input.localPairingEnabled);
+    ?? isAgentProposalsEnvEnabled(input.readOnly, input.localPairingEnabled, input.automaticLocal);
   if (!agentProposalsEnabled) {
     return { agentProposalsEnabled: false, proposalSessionToken: undefined };
   }
@@ -259,6 +266,18 @@ function mapAllowlistedError(
   throw new LoopbackDomainError(allowed.has(code) ? code : fallback, 422);
 }
 
+async function awaitAutomaticDraftReceipt(
+  root: string,
+  initialReceipt: Awaited<ReturnType<typeof enqueueProposal>>,
+) {
+  let receipt = initialReceipt;
+  for (let attempt = 0; attempt < 20 && (receipt.state === 'pending' || receipt.state === 'claimed_or_uncertain'); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    receipt = await proposalStatus(root, receipt.requestId);
+  }
+  return receipt;
+}
+
 async function submitValidatedProposal(
   root: string,
   repo: ProjectRepository,
@@ -267,10 +286,12 @@ async function submitValidatedProposal(
 ) {
   const before = proposalBaseline(repo, action);
   const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-  const receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+  const initialReceipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+  const automatic = initialReceipt.state === 'pending' && await localDraftWriterRunning(root);
+  const receipt = automatic ? await awaitAutomaticDraftReceipt(root, initialReceipt) : initialReceipt;
   return {
     ...receipt,
-    ...(receipt.state === 'pending' ? { requiresPairedEditor: true, expiresInMinutesAtCreation: 15 } : {}),
+    ...(receipt.state === 'pending' ? { requiresPairedEditor: !automatic, expiresInMinutesAtCreation: 15 } : {}),
     ...(draft ? { minPages: draft.minPages, maxPages: draft.maxPages, fit: 'heuristic-unmeasured' } : {}),
   };
 }

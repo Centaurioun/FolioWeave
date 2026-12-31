@@ -44,7 +44,7 @@ export function registerAgentProposalWriteTools(server: McpServer, writeClient: 
 
   server.registerTool('propose_project', {
     title: 'Request a publication project',
-    description: 'Queue a new empty publication for paired editor approval. Pending is not created. Check get_proposal_status before continuing.',
+    description: 'Request a new empty publication. The local automatic writer applies it directly. Manual mode requires editor approval. Pending is not created. Check get_proposal_status before continuing.',
     annotations: proposalHints, inputSchema: ProjectDraft.extend({ requestKey }),
   }, (input) => writeClient.submitProposal('propose_project', input));
 
