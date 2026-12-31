@@ -1,3 +1,4 @@
+import { reconcileEditableRtf } from '../src/server/production/w01-note-review/rtf-readback.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -262,6 +263,9 @@ test('multi-paragraph footnote preserves exact paragraph boundaries, inline emph
   assert.ok('rtf' in out && typeof out.rtf === 'string');
   assert.equal(JSON.stringify(material), before, 'input material must remain immutable');
   assert.ok(out.rtf.startsWith(rtfHeader));
+  assert.equal(out.readback.notes,1);
+  assert.throws(()=>reconcileEditableRtf(material.ir,out.rtf!.replace('paragraf','changed')),/READBACK/);
+  assert.throws(()=>reconcileEditableRtf(material.ir,out.rtf!.replace('Merhaba','Merhaba!')),/READBACK/);
   assert.ok(
     out.rtf.includes(
       `{\\super\\chftn}{\\footnote {\\super\\chftn}${rendered}}`,

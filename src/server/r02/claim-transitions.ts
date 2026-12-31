@@ -27,6 +27,64 @@ export type ClaimReconciliationResolution =
       reason: string;
     };
 
+const IMMUTABLE_CLAIM_FIELDS = [
+  'approvalId',
+  'actorId',
+  'projectId',
+  'idempotencyKey',
+  'requestDigest',
+  'mode',
+  'nativeAuthorityVersion',
+  'bindingDigest',
+  'operationDigest',
+  'resolvedTargetDigest',
+  'sourceArtifactId',
+  'expiresAt',
+] as const;
+
+function hasImmutableIdentityMismatch(
+  prior: ApprovalClaimRecord,
+  event: ApprovalClaimEvent,
+): boolean {
+  for (const field of IMMUTABLE_CLAIM_FIELDS) {
+    if (prior[field] !== event[field]) {
+      return true;
+    }
+  }
+  return prior.jobId !== undefined && event.jobId !== undefined && prior.jobId !== event.jobId;
+}
+
+function buildProjectedClaimRecord(
+  event: ApprovalClaimEvent,
+  prior: ApprovalClaimRecord | undefined,
+): ApprovalClaimRecord {
+  const jobId = event.jobId ?? prior?.jobId;
+  const reason = event.reason ?? prior?.reason;
+  const approvalStorePath = event.approvalStorePath ?? prior?.approvalStorePath;
+  return {
+    claimId: event.claimId,
+    approvalId: event.approvalId,
+    actorId: event.actorId,
+    projectId: event.projectId,
+    idempotencyKey: event.idempotencyKey,
+    requestDigest: event.requestDigest,
+    ...(event.mode !== undefined ? { mode: event.mode } : {}),
+    ...(event.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: event.nativeAuthorityVersion } : {}),
+    bindingDigest: event.bindingDigest,
+    operationDigest: event.operationDigest,
+    resolvedTargetDigest: event.resolvedTargetDigest,
+    sourceArtifactId: event.sourceArtifactId,
+    expiresAt: event.expiresAt,
+    state: event.state,
+    sequence: event.sequence,
+    lastDigest: event.digest,
+    updatedAt: event.occurredAt,
+    ...(jobId !== undefined ? { jobId } : {}),
+    ...(reason !== undefined ? { reason } : {}),
+    ...(approvalStorePath !== undefined ? { approvalStorePath } : {}),
+  };
+}
+
 /**
  * In-memory projection of the hash-chained approval claim journal.
  * Enforces deterministic replay ordering, state transitions, immutable identity,
@@ -83,9 +141,12 @@ export class ClaimJournalProjection {
     return history.map((event) => ({ ...event }));
   }
 
-  applyEvent(event: ApprovalClaimEvent, onCorrupt: (message: string) => Error): void {
-    const prior = this.claims.get(event.claimId);
-    const idem = claimIdempotencyKey(event.projectId, event.idempotencyKey);
+  private validateEventAgainstPrior(
+    prior: ApprovalClaimRecord | undefined,
+    event: ApprovalClaimEvent,
+    idem: string,
+    onCorrupt: (message: string) => Error,
+  ): void {
     if (!prior) {
       if (event.state !== 'claim_pending') {
         throw onCorrupt('new claim must start in claim_pending');
@@ -93,62 +154,37 @@ export class ClaimJournalProjection {
       if (this.claimByIdempotency.has(idem)) {
         throw onCorrupt('duplicate idempotency key in claim journal');
       }
-    } else {
-      if (!isAllowedApprovalClaimTransition(prior.state, event.state)) {
-        throw onCorrupt(`illegal claim transition: ${prior.state} -> ${event.state}`);
-      }
-      if (prior.approvalId !== event.approvalId ||
-          prior.actorId !== event.actorId ||
-          prior.projectId !== event.projectId ||
-          prior.idempotencyKey !== event.idempotencyKey ||
-          prior.requestDigest !== event.requestDigest ||
-          prior.mode !== event.mode ||
-          prior.nativeAuthorityVersion !== event.nativeAuthorityVersion ||
-          prior.bindingDigest !== event.bindingDigest ||
-          prior.operationDigest !== event.operationDigest ||
-          prior.resolvedTargetDigest !== event.resolvedTargetDigest ||
-          prior.sourceArtifactId !== event.sourceArtifactId ||
-          prior.expiresAt !== event.expiresAt ||
-          (prior.jobId !== undefined && event.jobId !== undefined && prior.jobId !== event.jobId)) {
-        throw onCorrupt('immutable claim identity or bindingDigest changed across transition');
-      }
+      return;
     }
-
-    if (event.state === 'approval_consumed' || event.state === 'job_admitted') {
-      const existingOwner = this.consumedApprovalToClaim.get(event.approvalId);
-      if (existingOwner && existingOwner !== event.claimId) {
-        throw onCorrupt('approvalId consumed by multiple claims');
-      }
-      this.consumedApprovalToClaim.set(event.approvalId, event.claimId);
+    if (!isAllowedApprovalClaimTransition(prior.state, event.state)) {
+      throw onCorrupt(`illegal claim transition: ${prior.state} -> ${event.state}`);
     }
+    if (hasImmutableIdentityMismatch(prior, event)) {
+      throw onCorrupt('immutable claim identity or bindingDigest changed across transition');
+    }
+  }
 
-    const updated: ApprovalClaimRecord = {
-      claimId: event.claimId,
-      approvalId: event.approvalId,
-      actorId: event.actorId,
-      projectId: event.projectId,
-      idempotencyKey: event.idempotencyKey,
-      requestDigest: event.requestDigest,
-      ...(event.mode !== undefined ? { mode: event.mode } : {}),
-      ...(event.nativeAuthorityVersion !== undefined ? { nativeAuthorityVersion: event.nativeAuthorityVersion } : {}),
-      bindingDigest: event.bindingDigest,
-      operationDigest: event.operationDigest,
-      resolvedTargetDigest: event.resolvedTargetDigest,
-      sourceArtifactId: event.sourceArtifactId,
-      expiresAt: event.expiresAt,
-      state: event.state,
-      sequence: event.sequence,
-      lastDigest: event.digest,
-      updatedAt: event.occurredAt,
-      ...(event.jobId !== undefined ? { jobId: event.jobId } : prior?.jobId !== undefined ? { jobId: prior.jobId } : {}),
-      ...(event.reason !== undefined ? { reason: event.reason } : prior?.reason !== undefined ? { reason: prior.reason } : {}),
-      ...(event.approvalStorePath !== undefined
-        ? { approvalStorePath: event.approvalStorePath }
-        : prior?.approvalStorePath !== undefined
-          ? { approvalStorePath: prior.approvalStorePath }
-          : {}),
-    };
-    this.claims.set(event.claimId, updated);
+  private recordConsumedApprovalOwnership(
+    event: ApprovalClaimEvent,
+    onCorrupt: (message: string) => Error,
+  ): void {
+    if (event.state !== 'approval_consumed' && event.state !== 'job_admitted') {
+      return;
+    }
+    const existingOwner = this.consumedApprovalToClaim.get(event.approvalId);
+    if (existingOwner && existingOwner !== event.claimId) {
+      throw onCorrupt('approvalId consumed by multiple claims');
+    }
+    this.consumedApprovalToClaim.set(event.approvalId, event.claimId);
+  }
+
+  applyEvent(event: ApprovalClaimEvent, onCorrupt: (message: string) => Error): void {
+    const prior = this.claims.get(event.claimId);
+    const idem = claimIdempotencyKey(event.projectId, event.idempotencyKey);
+    this.validateEventAgainstPrior(prior, event, idem, onCorrupt);
+    this.recordConsumedApprovalOwnership(event, onCorrupt);
+
+    this.claims.set(event.claimId, buildProjectedClaimRecord(event, prior));
     this.claimByIdempotency.set(idem, event.claimId);
     const history = this.claimHistories.get(event.claimId) ?? [];
     history.push(event);
@@ -158,9 +194,20 @@ export class ClaimJournalProjection {
   }
 }
 
+interface ReconcileSingleClaimParams {
+  claim: ApprovalClaimRecord;
+  approvalStorePath?: string;
+  getApproval: (approvalId: string) => Promise<ApprovalRecord | null>;
+  jobStore: NativeJobStore;
+  appendEvent: AppendClaimEventFn;
+  onCorrupt: (message: string) => Error;
+}
+
+type ClaimEventIdentity = ReturnType<typeof buildClaimEventIdentity>;
+
 async function reconcileExistingJobForConsumedClaim(params: {
   claim: ApprovalClaimRecord;
-  identity: ReturnType<typeof buildClaimEventIdentity>;
+  identity: ClaimEventIdentity;
   existingJob: NonNullable<Awaited<ReturnType<NativeJobStore['findIdempotent']>>>;
   conflictMessage: string;
   appendEvent: AppendClaimEventFn;
@@ -186,117 +233,140 @@ async function reconcileExistingJobForConsumedClaim(params: {
   return admitted;
 }
 
-export async function reconcileSingleClaim(params: {
-  claim: ApprovalClaimRecord;
-  approvalStorePath?: string;
-  getApproval: (approvalId: string) => Promise<ApprovalRecord | null>;
-  jobStore: NativeJobStore;
-  appendEvent: AppendClaimEventFn;
-  onCorrupt: (message: string) => Error;
-}): Promise<ApprovalClaimRecord | null> {
-  const { claim, approvalStorePath, getApproval, jobStore, appendEvent, onCorrupt } = params;
-  const identity = buildClaimEventIdentity(claim);
-
-  // INV-R7: Restore-reset boundary invalidates non-terminal pre-restore claims.
-  if (approvalStorePath && claim.approvalStorePath && claim.approvalStorePath !== approvalStorePath) {
-    if (claim.state === 'claim_pending' || claim.state === 'approval_consumed' || claim.state === 'job_admitted') {
-      if (claim.state === 'claim_pending') {
-        return appendEvent({
-          ...identity,
-          state: 'rejected_before_consume',
-          reason: 'RESTORE_AUTHORIZATION_RESET_REQUIRED',
-        });
-      }
-      return appendEvent({
-        ...identity,
-        state: 'reconciled_aborted',
-        ...(claim.jobId ? { jobId: claim.jobId } : {}),
-        reason: 'RESTORE_AUTHORIZATION_RESET_REQUIRED',
-      });
-    }
-    return null;
-  }
-
+async function reconcileRestoreResetMismatch(
+  claim: ApprovalClaimRecord,
+  identity: ClaimEventIdentity,
+  appendEvent: AppendClaimEventFn,
+): Promise<ApprovalClaimRecord | null> {
   if (claim.state === 'claim_pending') {
-    const approval = await getApproval(claim.approvalId);
-    const existingJob = await jobStore.findIdempotent(claim.projectId, claim.idempotencyKey);
-    if (approval?.consumedAt) {
-      // CW-03: consume succeeded before crash; claim never recorded approval_consumed.
-      await appendEvent({
-        ...identity,
-        state: 'approval_consumed',
-      });
-      if (existingJob) {
-        return reconcileExistingJobForConsumedClaim({
-          claim,
-          identity,
-          existingJob,
-          conflictMessage: 'reconciled job identity conflicts with consumed approval claim',
-          appendEvent,
-          onCorrupt,
-        });
-      }
-      return appendEvent({
-        ...identity,
-        state: 'reconciled_aborted',
-        reason: 'crashed-after-consume-before-job-create',
-      });
-    }
-    // CW-02: crashed before approval.consume() persisted.
+    return appendEvent({
+      ...identity,
+      state: 'rejected_before_consume',
+      reason: 'RESTORE_AUTHORIZATION_RESET_REQUIRED',
+    });
+  }
+  if (claim.state === 'approval_consumed' || claim.state === 'job_admitted') {
+    return appendEvent({
+      ...identity,
+      state: 'reconciled_aborted',
+      ...(claim.jobId ? { jobId: claim.jobId } : {}),
+      reason: 'RESTORE_AUTHORIZATION_RESET_REQUIRED',
+    });
+  }
+  return null;
+}
+
+async function reconcilePendingClaim(
+  params: ReconcileSingleClaimParams,
+  identity: ClaimEventIdentity,
+): Promise<ApprovalClaimRecord> {
+  const { claim, getApproval, jobStore, appendEvent, onCorrupt } = params;
+  const approval = await getApproval(claim.approvalId);
+  const existingJob = await jobStore.findIdempotent(claim.projectId, claim.idempotencyKey);
+  if (!approval?.consumedAt) {
     return appendEvent({
       ...identity,
       state: 'rejected_before_consume',
       reason: 'crash-before-approval-consume',
     });
   }
-
-  if (claim.state === 'approval_consumed') {
-    const existingJob = await jobStore.findIdempotent(claim.projectId, claim.idempotencyKey);
-    if (existingJob) {
-      // CW-05: job created before crash, backfill job_admitted.
-      return reconcileExistingJobForConsumedClaim({
-        claim,
-        identity,
-        existingJob,
-        conflictMessage: 'reconciled job identity conflicts with approval_consumed claim',
-        appendEvent,
-        onCorrupt,
-      });
-    }
-    // CW-04: crashed before NativeJobStore.create(). Never reset approval consumedAt or dispatch blindly.
-    return appendEvent({
-      ...identity,
-      state: 'reconciled_aborted',
-      reason: 'crashed-before-job-create',
+  await appendEvent({ ...identity, state: 'approval_consumed' });
+  if (existingJob) {
+    return reconcileExistingJobForConsumedClaim({
+      claim,
+      identity,
+      existingJob,
+      conflictMessage: 'reconciled job identity conflicts with consumed approval claim',
+      appendEvent,
+      onCorrupt,
     });
   }
+  return appendEvent({
+    ...identity,
+    state: 'reconciled_aborted',
+    reason: 'crashed-after-consume-before-job-create',
+  });
+}
 
-  if (claim.state === 'job_admitted') {
-    const job = claim.jobId ? await jobStore.get(claim.jobId) : null;
-    if (job && (job.state === 'unknown-outcome' || job.state === 'reconciliation-required')) {
-      return appendEvent({
-        ...identity,
-        state: 'reconciliation_required',
-        jobId: job.jobId,
-        reason: 'job-requires-reconciliation',
-      });
-    }
+async function reconcileConsumedClaim(
+  params: ReconcileSingleClaimParams,
+  identity: ClaimEventIdentity,
+): Promise<ApprovalClaimRecord> {
+  const { claim, jobStore, appendEvent, onCorrupt } = params;
+  const existingJob = await jobStore.findIdempotent(claim.projectId, claim.idempotencyKey);
+  if (existingJob) {
+    return reconcileExistingJobForConsumedClaim({
+      claim,
+      identity,
+      existingJob,
+      conflictMessage: 'reconciled job identity conflicts with approval_consumed claim',
+      appendEvent,
+      onCorrupt,
+    });
+  }
+  return appendEvent({
+    ...identity,
+    state: 'reconciled_aborted',
+    reason: 'crashed-before-job-create',
+  });
+}
+
+async function reconcileAdmittedClaim(
+  claim: ApprovalClaimRecord,
+  identity: ClaimEventIdentity,
+  jobStore: NativeJobStore,
+  appendEvent: AppendClaimEventFn,
+): Promise<ApprovalClaimRecord | null> {
+  const job = claim.jobId ? await jobStore.get(claim.jobId) : null;
+  if (!job || (job.state !== 'unknown-outcome' && job.state !== 'reconciliation-required')) {
     return null;
   }
+  return appendEvent({
+    ...identity,
+    state: 'reconciliation_required',
+    jobId: job.jobId,
+    reason: 'job-requires-reconciliation',
+  });
+}
 
-  if (claim.state === 'dispatched' || claim.state === 'unknown_outcome') {
-    // CW-10b / CW-11 / INV-R1: ambiguous dispatch must enter reconciliation_required and halt blind retries.
-    if (claim.jobId) {
-      await transitionAmbiguousJobToReconciliationRequired(jobStore, claim.jobId);
-    }
-    return appendEvent({
-      ...identity,
-      state: 'reconciliation_required',
-      ...(claim.jobId ? { jobId: claim.jobId } : {}),
-      reason: 'ambiguous-dispatch-outcome',
-    });
+async function reconcileAmbiguousDispatchedClaim(
+  claim: ApprovalClaimRecord,
+  identity: ClaimEventIdentity,
+  jobStore: NativeJobStore,
+  appendEvent: AppendClaimEventFn,
+): Promise<ApprovalClaimRecord> {
+  if (claim.jobId) {
+    await transitionAmbiguousJobToReconciliationRequired(jobStore, claim.jobId);
   }
+  return appendEvent({
+    ...identity,
+    state: 'reconciliation_required',
+    ...(claim.jobId ? { jobId: claim.jobId } : {}),
+    reason: 'ambiguous-dispatch-outcome',
+  });
+}
 
+export async function reconcileSingleClaim(
+  params: ReconcileSingleClaimParams,
+): Promise<ApprovalClaimRecord | null> {
+  const { claim, approvalStorePath, jobStore, appendEvent } = params;
+  const identity = buildClaimEventIdentity(claim);
+
+  if (approvalStorePath && claim.approvalStorePath && claim.approvalStorePath !== approvalStorePath) {
+    return reconcileRestoreResetMismatch(claim, identity, appendEvent);
+  }
+  if (claim.state === 'claim_pending') {
+    return reconcilePendingClaim(params, identity);
+  }
+  if (claim.state === 'approval_consumed') {
+    return reconcileConsumedClaim(params, identity);
+  }
+  if (claim.state === 'job_admitted') {
+    return reconcileAdmittedClaim(claim, identity, jobStore, appendEvent);
+  }
+  if (claim.state === 'dispatched' || claim.state === 'unknown_outcome') {
+    return reconcileAmbiguousDispatchedClaim(claim, identity, jobStore, appendEvent);
+  }
   return null;
 }
 
@@ -378,6 +448,20 @@ export async function transitionClaimToUnknownOutcome(params: {
   });
 }
 
+async function finalizeReconcilingJob(
+  jobStore: NativeJobStore,
+  jobId: string | undefined,
+  nextState: 'succeeded' | 'failed',
+  details: { resultArtifactIds?: string[]; failureCode?: string },
+): Promise<void> {
+  if (!jobId) return;
+  await jobStore.reload();
+  const job = await jobStore.get(jobId);
+  if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
+    await jobStore.transition(job.jobId, nextState, details);
+  }
+}
+
 export async function resolveClaimReconciliationOutcome(params: {
   claim: ApprovalClaimRecord | undefined;
   resolution: ClaimReconciliationResolution;
@@ -393,6 +477,8 @@ export async function resolveClaimReconciliationOutcome(params: {
     );
   }
   const identity = buildClaimEventIdentity(claim);
+  const jobField = claim.jobId ? { jobId: claim.jobId } : {};
+
   if (resolution.outcome === 'completed') {
     if (resolution.hostObservationTrust !== 'authenticated-worker-verified' ||
         resolution.authenticatedWorkerVerified !== true) {
@@ -402,33 +488,24 @@ export async function resolveClaimReconciliationOutcome(params: {
         'UNAUTHENTICATED_HOST_CLAIM_REFUSED',
       );
     }
-    if (claim.jobId) {
-      await jobStore.reload();
-      const job = await jobStore.get(claim.jobId);
-      if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
-        await jobStore.transition(job.jobId, 'succeeded', {
-          ...(resolution.resultArtifactIds ? { resultArtifactIds: resolution.resultArtifactIds } : {}),
-        });
-      }
-    }
+    await finalizeReconcilingJob(jobStore, claim.jobId, 'succeeded', {
+      ...(resolution.resultArtifactIds ? { resultArtifactIds: resolution.resultArtifactIds } : {}),
+    });
     return appendEvent({
       ...identity,
       state: 'reconciled_completed',
-      ...(claim.jobId ? { jobId: claim.jobId } : {}),
+      ...jobField,
       ...(resolution.reason ? { reason: resolution.reason } : {}),
     });
   }
-  if (claim.jobId) {
-    await jobStore.reload();
-    const job = await jobStore.get(claim.jobId);
-    if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
-      await jobStore.transition(job.jobId, 'failed', { failureCode: resolution.reason });
-    }
-  }
+
+  await finalizeReconcilingJob(jobStore, claim.jobId, 'failed', {
+    failureCode: resolution.reason,
+  });
   return appendEvent({
     ...identity,
     state: 'reconciled_aborted',
-    ...(claim.jobId ? { jobId: claim.jobId } : {}),
+    ...jobField,
     reason: resolution.reason,
   });
 }
