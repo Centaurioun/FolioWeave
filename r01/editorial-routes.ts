@@ -29,7 +29,11 @@ import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
 } from '../src/server/issue-plan-optimizer-preview.ts';
-import { CompositionRefusalError, resolveOverflowSafeProfile } from '../src/server/overflow-composition-profile.ts';
+import {
+  CompositionRefusalError,
+  listCompositionProfiles,
+  resolveOverflowSafeProfile,
+} from '../src/server/overflow-composition-profile.ts';
 import { reviewSavedImages } from '../src/server/issue-image-plan.ts';
 import { buildStructuralDelivery, DeliveryRequest, LinkedDeliveryRequest } from '../src/server/structural-delivery.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
@@ -567,8 +571,15 @@ async function handleStructuralDeliveryRequest(ctx: ServerRouteContext, req: exp
   }
 }
 
+function handleListCompositionProfilesRequest(_req: express.Request, res: express.Response) {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({ profiles: listCompositionProfiles() });
+}
+
 export function registerEditorialRoutes(ctx: ServerRouteContext): void {
   const { app, repository, wrapWriterRoute } = ctx;
+
+  app.get('/api/composition-profiles', handleListCompositionProfilesRequest);
 
   app.post('/api/word-images', wrapWriterRoute((req, res) => handleWordImagesRequest(ctx, req, res)));
   app.post('/api/word-revision-copy', wrapWriterRoute((req, res) => handleWordRevisionCopyRequest(ctx, req, res)));

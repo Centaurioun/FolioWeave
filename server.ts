@@ -10,7 +10,6 @@ import type { suggestArticleArchetypeWithGemini } from './packages/ai-provider/s
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from './src/server/native-approval-key.ts';
 import { announceDraftWriter } from './src/server/agent-proposal-store.ts';
 import { ProjectRepository, projectRepository } from './src/server/repository.ts';
-import { listCompositionProfiles } from './src/server/overflow-composition-profile.ts';
 import type { LocalApprovalStore } from './src/server/approval-store.ts';
 import type { ApprovalClaimJournal } from './src/server/approval-claim-journal.ts';
 import { LocalPairing, resolveLocalExecutionMode, type LocalExecutionMode } from './src/server/local-pairing.ts';
@@ -297,10 +296,6 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
   registerPreJsonNativeTransportRoutes(routeContext);
   app.use(express.json({ limit: '5mb', verify: captureRawBodyText }));
   registerAiDisclosureRoute(routeContext);
-  app.get('/api/composition-profiles', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    return res.json({ profiles: listCompositionProfiles() });
-  });
   registerPostJsonNativeTransportRoutes(routeContext);
   registerWorkspaceRoutes(routeContext);
   registerEditorialRoutes(routeContext);
