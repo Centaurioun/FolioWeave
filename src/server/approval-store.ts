@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readFile, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
@@ -290,11 +290,96 @@ function matchesConsumedLineageRecord(
     consumedAt <= now();
 }
 
-function isUnsafeLockStat(
-  stat: { isFile(): boolean; isSymbolicLink(): boolean; nlink: number; mode: number },
-  checkSymlink: boolean,
-): boolean {
-  return !stat.isFile() || (checkSymlink && stat.isSymbolicLink()) || stat.nlink !== 1 || (stat.mode & 0o077) !== 0;
+interface PublishedWriterLock {
+  readonly handle: FileHandle;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+type InspectedPidLock =
+  | { readonly status: 'missing' }
+  | { readonly status: 'unsafe' }
+  | { readonly status: 'unreadable' }
+  | { readonly status: 'present'; readonly rawText: string; readonly dev: number; readonly ino: number };
+
+async function publishPidLockFile(lockPath: string): Promise<PublishedWriterLock> {
+  const tempPath = path.join(path.dirname(lockPath), `.${path.basename(lockPath)}.tmp.${process.pid}.${crypto.randomUUID()}`);
+  let handle: FileHandle | undefined;
+  let published = false;
+  try {
+    handle = await open(
+      tempPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
+      throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+    }
+    await handle.writeFile(`${process.pid}\n`);
+    await handle.sync();
+    await link(tempPath, lockPath);
+    published = true;
+    return { handle, dev: stat.dev, ino: stat.ino };
+  } catch (error) {
+    if (!published && handle) {
+      await handle.close().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    await unlink(tempPath).catch(() => undefined);
+  }
+}
+
+async function inspectPidLockFile(lockPath: string): Promise<InspectedPidLock> {
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      lockPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (code === 'ELOOP') return { status: 'unsafe' };
+    return { status: 'unreadable' };
+  }
+  try {
+    const stat = await handle.stat();
+    if (stat.nlink === 0) return { status: 'missing' };
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.nlink > 2) {
+      return { status: 'unsafe' };
+    }
+    const rawText = await handle.readFile('utf8');
+    return { status: 'present', rawText, dev: stat.dev, ino: stat.ino };
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function unlinkLockIfSameInode(
+  lockPath: string,
+  expected: { readonly dev: number; readonly ino: number },
+): Promise<boolean> {
+  let current;
+  try {
+    current = await lstat(lockPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  if (!current.isFile() || current.isSymbolicLink() || current.dev !== expected.dev || current.ino !== expected.ino) {
+    return false;
+  }
+  try {
+    await unlink(lockPath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
 }
 
 function parseLockOwnerPid(rawPid: string): number {
@@ -499,50 +584,39 @@ export class LocalApprovalStore {
 
   private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
     assertWriterFenceToken(this.fenceToken);
-    const lockHandle = await this.acquireWriterLock();
+    const lock = await this.acquireWriterLock();
     try {
       this.records = await this.readStore();
       this.loaded = true;
       return await action();
     } finally {
-      await lockHandle.close().catch(() => undefined);
-      await rm(this.lockPath, { force: true }).catch(() => undefined);
+      try {
+        await unlinkLockIfSameInode(this.lockPath, lock).catch(() => false);
+      } finally {
+        await lock.handle.close().catch(() => undefined);
+      }
     }
   }
 
-  private async acquireWriterLock() {
+  private async acquireWriterLock(): Promise<PublishedWriterLock> {
     await mkdir(path.dirname(this.lockPath), { recursive: true, mode: 0o700 });
     const deadline = Date.now() + this.lockTimeoutMs;
     while (true) {
       try {
-        const handle = await open(
-          this.lockPath,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-          0o600
-        );
-        const stat = await handle.stat();
-        if (isUnsafeLockStat(stat, false)) {
-          await handle.close().catch(() => undefined);
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        await handle.writeFile(`${process.pid}\n`);
-        await handle.sync();
-        return handle;
+        return await publishPidLockFile(this.lockPath);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== 'EEXIST') {
           if (error instanceof Error && error.message.startsWith('APPROVAL_WRITER_LOCK_')) throw error;
           throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
         }
-        const lockInfo = await lstat(this.lockPath).catch(() => null);
-        if (!lockInfo) continue;
-        if (isUnsafeLockStat(lockInfo, true)) {
-          throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
-        }
-        const rawPid = await readFile(this.lockPath, 'utf8').catch(() => '');
-        const ownerPid = parseLockOwnerPid(rawPid);
+        const inspected = await inspectPidLockFile(this.lockPath);
+        if (inspected.status === 'missing') continue;
+        if (inspected.status === 'unsafe') throw new Error('APPROVAL_WRITER_LOCK_UNSAFE');
+        if (inspected.status === 'unreadable') throw new Error('APPROVAL_WRITER_LOCK_UNAVAILABLE');
+        const ownerPid = parseLockOwnerPid(inspected.rawText);
         if (ownerPid > 0 && ownerPid !== process.pid && !isLockOwnerAlive(ownerPid)) {
-          await rm(this.lockPath, { force: true }).catch(() => undefined);
+          await unlinkLockIfSameInode(this.lockPath, inspected).catch(() => false);
           continue;
         }
         if (Date.now() >= deadline) {

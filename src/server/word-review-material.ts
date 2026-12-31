@@ -1,3 +1,4 @@
+import type { ManuscriptReconciliationReport } from '../../packages/docx-core/src/index.ts';
 import { buildDocxContentLedger } from '../../packages/docx-core/src/content-ledger.ts';
 import { editableWord } from './production/editable-word.ts';
 import { editorialFindingLabel } from '../../packages/contracts/src/editorial-findings.ts';
@@ -214,7 +215,7 @@ function buildReviewSummary(params: {
   };
 }
 
-export async function wordReviewMaterial(
+async function buildWordReviewMaterialCore(
   repo: ProjectRepository,
   projectId: string,
   fileId: string,
@@ -227,6 +228,7 @@ export async function wordReviewMaterial(
     lossReport,
     lossReportDigest,
     coverage,
+    reconciliation,
   } = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
   if (ir.fingerprints.sourceBytesSha256 !== sourceSha256) throw new Error('SOURCE_CHANGED');
 
@@ -245,16 +247,34 @@ export async function wordReviewMaterial(
   });
   const noteSources = ir.notes.definitions.length ? (await buildDocxContentLedger(bytes)).notes : [];
   return {
-    noteSources,
-    summary,
-    notes,
-    media,
-    objects,
-    reviewFragments: coverage.reviewFragments,
-    paragraphs: coverage.paragraphs,
-    ir,
-    lossReport,
-    lossReportDigest,
+    material: {
+      noteSources,
+      summary,
+      notes,
+      media,
+      objects,
+      reviewFragments: coverage.reviewFragments,
+      paragraphs: coverage.paragraphs,
+      ir,
+      lossReport,
+      lossReportDigest,
+    },
+    reconciliation,
+  };
+}
+
+export async function wordReviewMaterial(
+  repo: ProjectRepository,
+  projectId: string,
+  fileId: string,
+  sourceSha256: string,
+): Promise<Awaited<ReturnType<typeof buildWordReviewMaterialCore>>['material'] & {
+  reconciliation?: ManuscriptReconciliationReport;
+}> {
+  const { material, reconciliation } = await buildWordReviewMaterialCore(repo, projectId, fileId, sourceSha256);
+  return {
+    ...material,
+    reconciliation,
   };
 }
 
@@ -393,6 +413,9 @@ function writeReviewJsonEntries(writer: ReviewBundleWriter, material: WordReview
   writer.add('notes.json', JSON.stringify(ir.notes));
   writer.add('media-references.json', JSON.stringify(ir.mediaLibrary));
   writer.add('loss-accounting.json', JSON.stringify(lossReport));
+  if (material.reconciliation) {
+    writer.add('reconciliation.json', JSON.stringify(material.reconciliation));
+  }
 }
 
 function buildReviewDocumentLines(material: WordReviewMaterial): string[] {
