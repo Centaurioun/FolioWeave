@@ -128,6 +128,29 @@ export function inspectRestoreQuarantineMarker(dataRoot: string): RestoreQuarant
   return { quarantined: false };
 }
 
+export function resolveStartupRestoreQuarantine(params: {
+  dataRoot: string;
+  readOnly: boolean;
+  explicitExecutionAuthorityRoot?: string;
+}): { restoreQuarantine: boolean; executionAuthorityRoot: string } {
+  const restoreQuarantine = inspectRestoreQuarantineMarker(params.dataRoot).quarantined;
+  if (restoreQuarantine && !params.readOnly) {
+    throw new Error(
+      'RESTORE_REPROVISION_REQUIRED: Restored data root is quarantined pending offline reprovisioning. ' +
+      'Start with readOnly: true to inspect restored projects and jobs, or run ' +
+      '`tools/local-backup.ts reprovision-restored <data-root> [--init-missing]` while the server is stopped.',
+    );
+  }
+  const defaultAuthorityRoot = resolveDefaultExecutionAuthorityRoot(params.dataRoot);
+  const selectedAuthorityRoot = restoreQuarantine
+    ? defaultAuthorityRoot
+    : (params.explicitExecutionAuthorityRoot ?? defaultAuthorityRoot);
+  return {
+    restoreQuarantine,
+    executionAuthorityRoot: path.resolve(selectedAuthorityRoot),
+  };
+}
+
 export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
   const root = path.resolve(dataRoot);
   const quarantine = inspectRestoreQuarantineMarker(root);
@@ -206,9 +229,11 @@ export async function initializeAutoModeAuthority(params: {
   envApprovalHmacKey?: string;
   automaticLocal: boolean;
   readOnly: boolean;
+  restoreQuarantine?: boolean;
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<string | undefined> {
+  if (params.restoreQuarantine) return undefined;
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
     envKey: params.envApprovalHmacKey,

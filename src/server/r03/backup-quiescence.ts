@@ -29,44 +29,59 @@ function readCountRow(db: DatabaseSync, sql: string): number {
   return row.count;
 }
 
+type QuiescentReceiptKind = 'prepared' | 'released' | 'pre-intent-released';
+
+async function assertSafeRecoveryReceiptFile(entryPath: string, name: string): Promise<void> {
+  const stat = await lstat(entryPath);
+  const isSafeRegularFile =
+    !stat.isSymbolicLink() &&
+    stat.isFile() &&
+    stat.nlink === 1 &&
+    (stat.mode & 0o077) === 0 &&
+    ownedByCurrentUser(stat.uid);
+  if (!isSafeRegularFile) {
+    throw new Error(`Application backup refused: unsafe recovery-receipts entry (${name})`);
+  }
+}
+
+function parseRecoveryReceiptEntry(name: string): { digest: string; kind: QuiescentReceiptKind } {
+  const match = RECEIPT_ENTRY_PATTERN.exec(name);
+  if (!match) {
+    throw new Error(`Application backup refused: unrecognized recovery-receipts entry (${name})`);
+  }
+  const [, digest, kind] = match;
+  if (kind === 'in-progress') {
+    throw new Error('Application backup refused: pending coordinated recovery receipt is in progress');
+  }
+  return { digest, kind: kind as QuiescentReceiptKind };
+}
+
+function assertPreparedReceiptsReleased(
+  preparedDigests: ReadonlySet<string>,
+  releasedDigests: ReadonlySet<string>,
+): void {
+  const hasUnreleased = Array.from(preparedDigests).some((digest) => !releasedDigests.has(digest));
+  if (hasUnreleased) {
+    throw new Error('Application backup refused: prepared coordinated recovery receipt has not been released');
+  }
+}
+
 async function assertRecoveryReceiptsQuiescent(receiptsDir: string): Promise<void> {
   await requirePrivateDirectory(receiptsDir, 'execution authority recovery-receipts directory');
   const entries = (await readdir(receiptsDir)).sort();
-  const preparedDigests = new Set<string>();
-  const releasedDigests = new Set<string>();
+  const digestsByKind: Record<QuiescentReceiptKind, Set<string>> = {
+    prepared: new Set<string>(),
+    released: new Set<string>(),
+    'pre-intent-released': new Set<string>(),
+  };
 
   for (const name of entries) {
-    const entryPath = join(receiptsDir, name);
-    const stat = await lstat(entryPath);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.nlink !== 1 ||
-      (stat.mode & 0o077) !== 0 ||
-      !ownedByCurrentUser(stat.uid)
-    ) {
-      throw new Error(`Application backup refused: unsafe recovery-receipts entry (${name})`);
-    }
-    const match = RECEIPT_ENTRY_PATTERN.exec(name);
-    if (!match) {
-      throw new Error(`Application backup refused: unrecognized recovery-receipts entry (${name})`);
-    }
-    const [, digest, kind] = match;
-    if (kind === 'in-progress') {
-      throw new Error('Application backup refused: pending coordinated recovery receipt is in progress');
-    }
-    if (kind === 'prepared') {
-      preparedDigests.add(digest);
-    } else if (kind === 'released') {
-      releasedDigests.add(digest);
-    }
+    await assertSafeRecoveryReceiptFile(join(receiptsDir, name), name);
+    const { digest, kind } = parseRecoveryReceiptEntry(name);
+    digestsByKind[kind].add(digest);
   }
 
-  for (const digest of preparedDigests) {
-    if (!releasedDigests.has(digest)) {
-      throw new Error('Application backup refused: prepared coordinated recovery receipt has not been released');
-    }
-  }
+  assertPreparedReceiptsReleased(digestsByKind.prepared, digestsByKind.released);
 }
 
 async function assertExecutionAuthorityQuiescent(sourceRoot: string): Promise<void> {
