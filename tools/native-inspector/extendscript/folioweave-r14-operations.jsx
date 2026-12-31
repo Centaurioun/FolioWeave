@@ -977,60 +977,8 @@
     };
   }
 
-  function validateOpenFilePath(params) {
-    requireParamsObject(params, "missing-open-params");
-    assertModalClear();
-    var filePath = params.filePath;
-    var allowedFolder = params.allowedFolder || params.expectedOutputDir;
-    if (allowedFolder && !rt.isWithinFolder(filePath, allowedFolder)) {
-      throw new Error("open-refused-outside-allowed-folder");
-    }
-    var f = new File(filePath);
-    if (!f.exists) throw new Error("file-to-open-not-found:" + filePath);
-    return f;
-  }
-
-  function handleOpenTargetDocument(params) {
-    var f = validateOpenFilePath(params);
-    var allowUnsaved = Boolean(params.allowUnsaved === true);
-    var doc = app.open(f);
-    if (!allowUnsaved && doc.saved !== true) {
-      safeCloseDoc(doc);
-      throw new Error("opened-document-not-saved");
-    }
-    var paths = rt.resolveDocumentFilePaths(doc);
-    return {
-      ok: true,
-      operation: "open-target-document",
-      capturedAt: rt.isoNow(),
-      documentId: rt.numericId(doc.id),
-      name: rt.boundedText(doc.name),
-      filePath: paths.fullName || paths.filePath,
-      saved: Boolean(doc.saved === true),
-      modified: Boolean(doc.modified === true),
-      pageCount: doc.pages ? doc.pages.length : 0,
-      spreadCount: doc.spreads ? doc.spreads.length : 0,
-      storyCount: doc.stories ? doc.stories.length : 0
-    };
-  }
-
-  function handleCloseTargetDocument(params) {
-    requireParamsObject(params, "missing-close-params");
-    var docs = app && app.documents;
-    if (!docs || docs.length === 0) {
-      return { ok: true, operation: "close-target-document", capturedAt: rt.isoNow(), closedDocumentId: null, remainingDocumentCount: 0 };
-    }
-    var allowUnsaved = Boolean(params.allowUnsaved === true);
-    var doc = rt.findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
-    var id = rt.numericId(doc && doc.id);
-    doc.close(SAVE_OPTIONS_NO);
-    return { ok: true, operation: "close-target-document", capturedAt: rt.isoNow(), closedDocumentId: id, remainingDocumentCount: app.documents.length };
-  }
-
   var R14_HANDLERS = {
     "adjust-story-fit": handleAdjustStoryFit,
-    "open-target-document": handleOpenTargetDocument,
-    "close-target-document": handleCloseTargetDocument,
     "export-idml-from-indd": handleExportIdmlFromIndd,
     "compose-multi-article": handleComposeMultiArticle,
     "update-toc-and-folios": handleUpdateTocAndFolios,

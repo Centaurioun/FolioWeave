@@ -1968,6 +1968,64 @@
     return { stories: stories, storyRecords: storyRecords, oversetStoryIds: oversetStoryIds };
   }
 
+  function closeRejectedUnsavedDoc(doc) {
+    try {
+      var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
+      doc.close(saveNo);
+    } catch (_eClose) {}
+  }
+
+  function validateOpenTargetFile(params) {
+    if (!params || typeof params !== "object") throw new Error("missing-open-params");
+    if (getModalState() !== false) throw new Error("host-in-modal-state");
+    var filePath = params.filePath;
+    var allowedFolder = params.allowedFolder || params.expectedOutputDir;
+    if (allowedFolder && !isWithinFolder(filePath, allowedFolder)) {
+      throw new Error("open-refused-outside-allowed-folder");
+    }
+    var f = new File(filePath);
+    if (!f.exists) throw new Error("file-to-open-not-found:" + filePath);
+    return f;
+  }
+
+  function handleOpenTargetDocument(params) {
+    var f = validateOpenTargetFile(params);
+    var allowUnsaved = Boolean(params.allowUnsaved === true);
+    var doc = app.open(f);
+    if (!allowUnsaved && doc.saved !== true) {
+      closeRejectedUnsavedDoc(doc);
+      throw new Error("opened-document-not-saved");
+    }
+    var paths = resolveDocumentFilePaths(doc);
+    return {
+      ok: true,
+      operation: "open-target-document",
+      capturedAt: isoNow(),
+      documentId: numericId(doc.id),
+      name: boundedText(doc.name),
+      filePath: paths.fullName || paths.filePath,
+      saved: Boolean(doc.saved === true),
+      modified: Boolean(doc.modified === true),
+      pageCount: doc.pages ? doc.pages.length : 0,
+      spreadCount: doc.spreads ? doc.spreads.length : 0,
+      storyCount: doc.stories ? doc.stories.length : 0
+    };
+  }
+
+  function handleCloseTargetDocument(params) {
+    if (!params || typeof params !== "object") throw new Error("missing-close-params");
+    var docs = app && app.documents;
+    if (!docs || docs.length === 0) {
+      return { ok: true, operation: "close-target-document", capturedAt: isoNow(), closedDocumentId: null, remainingDocumentCount: 0 };
+    }
+    var allowUnsaved = Boolean(params.allowUnsaved === true);
+    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
+    var id = numericId(doc && doc.id);
+    var saveNo = (typeof SaveOptions !== "undefined" && SaveOptions.NO) ? SaveOptions.NO : 1852776494;
+    doc.close(saveNo);
+    return { ok: true, operation: "close-target-document", capturedAt: isoNow(), closedDocumentId: id, remainingDocumentCount: app.documents.length };
+  }
+
   function dispatchR14Operation(op, params, heartbeatPath) {
     if (typeof __FW_R14_PATH !== "string") {
       throw new Error("unsupported-operation:" + op);
@@ -2032,6 +2090,8 @@
         if (op === "place-docx-target-story") return handlePlaceDocxTargetStory(params, heartbeatPath);
         if (op === "save-indd-derivative") return handleSaveInddDerivative(params, heartbeatPath);
         if (op === "export-pdf-proof") return handleExportPdfProof(params, heartbeatPath);
+        if (op === "open-target-document") return handleOpenTargetDocument(params);
+        if (op === "close-target-document") return handleCloseTargetDocument(params);
         return dispatchR14Operation(op, params, heartbeatPath);
       });
 
