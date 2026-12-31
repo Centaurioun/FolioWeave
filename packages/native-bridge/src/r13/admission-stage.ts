@@ -1,4 +1,4 @@
-import { productionOperationId } from "../controlled-fit.ts";
+import { productionOperationId } from '../controlled-fit.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -43,6 +43,37 @@ import type {
   PrepareNativeHostLock,
 } from './stage-types.ts';
 
+function validateComposedVerificationOptions(
+  request: NativePublishingRequest,
+  composedMode: 'live-qualification' | 'synthetic-harness',
+): void {
+  if (composedMode !== 'live-qualification' && composedMode !== 'synthetic-harness') {
+    throw new Error(
+      `ERR_INVALID_COMPOSED_VERIFICATION_MODE: unsupported composedVerificationMode "${String(composedMode)}".`,
+    );
+  }
+  if (composedMode === 'synthetic-harness') {
+    if (request.options?.runner === undefined) {
+      throw new Error(
+        'ERR_SYNTHETIC_HARNESS_REQUIRES_MOCK_RUNNER: composedVerificationMode="synthetic-harness" is prohibited with the live AppleEvent runner.',
+      );
+    }
+    return;
+  }
+  if (request.options?.pdfInspector !== undefined || request.options?.popplerSearchDirs !== undefined) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTOR_INJECTION_FORBIDDEN',
+      'Live composed-IDML qualification prohibits external pdfInspector or custom popplerSearchDirs injection.',
+    );
+  }
+  if (request.options?.allowDiagnosticFallback === true) {
+    throw new PdfProofExportError(
+      'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
+      'Live composed-IDML qualification prohibits diagnostic PDF fallback.',
+    );
+  }
+}
+
 function validatePipelineEntryInputs(request: NativePublishingRequest): 'live-qualification' | 'synthetic-harness' {
   if (request.composedIdmlPath && request.templateInddPath) {
     throw new Error(
@@ -57,29 +88,7 @@ function validatePipelineEntryInputs(request: NativePublishingRequest): 'live-qu
   const composedMode: 'live-qualification' | 'synthetic-harness' =
     request.options?.composedVerificationMode ?? 'live-qualification';
   if (request.composedIdmlPath) {
-    if (composedMode !== 'live-qualification' && composedMode !== 'synthetic-harness') {
-      throw new Error(
-        `ERR_INVALID_COMPOSED_VERIFICATION_MODE: unsupported composedVerificationMode "${String(composedMode)}".`,
-      );
-    }
-    if (composedMode === 'live-qualification') {
-      if (request.options?.pdfInspector !== undefined || request.options?.popplerSearchDirs !== undefined) {
-        throw new PdfProofExportError(
-          'PDF_INSPECTOR_INJECTION_FORBIDDEN',
-          'Live composed-IDML qualification prohibits external pdfInspector or custom popplerSearchDirs injection.',
-        );
-      }
-      if (request.options?.allowDiagnosticFallback === true) {
-        throw new PdfProofExportError(
-          'PDF_FALLBACK_DISALLOWED_FOR_QUALIFICATION',
-          'Live composed-IDML qualification prohibits diagnostic PDF fallback.',
-        );
-      }
-    } else if (request.options?.runner === undefined) {
-      throw new Error(
-        'ERR_SYNTHETIC_HARNESS_REQUIRES_MOCK_RUNNER: composedVerificationMode="synthetic-harness" is prohibited with the live AppleEvent runner.',
-      );
-    }
+    validateComposedVerificationOptions(request, composedMode);
   }
   if (!request.approval) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
@@ -96,6 +105,59 @@ interface VerifiedSourceInputs {
   readonly fingerprint: string;
 }
 
+function requiresIssueOutputScopeCheck(request: NativePublishingRequest, operationId: string): boolean {
+  if (request.issueImages || request.trackingConsent) return true;
+  return operationId.startsWith('images-') || operationId.startsWith('fit-');
+}
+
+function assertValidIssueImagesScope(images: NativePublishingRequest['issueImages']): void {
+  if (!images) return;
+  if (images.instructions.length === 0 || images.instructions.length > 4997) {
+    throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
+  }
+}
+
+function assertValidTrackingConsentScope(request: NativePublishingRequest): void {
+  if (!request.trackingConsent) return;
+  if (!request.issueTextChecks?.length || request.overflowLayout) {
+    throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
+  }
+}
+
+function assertValidIssueOutputScope(
+  request: NativePublishingRequest,
+  operationId: string,
+  composedIdmlSha256: string | null,
+): void {
+  if (!requiresIssueOutputScopeCheck(request, operationId)) return;
+  const images = request.issueImages;
+  if (!composedIdmlSha256) throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
+  if (!images && !request.trackingConsent) throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
+  assertValidIssueImagesScope(images);
+  assertValidTrackingConsentScope(request);
+  if (productionOperationId(composedIdmlSha256, images, request.trackingConsent) !== operationId) {
+    throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
+  }
+}
+
+async function hashOptionalRegularFile(filePath: string | undefined): Promise<FileDigestAndStat | null> {
+  return filePath ? await verifyAndHashRegularFile(filePath) : null;
+}
+
+async function hashPublishingSourceInputs(request: NativePublishingRequest) {
+  // 1. Verify and hash source DOCX (and optional template INDD or composed IDML) BEFORE approval verification
+  const docxStat = await verifyAndHashRegularFile(request.docxPath);
+  const templateStatBefore = await hashOptionalRegularFile(request.templateInddPath);
+  const composedIdmlStatBefore = await hashOptionalRegularFile(request.composedIdmlPath);
+  return {
+    docxStat,
+    templateStatBefore,
+    templateInddSha256: templateStatBefore?.sha256 ?? null,
+    composedIdmlStatBefore,
+    composedIdmlSha256: composedIdmlStatBefore?.sha256 ?? null,
+  };
+}
+
 async function verifyInputsApprovalAndClaim(params: {
   readonly request: NativePublishingRequest;
   readonly expectedOutputScope: string;
@@ -104,42 +166,32 @@ async function verifyInputsApprovalAndClaim(params: {
 }): Promise<VerifiedSourceInputs> {
   const { request, expectedOutputScope, approvedPdfExportPreset, verifyApproval } = params;
   const approval = request.approval!;
-
-  // 1. Verify and hash source DOCX (and optional template INDD or composed IDML) BEFORE approval verification
-  const docxStat = await verifyAndHashRegularFile(request.docxPath);
-  const templateStatBefore: FileDigestAndStat | null = request.templateInddPath
-    ? await verifyAndHashRegularFile(request.templateInddPath)
-    : null;
-  const templateInddSha256 = templateStatBefore ? templateStatBefore.sha256 : null;
-
-  const composedIdmlStatBefore: FileDigestAndStat | null = request.composedIdmlPath
-    ? await verifyAndHashRegularFile(request.composedIdmlPath)
-    : null;
-  const composedIdmlSha256 = composedIdmlStatBefore ? composedIdmlStatBefore.sha256 : null;
+  const hashed = await hashPublishingSourceInputs(request);
 
   const effectiveVerifyApproval = verifyApproval ?? verifyNativePublishingApproval;
-  if (effectiveVerifyApproval(approval, request, docxStat.sha256, templateInddSha256, expectedOutputScope, approvedPdfExportPreset, composedIdmlSha256) !== true) {
+  const isApproved = effectiveVerifyApproval(
+    approval,
+    request,
+    hashed.docxStat.sha256,
+    hashed.templateInddSha256,
+    expectedOutputScope,
+    approvedPdfExportPreset,
+    hashed.composedIdmlSha256,
+  );
+  if (isApproved !== true) {
     throw new Error('ONAY_GEREKLI: missing, unverifiable, expired, or scope-mismatched native publishing approval');
   }
 
-  if (request.issueImages || request.trackingConsent || approval.operationId.startsWith('images-') ||
-      approval.operationId.startsWith('fit-')) {
-    const images = request.issueImages;
-    if (!composedIdmlSha256 || (images && (!images.instructions.length || images.instructions.length > 100)) ||
-        (request.trackingConsent && (!request.issueTextChecks?.length || request.overflowLayout)) ||
-        productionOperationId(composedIdmlSha256, images, request.trackingConsent) !== approval.operationId ||
-        (!images && !request.trackingConsent)) {
-      throw new Error('NATIVE_ISSUE_OUTPUT_SCOPE_INVALID');
-    }
-  }
+  assertValidIssueOutputScope(request, approval.operationId, hashed.composedIdmlSha256);
+
   const fingerprint = request.expectedDocumentFingerprint ?? request.semanticContext.fingerprint;
   await verifyAdmissionClaimBinding(request.admissionClaim, request.options?.admissionClaimVerifier, {
     jobId: request.jobId,
     actorId: approval.actorId,
     operationId: approval.operationId,
-    sourceDocxSha256: docxStat.sha256,
-    templateInddSha256,
-    ...(composedIdmlSha256 !== null ? { composedIdmlSha256 } : {}),
+    sourceDocxSha256: hashed.docxStat.sha256,
+    templateInddSha256: hashed.templateInddSha256,
+    ...(hashed.composedIdmlSha256 !== null ? { composedIdmlSha256: hashed.composedIdmlSha256 } : {}),
     documentFingerprint: fingerprint,
     targetStoryId: request.targetStoryId,
     expectedVersion: request.expectedVersion,
@@ -147,14 +199,7 @@ async function verifyInputsApprovalAndClaim(params: {
     outputScope: expectedOutputScope,
   }, approval);
 
-  return {
-    docxStat,
-    templateStatBefore,
-    templateInddSha256,
-    composedIdmlStatBefore,
-    composedIdmlSha256,
-    fingerprint,
-  };
+  return { ...hashed, fingerprint };
 }
 
 async function runPreDispatchContentGate(params: {
@@ -233,6 +278,19 @@ function buildInvocationDigest(params: {
   }), 'utf8').digest('hex');
 }
 
+function reserveCoordinatedHostLock(params: {
+  readonly jobId: string;
+  readonly runDir: string;
+  readonly commitDispatchIntent?: CommitNativeDispatchIntent;
+  readonly prepareHostLock?: PrepareNativeHostLock;
+}): string | undefined {
+  if (!params.commitDispatchIntent) return undefined;
+  const reservedLockId = randomUUID();
+  if (!params.prepareHostLock) throw new Error('ERR_NATIVE_HOST_PREBIND_REQUIRED');
+  params.prepareHostLock({ jobId: params.jobId, hostLockId: reservedLockId, runDir: params.runDir });
+  return reservedLockId;
+}
+
 async function claimAndRecordPendingInvocation(params: {
   readonly request: NativePublishingRequest;
   readonly workspaceRoot: string;
@@ -254,21 +312,10 @@ async function claimAndRecordPendingInvocation(params: {
   readonly reservedLockId: string | undefined;
 }> {
   const {
-    request,
-    workspaceRoot,
-    runId,
-    runDir,
-    docxStat,
-    templateInddSha256,
-    composedIdmlStatBefore,
-    composedIdmlSha256,
-    expectedOutputScope,
-    plannedWorkingInddPath,
-    plannedWorkingIdmlPath,
-    plannedDerivativeInddPath,
-    plannedProofPdfPath,
-    commitDispatchIntent,
-    prepareHostLock,
+    request, workspaceRoot, runId, runDir, docxStat, templateInddSha256,
+    composedIdmlStatBefore, composedIdmlSha256, expectedOutputScope,
+    plannedWorkingInddPath, plannedWorkingIdmlPath, plannedDerivativeInddPath,
+    plannedProofPdfPath, commitDispatchIntent, prepareHostLock,
   } = params;
   const approval = request.approval!;
 
@@ -300,13 +347,89 @@ async function claimAndRecordPendingInvocation(params: {
 
   // Persist the intended lock identity before creating its file. If acquisition
   // is interrupted, only the explicit stopped-owner recovery path may retire it.
-  const reservedLockId = commitDispatchIntent ? randomUUID() : undefined;
-  if (commitDispatchIntent) {
-    if (!prepareHostLock || !reservedLockId) throw new Error('ERR_NATIVE_HOST_PREBIND_REQUIRED');
-    prepareHostLock({ jobId: request.jobId, hostLockId: reservedLockId, runDir });
-  }
+  const reservedLockId = reserveCoordinatedHostLock({
+    jobId: request.jobId,
+    runDir,
+    commitDispatchIntent,
+    prepareHostLock,
+  });
 
   return { recoveryStore, reservedLockId };
+}
+
+function buildPlannedRunPaths(runDir: string, runId: string, hasTemplateIndd: boolean) {
+  return {
+    plannedWorkingInddPath: path.join(runDir, hasTemplateIndd ? `template-working-${runId}.indd` : `fixture-${runId}.indd`),
+    plannedWorkingIdmlPath: path.join(runDir, `composed-working-${runId}.idml`),
+    plannedDerivativeInddPath: path.join(runDir, `derivative-${runId}.indd`),
+    plannedProofPdfPath: path.join(runDir, `proof-${runId}.pdf`),
+  };
+}
+
+function resolvePublishingRunner(
+  request: NativePublishingRequest,
+  assertDispatchFresh?: () => void,
+) {
+  if (request.options?.runner) return request.options.runner;
+  const hostRuntimeJsxPath = path.resolve(request.options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
+  const runnerAppName = request.options?.durableLockOptions?.hostIdentity;
+  return createOsascriptAppleEventRunner({
+    hostRuntimeJsxPath,
+    ...(runnerAppName ? { appName: runnerAppName } : {}),
+    ...(assertDispatchFresh ? { beforeSpawn: createFirstDocumentSpawnFence(assertDispatchFresh) } : {}),
+  });
+}
+
+async function resolvePublishingRunContext(request: NativePublishingRequest) {
+  const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
+  const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
+  const { targetDir: expectedOutputScope } = await resolveConfinedOutputPath(
+    workspaceRoot,
+    request.options?.outputDir,
+    runId,
+    request.options?.authorizedOutputRoot,
+  );
+  return { workspaceRoot, runId, expectedOutputScope };
+}
+
+async function prepareAndGateDocxInputs(
+  request: NativePublishingRequest,
+  approvalOperationId: string,
+  verifiedInputs: VerifiedSourceInputs,
+) {
+  const docxBuffer = await readFile(verifiedInputs.docxStat.canonicalPath);
+  const approvedSet = new Set(request.semanticContext.approvedOperationIds);
+  // This ID is admitted only after the signed, exact-scope approval passed
+  // verification at pipeline entry above.
+  approvedSet.add(approvalOperationId);
+
+  const placementGuards = buildPlacementGuardFields(request);
+  const composedPreDispatch = await runPreDispatchContentGate({
+    request,
+    docxBuffer,
+    docxStat: verifiedInputs.docxStat,
+    composedIdmlStatBefore: verifiedInputs.composedIdmlStatBefore,
+    fingerprint: verifiedInputs.fingerprint,
+    approvedSet,
+    placementGuards,
+  });
+  return { docxBuffer, approvedSet, placementGuards, composedPreDispatch };
+}
+
+async function stagePublishingRunDirectory(
+  request: NativePublishingRequest,
+  workspaceRoot: string,
+  runId: string,
+) {
+  const runDir = await ensureSafePublishingDirectory(
+    workspaceRoot,
+    request.options?.outputDir,
+    runId,
+    request.options?.authorizedOutputRoot,
+  );
+  if (request.issueImages) await stageImages(runDir, request.issueImages);
+  const plannedPaths = buildPlannedRunPaths(runDir, runId, Boolean(request.templateInddPath));
+  return { runDir, plannedPaths };
 }
 
 export async function prepareNativePublishingInvocation(params: {
@@ -321,23 +444,9 @@ export async function prepareNativePublishingInvocation(params: {
   const approval = request.approval!;
   const approvedPdfExportPreset = assertApprovedPdfExportPreset(request.options?.pdfExportPreset);
   const startTotalMs = performance.now();
-  const workspaceRoot = await realpath(path.resolve(request.options?.workspaceRoot ?? DEFAULT_WORKSPACE_ROOT));
-  const runId = request.options?.runId ?? `pub-${Date.now().toString(16)}-${randomUUID().slice(0, 8)}`;
-  const { targetDir: expectedOutputScope } = await resolveConfinedOutputPath(
-    workspaceRoot,
-    request.options?.outputDir,
-    runId,
-    request.options?.authorizedOutputRoot,
-  );
+  const { workspaceRoot, runId, expectedOutputScope } = await resolvePublishingRunContext(request);
 
-  const {
-    docxStat,
-    templateStatBefore,
-    templateInddSha256,
-    composedIdmlStatBefore,
-    composedIdmlSha256,
-    fingerprint,
-  } = await verifyInputsApprovalAndClaim({
+  const verifiedInputs = await verifyInputsApprovalAndClaim({
     request,
     expectedOutputScope,
     approvedPdfExportPreset,
@@ -349,58 +458,21 @@ export async function prepareNativePublishingInvocation(params: {
   assertValidJobLifecycleHooks(request.options?.jobLifecycleHooks);
   const jobLifecycleHooks = request.options.jobLifecycleHooks;
 
-  const docxBuffer = await readFile(docxStat.canonicalPath);
-  const approvedSet = new Set(request.semanticContext.approvedOperationIds);
-  // This ID is admitted only after the signed, exact-scope approval passed
-  // verification at pipeline entry above.
-  approvedSet.add(approval.operationId);
-
-  const placementGuards = buildPlacementGuardFields(request);
-
-  const composedPreDispatch = await runPreDispatchContentGate({
-    request,
-    docxBuffer,
-    docxStat,
-    composedIdmlStatBefore,
-    fingerprint,
-    approvedSet,
-    placementGuards,
-  });
-
-  const runDir = await ensureSafePublishingDirectory(
-    workspaceRoot,
-    request.options?.outputDir,
-    runId,
-    request.options?.authorizedOutputRoot,
-  );
-  if (request.issueImages) await stageImages(runDir, request.issueImages);
-  const plannedWorkingInddPath = path.join(runDir, request.templateInddPath ? `template-working-${runId}.indd` : `fixture-${runId}.indd`);
-  const plannedWorkingIdmlPath = path.join(runDir, `composed-working-${runId}.idml`);
-  const plannedDerivativeInddPath = path.join(runDir, `derivative-${runId}.indd`);
-  const plannedProofPdfPath = path.join(runDir, `proof-${runId}.pdf`);
-
-  const hostRuntimeJsxPath = path.resolve(request.options?.hostRuntimeJsxPath ?? DEFAULT_HOST_RUNTIME_JSX_PATH);
-  const runnerAppName = request.options?.durableLockOptions?.hostIdentity;
-  const runner = request.options?.runner ?? createOsascriptAppleEventRunner({
-    hostRuntimeJsxPath,
-    ...(runnerAppName ? { appName: runnerAppName } : {}),
-    ...(assertDispatchFresh ? { beforeSpawn: createFirstDocumentSpawnFence(assertDispatchFresh) } : {}),
-  });
+  const gatedInputs = await prepareAndGateDocxInputs(request, approval.operationId, verifiedInputs);
+  const { runDir, plannedPaths } = await stagePublishingRunDirectory(request, workspaceRoot, runId);
+  const runner = resolvePublishingRunner(request, assertDispatchFresh);
 
   const { recoveryStore, reservedLockId } = await claimAndRecordPendingInvocation({
     request,
     workspaceRoot,
     runId,
     runDir,
-    docxStat,
-    templateInddSha256,
-    composedIdmlStatBefore,
-    composedIdmlSha256,
+    docxStat: verifiedInputs.docxStat,
+    templateInddSha256: verifiedInputs.templateInddSha256,
+    composedIdmlStatBefore: verifiedInputs.composedIdmlStatBefore,
+    composedIdmlSha256: verifiedInputs.composedIdmlSha256,
     expectedOutputScope,
-    plannedWorkingInddPath,
-    plannedWorkingIdmlPath,
-    plannedDerivativeInddPath,
-    plannedProofPdfPath,
+    ...plannedPaths,
     commitDispatchIntent,
     prepareHostLock,
   });
@@ -412,17 +484,14 @@ export async function prepareNativePublishingInvocation(params: {
     workspaceRoot,
     runId,
     runDir,
-    docxStat,
-    docxBuffer,
-    templateStatBefore,
-    composedIdmlStatBefore,
-    composedPreDispatch,
-    placementGuards,
-    approvedSet,
-    plannedWorkingInddPath,
-    plannedWorkingIdmlPath,
-    plannedDerivativeInddPath,
-    plannedProofPdfPath,
+    docxStat: verifiedInputs.docxStat,
+    docxBuffer: gatedInputs.docxBuffer,
+    templateStatBefore: verifiedInputs.templateStatBefore,
+    composedIdmlStatBefore: verifiedInputs.composedIdmlStatBefore,
+    composedPreDispatch: gatedInputs.composedPreDispatch,
+    placementGuards: gatedInputs.placementGuards,
+    approvedSet: gatedInputs.approvedSet,
+    ...plannedPaths,
     runner,
     recoveryStore,
     jobLifecycleHooks,
