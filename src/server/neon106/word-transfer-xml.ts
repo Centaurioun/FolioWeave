@@ -363,6 +363,19 @@ function assertNeutralDirectionInSource(xmlParts: ReadonlyMap<string, string>, p
   }
 }
 
+function verifyTransferMetadata(state: TransferInspectionState, entries: Awaited<ReturnType<typeof openTransferXml>>['entries']): void {
+  if (!state.cursorStart && !state.usesDisabledRunDirection) return;
+  const xmlParts = scanArchiveXmlEntries(entries);
+  if (state.cursorStart) verifyCursorReferenceCount(state, xmlParts);
+  if (state.usesDisabledRunDirection) assertNeutralDirectionInSource(xmlParts, state.paragraphs);
+}
+
+function verifyCursorReferenceCount(state: TransferInspectionState, xmlParts: ReadonlyMap<string, string>): void {
+  if (!state.cursorRangeClosed) refuseTransfer('bookmark');
+  const mentions = [...xmlParts.values()].reduce((count, xml) => count + (xml.match(/_GoBack/g)?.length ?? 0), 0);
+  if (mentions !== 1) refuseTransfer('bookmark');
+}
+
 export async function inspectTransferXml(bytes: Buffer) {
   const {body, entries} = await openTransferXml(bytes);
   const state: TransferInspectionState = {
@@ -376,12 +389,7 @@ export async function inspectTransferXml(bytes: Buffer) {
     if (tag !== 'w:p') refuseTransfer();
     state.paragraphs.push(inspectParagraphElement(node, state));
   }
-  const scan = state.cursorStart || state.usesDisabledRunDirection ? scanArchiveXmlEntries(entries) : undefined;
-  if (state.cursorStart && scan) {
-    const mentions = [...scan.values()].reduce((count, xml) => count + (xml.match(/_GoBack/g)?.length ?? 0), 0);
-    if (!state.cursorRangeClosed || mentions !== 1) refuseTransfer('bookmark');
-  }
-  if (state.usesDisabledRunDirection && scan) assertNeutralDirectionInSource(scan, state.paragraphs);
+  verifyTransferMetadata(state, entries);
   return {
     paragraphs: state.paragraphs,
     properties: [...state.properties].sort(),
