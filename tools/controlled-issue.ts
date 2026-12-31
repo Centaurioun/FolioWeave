@@ -48,8 +48,9 @@ const NativeReplySchema = z.object({
   projectId: z.string(),
   runRef: z.string(),
   stage: stages,
-  record: z.object({ status: z.string() }).passthrough(),
-  nextStage: stages.nullable(),
+  requestId: hash,
+  state: z.string(),
+  requiresOperatorApproval: z.literal(true).optional(),
   publicationApproved: z.literal(false),
 });
 
@@ -163,20 +164,16 @@ async function executeNativeStageStep(
     });
     const reply = NativeReplySchema.parse(raw);
     sent.add(reply.stage);
-    const failed =
-      reply.record.status === 'failed' ||
-      reply.record.status === 'rolled-back' ||
-      reply.record.status === 'reconciliation-required';
-    if (!failed && sent.size < config.maxProposals && reply.nextStage) {
-      return { continueLoop: true };
-    }
     return {
       continueLoop: false,
       output: {
         ...selection,
         stage: reply.stage,
-        nativeRecord: reply.record,
-        nextStage: reply.nextStage,
+        receipt: {
+          requestId: reply.requestId,
+          state: reply.state,
+          requiresOperatorApproval: true,
+        },
         proposed: sent.size,
         publicationApproved: false,
         next: 'resume_issue_run',

@@ -25,6 +25,7 @@ import {
   proposalStatus,
 } from './agent-proposal-store.ts';
 import { withProjectWriterOperation } from './writer-authority.ts';
+import { advanceNativeStage } from './production/neon106/native-stage-executor.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -134,6 +135,7 @@ interface ProposalExecutionContext {
   requestId: string;
   proposal: AgentProposal;
   composition: IssueCompositionService;
+  actorId?: string;
 }
 
 function isProposalExpired(proposal: AgentProposal): boolean {
@@ -444,8 +446,38 @@ function applyBindStoriesAction(
 
 type LayoutOrIngestAction = Extract<
   ProposalAction,
-  { kind: 'bind_stories' | 'compose_idml' | 'create_issue' | 'import_files' }
+  { kind: 'bind_stories' | 'compose_idml' | 'create_issue' | 'import_files' | 'advance_native_stage' }
 >;
+
+async function applyAdvanceNativeStageAction(
+  ctx: ProposalExecutionContext,
+  action: Extract<ProposalAction, { kind: 'advance_native_stage' }>,
+): Promise<ProposalReceipt> {
+  const result = await advanceNativeStage(
+    ctx.root,
+    ctx.repo,
+    { projectId: action.projectId, runRef: action.runRef },
+    {
+      stage: action.stage,
+      expectedDigest: action.expectedDigest,
+      allowLaunch: action.allowLaunch,
+      nativeDocumentId: action.nativeDocumentId,
+      nativeDocumentPath: action.nativeDocumentPath,
+      minimumPpi: action.minimumPpi,
+      retouchedLayoutFileId: action.retouchedLayoutFileId,
+      retouchedLayoutSha256: action.retouchedLayoutSha256,
+      actorId: ctx.actorId,
+    },
+  );
+  return {
+    requestId: ctx.requestId,
+    state: 'applied',
+    projectId: action.projectId,
+    stage: result.stage,
+    ...(result.record.executionRunId ? { executionRunId: result.record.executionRunId } : {}),
+    ...(result.record.jobId ? { jobId: result.record.jobId } : {}),
+  };
+}
 
 function dispatchLayoutOrIngestAction(
   ctx: ProposalExecutionContext,
@@ -460,6 +492,8 @@ function dispatchLayoutOrIngestAction(
       return applyCreateIssueAction(ctx, action);
     case 'import_files':
       return applyInboxIngestAction(ctx, action);
+    case 'advance_native_stage':
+      return applyAdvanceNativeStageAction(ctx, action);
   }
 }
 
@@ -494,6 +528,7 @@ export async function applyProposal(
   requestId: string,
   proposal: AgentProposal,
   composition: IssueCompositionService,
+  actorId?: string,
 ): Promise<ProposalReceipt> {
   const { action, before } = proposal;
   if (isOutsideProposalWindow(proposal, Date.now())) {
@@ -502,7 +537,7 @@ export async function applyProposal(
   if (proposalBaseline(repo, action) !== before) {
     return { requestId, state: 'stale' };
   }
-  const ctx: ProposalExecutionContext = { repo, root, inbox, archive, requestId, proposal, composition };
+  const ctx: ProposalExecutionContext = { repo, root, inbox, archive, requestId, proposal, composition, actorId };
   if (action.kind === 'create_project') {
     return applyCreateProjectAction(ctx, action);
   }
@@ -552,8 +587,11 @@ export async function applyAutomaticProposal(
       return currentStatus as ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' };
     }
     const loaded = await loadProposal(input.root, input.requestId);
-    if (input.retireStale || !canAutoApplyProposalAction(loaded.action)) {
+    if (input.retireStale) {
       return finishProposal(input.root, { requestId: input.requestId, state: 'stale' });
+    }
+    if (!canAutoApplyProposalAction(loaded.action)) {
+      return currentStatus as ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' };
     }
     const actorId = input.actorId ?? 'local-automation';
     const decision = input.decision ?? 'apply-local-draft';

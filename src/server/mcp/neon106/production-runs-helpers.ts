@@ -1,11 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { IssueDraft, ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
 import { sourceForPlan } from '../../agent-layout.ts';
 import { buildIssueDraft } from '../../agent-proposal-actions.ts';
 import { localDraftWriterRunning, fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
 import { IssueError } from '../../production/issue.ts';
+import { prepareNativeStageProposal } from '../../production/neon106/native-run-stages.ts';
 import { isNativeRunStep, type RunStep } from '../../production/neon106/run-storage.ts';
-import { advanceNativeStage, nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
+import { nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { bounded } from '../production-responses.ts';
 import type { registerAgentProposals } from '../agent-proposals.ts';
@@ -372,25 +374,44 @@ async function advanceNativeControlledStep(
   });
   if (!canSubmit) return { kind: 'finish', view };
   try {
-    const advanced = await advanceNativeStage(params.root, await params.read(), params.selection, {
+    const prepared = await prepareNativeStageProposal(params.root, await params.read(), params.selection, {
       expectedDigest,
       stage,
     });
-    proposed.add(stage);
-    const next = await nextRunStep(params.root, await params.read(), params.selection);
-    if (params.maxProposals <= proposed.size || advanced.record.status === 'failed' || advanced.record.status === 'rolled-back') {
-      return { kind: 'finish', view: { stage, nativeRecord: advanced.record, nextStage: advanced.nextStage } };
-    }
-    return { kind: 'continue', step: next };
+    const response = await params.submit(randomUUID(), {
+      kind: 'advance_native_stage',
+      projectId: params.selection.projectId,
+      runRef: params.selection.runRef,
+      stage: prepared.stage,
+      expectedDigest: prepared.expectedDigest,
+      allowLaunch: false,
+    });
+    if (response.isError) return { kind: 'reply', response };
+    const receipt = JSON.parse(response.content[0]!.text) as { requestId?: string; state?: string };
+    proposed.add(prepared.stage);
+    return {
+      kind: 'finish',
+      view: {
+        stage: prepared.stage,
+        expectedDigest: prepared.expectedDigest,
+        reason: 'await-editor',
+        requestId: receipt.requestId,
+        state: receipt.state,
+        requiresOperatorApproval: true,
+        next: 'inspect_native_stages',
+        publicationApproved: false,
+        printReady: false,
+      },
+    };
   } catch (error) {
-    const code = error instanceof IssueError ? error.message : 'NATIVE_STAGE_UNAVAILABLE';
+    const code = error instanceof IssueError ? error.message : 'NATIVE_STAGE_PROPOSAL_UNAVAILABLE';
     return {
       kind: 'finish',
       view: {
         ...view,
         stage,
-        reason: code === 'NATIVE_HOST_UNAVAILABLE' ? 'native-host-unavailable' : code,
-        next: 'get_native_bridge_status',
+        reason: code,
+        next: 'inspect_native_stages',
       },
     };
   }

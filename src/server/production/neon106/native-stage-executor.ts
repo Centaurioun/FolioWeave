@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath } from 'node:fs/promises';
+import { ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
 import {
   isIssueCompositionRecordComplete,
   validateStoryTarget,
@@ -18,16 +19,15 @@ import {
   saveAndVerifyReopenInddDerivative,
   updateTocAndFolios,
 } from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
-import { fingerprint } from '../../agent-proposal-store.ts';
 import { compileArticleForComposition } from '../../compiled-manuscript-composition.ts';
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
 import {
+  computeNativeStageDigest,
   createEmptyNativeStageLedger,
   readNativeStageLedger,
   resolveNextNativeStageFromLedger,
@@ -36,13 +36,17 @@ import {
   type NativeStageLedger,
   type NativeStageRecord,
 } from './native-run-stages.ts';
+import { runNativeStageInDaemonCoordinator } from './native-stage-daemon-worker.ts';
 import {
+  collectCanonicalSourceFilesToProtect,
   evaluateNativeImageAndLinkQc,
   executeAllSelectiveRevisions,
   resolveOrOpenComposeTargetDocument,
   resolveTargetDocumentForStage,
 } from './native-stage-document.ts';
 import { lookupPastStep, type NativeRunStep, type RunSelectionData } from './run-storage.ts';
+
+export { computeNativeStageDigest };
 
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
 type IdmlReport = NonNullable<ReturnType<ProjectRepository['getIdmlReport']>>;
@@ -60,6 +64,8 @@ export interface NativeStageExecutionOptions {
   readonly minimumPpi?: number;
   readonly popplerSearchDirs?: readonly string[];
   readonly env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
+  readonly actorId?: string;
+  readonly hostLockPath?: string;
 }
 
 export interface NativeStageContext {
@@ -72,26 +78,6 @@ export interface NativeStageContext {
   readonly runDir: string;
   readonly runner: AppleEventScriptRunner;
   readonly options: NativeStageExecutionOptions;
-}
-
-export function computeNativeStageDigest(params: {
-  selection: RunSelectionData;
-  plan: IssuePlan;
-  compositionId: string;
-  derivativeSha256: string;
-  stage: NativeRunStep;
-  ledger: NativeStageLedger | null;
-}): string {
-  return fingerprint([
-    'native-stage-v1',
-    params.selection,
-    params.plan.planId,
-    params.plan.version,
-    params.compositionId,
-    params.derivativeSha256,
-    params.stage,
-    params.ledger?.stages ?? {},
-  ]);
 }
 
 function makeStageDigest(ctx: NativeStageContext, stage: NativeRunStep): string {
@@ -397,12 +383,17 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
   }
   const inddPath = path.join(ctx.runDir, `derivative-${ctx.selection.runRef.slice(0, 12)}.indd`);
   const pdfPath = path.join(ctx.runDir, `proof-${ctx.selection.runRef.slice(0, 12)}.pdf`);
+  const sourceFilesToProtect = await collectCanonicalSourceFilesToProtect(
+    ctx,
+    inddPath,
+    targetDocument.filePath,
+  );
   const indd = await saveAndVerifyReopenInddDerivative({
     runDir: ctx.runDir,
     targetDocument: { nativeDocumentId: docId, filePath: targetDocument.filePath },
     allowUnsavedTarget: targetDocument.filePath === null || targetDocument.filePath.endsWith('.idml'),
     destinationInddPath: inddPath,
-    sourceFilesToProtect: [],
+    sourceFilesToProtect,
     runner: ctx.runner,
   });
   const activeDocId = indd.reopenedNativeDocumentId ?? docId;
@@ -517,13 +508,43 @@ const STAGE_HANDLERS: Readonly<Record<NativeRunStep, (ctx: NativeStageContext) =
   three_way_revision: runThreeWayRevisionStage,
 };
 
-async function ensurePrivateRunDir(root: string, runRef: string): Promise<string> {
+async function verifyPrivateDirectorySegment(
+  segmentPath: string,
+  requireStrictMode: boolean,
+): Promise<void> {
+  const info = await lstat(segmentPath);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new IssueError('RUN_DIR_NOT_PRIVATE');
+  }
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new IssueError('RUN_DIR_NOT_PRIVATE');
+  }
+  if (requireStrictMode && (info.mode & 0o077) !== 0) {
+    throw new IssueError('RUN_DIR_NOT_PRIVATE');
+  }
+}
+
+export async function ensurePrivateRunDir(root: string, runRef: string): Promise<string> {
+  const parsedRunRef = ProposalHash.safeParse(runRef);
+  if (!parsedRunRef.success) {
+    throw new IssueError('RUN_DIR_NOT_PRIVATE');
+  }
   const canonicalRoot = await realpath(root);
-  const dir = path.join(canonicalRoot, '.local', 'artifacts', 'publishing', `run-${runRef.slice(0, 16)}`);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const info = await stat(dir);
-  if ((info.mode & 0o077) !== 0) throw new IssueError('RUN_DIR_NOT_PRIVATE');
-  return dir;
+  const segments = ['.local', 'artifacts', 'publishing', `run-${parsedRunRef.data.slice(0, 16)}`];
+  let current = canonicalRoot;
+  for (let i = 0; i < segments.length; i += 1) {
+    current = path.join(current, segments[i]!);
+    await mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    await verifyPrivateDirectorySegment(current, i >= 2);
+  }
+  const canonicalDir = await realpath(current);
+  const rel = path.relative(canonicalRoot, canonicalDir);
+  if (canonicalDir !== current || !rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new IssueError('RUN_DIR_NOT_PRIVATE');
+  }
+  return canonicalDir;
 }
 
 function resolveCompositionForRun(repo: ProjectRepository, plan: IssuePlan): CompositionRecord {
@@ -644,19 +665,28 @@ async function runStageWithRunningAndReconciliationGuards(params: {
   runDir: string;
   runner: AppleEventScriptRunner;
   options: NativeStageExecutionOptions;
+  executionRunId: string;
+  jobId: string;
 }): Promise<NativeStageRecord> {
-  const { root, ledger, nextStage, currentDigest } = params;
+  const { root, ledger, nextStage, currentDigest, executionRunId, jobId } = params;
   const runningAt = new Date().toISOString();
   const runningLedger = await writeNativeStageLedger(root, {
     ...ledger,
     updatedAt: runningAt,
     stages: {
       ...ledger.stages,
-      [nextStage]: { stage: nextStage, status: 'running', updatedAt: runningAt, digest: currentDigest },
+      [nextStage]: {
+        stage: nextStage,
+        status: 'running',
+        updatedAt: runningAt,
+        digest: currentDigest,
+        executionRunId,
+        jobId,
+      },
     },
   });
   try {
-    return await STAGE_HANDLERS[nextStage]({
+    const result = await STAGE_HANDLERS[nextStage]({
       root,
       repo: params.repo,
       selection: params.selection,
@@ -667,6 +697,11 @@ async function runStageWithRunningAndReconciliationGuards(params: {
       runner: params.runner,
       options: params.options,
     });
+    return {
+      ...result,
+      executionRunId,
+      jobId,
+    };
   } catch (error) {
     const failedAt = new Date().toISOString();
     const { errorCode, reason } = extractFailureDetails(error);
@@ -681,6 +716,8 @@ async function runStageWithRunningAndReconciliationGuards(params: {
           status: 'reconciliation-required',
           updatedAt: failedAt,
           digest: currentDigest,
+          executionRunId,
+          jobId,
           ...(knownDocId ? { documentId: knownDocId } : {}),
           errorCode,
           reason,
@@ -697,48 +734,68 @@ export async function advanceNativeStage(
   selection: RunSelectionData,
   options: NativeStageExecutionOptions = {},
 ): Promise<{ ledger: NativeStageLedger; stage: NativeRunStep; record: NativeStageRecord; nextStage: NativeRunStep | null }> {
-  const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
-  if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
-  try {
-    const plan = await resolvePlanForNativeRun(root, repo, selection);
-    const composition = resolveCompositionForRun(repo, plan);
-    const ledger = await loadOrInitLedger({ root, selection, plan, composition });
-    const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
-    const { nextStage, currentDigest } = selectTargetStageAndVerifyDigest({
-      selection,
-      plan,
-      composition,
-      ledger,
-      options,
-      requiresThreeWay,
-    });
-    const runner = await resolveStageRunner({ root, options });
-    const runDir = await ensurePrivateRunDir(root, selection.runRef);
-    const record = await runStageWithRunningAndReconciliationGuards({
-      root,
-      repo,
-      selection,
-      plan,
-      composition,
-      ledger,
-      nextStage,
-      currentDigest,
-      runDir,
-      runner,
-      options,
-    });
-    const saved = await writeNativeStageLedger(root, {
-      ...ledger,
-      updatedAt: new Date().toISOString(),
-      stages: { ...ledger.stages, [nextStage]: record },
-    });
-    return {
-      ledger: saved,
-      stage: nextStage,
-      record,
-      nextStage: resolveNextNativeStageFromLedger({ ledger: saved, requiresThreeWayRevision: requiresThreeWay }),
-    };
-  } finally {
-    await lease.lease.release();
-  }
+  const plan = await resolvePlanForNativeRun(root, repo, selection);
+  const composition = resolveCompositionForRun(repo, plan);
+  const ledger = await loadOrInitLedger({ root, selection, plan, composition });
+  const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
+  const { nextStage, currentDigest } = selectTargetStageAndVerifyDigest({
+    selection,
+    plan,
+    composition,
+    ledger,
+    options,
+    requiresThreeWay,
+  });
+  const runner = await resolveStageRunner({ root, options });
+  const runDir = await ensurePrivateRunDir(root, selection.runRef);
+
+  const coordinated = await runNativeStageInDaemonCoordinator({
+    root,
+    repo,
+    selection,
+    actorId: options.actorId,
+    stage: nextStage,
+    expectedDigest: currentDigest,
+    planId: plan.planId,
+    planVersion: plan.version,
+    compositionId: composition.compositionId,
+    derivativeSha256: composition.derivativeSha256,
+    idmlSourceFileId: composition.idmlSourceFileId,
+    idmlSourceSha256: composition.idmlSourceSha256,
+    derivativeArtifactId: composition.derivativeArtifactId,
+    runDir,
+    hostLockPath: options.hostLockPath,
+    executeStage: ({ executionRunId, jobId }) =>
+      runStageWithRunningAndReconciliationGuards({
+        root,
+        repo,
+        selection,
+        plan,
+        composition,
+        ledger,
+        nextStage,
+        currentDigest,
+        runDir,
+        runner,
+        options,
+        executionRunId,
+        jobId,
+      }),
+    writeTerminalLedger: (record) =>
+      writeNativeStageLedger(root, {
+        ...ledger,
+        updatedAt: new Date().toISOString(),
+        stages: { ...ledger.stages, [nextStage]: record },
+      }),
+  });
+
+  return {
+    ledger: coordinated.ledger,
+    stage: nextStage,
+    record: coordinated.record,
+    nextStage: resolveNextNativeStageFromLedger({
+      ledger: coordinated.ledger,
+      requiresThreeWayRevision: requiresThreeWay,
+    }),
+  };
 }

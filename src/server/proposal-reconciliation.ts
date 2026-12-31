@@ -1,5 +1,6 @@
 import { isIssueCompositionRecordComplete } from '../../packages/contracts/src/index.ts';
 import { loadProposal, proposalStatus } from './agent-proposal-store.ts';
+import { readNativeStageLedger } from './production/neon106/native-run-stages.ts';
 import type { ProjectRepository } from './repository.ts';
 
 export async function observeProposal(repo: ProjectRepository, root: string, requestId: string) {
@@ -20,6 +21,19 @@ export async function observeProposal(repo: ProjectRepository, root: string, req
       return { position: index + 1, matches: files.length, status: files.length === 1 ? files[0].status : null };
     });
     return { ...base, archiveIntegrityVerified: false, matches };
+  }
+  if (action.kind === 'advance_native_stage') {
+    const ledger = await readNativeStageLedger(root, { projectId: action.projectId, runRef: action.runRef });
+    const stageRecord = ledger?.stages[action.stage];
+    return {
+      ...base,
+      stage: action.stage,
+      stageStatus: stageRecord?.status ?? 'pending',
+      executionRunId: stageRecord?.executionRunId ?? null,
+      jobId: stageRecord?.jobId ?? null,
+      publicationApproved: false,
+      printReady: false,
+    };
   }
   if (action.kind === 'profile_template') {
     const draft = state.issuePlans.find(p => p.planId === 'template-' + action.digest.slice(0,32) &&

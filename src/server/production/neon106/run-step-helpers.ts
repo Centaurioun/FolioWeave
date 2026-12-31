@@ -129,6 +129,21 @@ export async function checkRequestQueues(
     cursor = batch.nextCursor;
     if (i === 11) return makeStopResult(selection, 'inspect-request-history', { cursor });
   }
+  const nativeLedger = await readNativeStageLedger(root, selection);
+  const blockedStageEntry = Object.entries(nativeLedger?.stages ?? {}).find(
+    ([, rec]) => rec && (rec.status === 'running' || rec.status === 'reconciliation-required'),
+  );
+  if (blockedStageEntry) {
+    const [blockedStage, blockedRec] = blockedStageEntry;
+    return makeStopResult(selection, 'reconcile-native-stage', {
+      stage: blockedStage,
+      state: blockedRec!.status,
+      errorCode: blockedRec!.errorCode,
+      stageReason: blockedRec!.reason,
+      readyForNativeStage: false,
+      next: 'inspect_native_stages',
+    });
+  }
   const queue = await pendingProposals(root);
   if (queue.length === 32) return makeStopResult(selection, 'review-pending-queue');
   const pending = queue.filter(

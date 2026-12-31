@@ -10,11 +10,11 @@ import type { ProjectRepository } from '../../repository.ts';
 import { IssueError } from '../issue.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
 import {
+  computeNativeStageDigest,
   readNativeStageLedger,
   resolveNextNativeStageFromLedger,
   resolvePlanIdFromSavedRecipe,
 } from './native-run-stages.ts';
-import { computeNativeStageDigest } from './native-stage-executor.ts';
 import { lookupPastStep, NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS, type RunSelectionData } from './run-storage.ts';
 
 async function resolveRunPlanAndComposition(root: string, repo: ProjectRepository, selection: RunSelectionData) {
@@ -89,6 +89,8 @@ export async function inspectNativeStages(
       kind: 'native' as const,
       status: rec?.status ?? (step === 'three_way_revision' && !requiresThreeWay ? 'skipped' : 'pending'),
       updatedAt: rec?.updatedAt ?? null,
+      executionRunId: rec?.executionRunId ?? null,
+      jobId: rec?.jobId ?? null,
       documentId: rec?.documentId ?? null,
       workingDocumentPath: rec?.workingDocumentPath ?? null,
       derivativeInddSha256: rec?.derivativeInddSha256 ?? null,

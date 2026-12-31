@@ -1,34 +1,41 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { ProposalHash, ProposalId } from '../../../../packages/contracts/src/agent-proposals.ts';
+import {
+  ProposalHash,
+  ProposalId,
+  RelativeNativeArtifactRef,
+} from '../../../../packages/contracts/src/agent-proposals.ts';
 import { evaluateLiveNativeBridgeStatus } from '../../../../packages/native-bridge/src/live-bridge-status.ts';
 import { localDraftWriterRunning } from '../../agent-proposal-store.ts';
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import {
-  advanceNativeStage,
   inspectNativeImageQc,
   inspectNativeStages,
   inspectNativeTocAndFolios,
   inspectThreeWayRevision,
-  RunSelection,
-} from '../../production/run.ts';
+} from '../../production/neon106/native-stage-inspector.ts';
+import { prepareNativeStageProposal } from '../../production/neon106/native-run-stages.ts';
 import { NATIVE_RUN_STEPS } from '../../production/neon106/run-storage.ts';
+import { RunSelection } from '../../production/run.ts';
 import type { Settings } from '../../production/issue.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { proposalHints } from '../agent-proposals.ts';
+import { proposalHints, type registerAgentProposals } from '../agent-proposals.ts';
 import { bounded, failure, readHints } from '../production-responses.ts';
 import { isExplicitAutoLocalMode } from '../standalone-auto-writer.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
+type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
 
 const ADVANCE_NATIVE_STAGE_SCHEMA = RunSelection.extend({
+  requestKey: z.string().uuid().optional(),
   expectedDigest: ProposalHash.optional(),
   stage: z.enum(NATIVE_RUN_STEPS).optional(),
   allowLaunch: z.boolean().default(false),
   nativeDocumentId: z.union([z.number().int().positive(), z.string().trim().min(1).max(160)]).optional(),
-  nativeDocumentPath: z.string().trim().min(1).max(1024).nullable().optional(),
+  nativeDocumentPath: RelativeNativeArtifactRef.nullable().optional(),
   minimumPpi: z.number().int().min(1).max(2400).optional(),
   retouchedLayoutFileId: ProposalId.optional(),
   retouchedLayoutSha256: ProposalHash.optional(),
@@ -162,19 +169,21 @@ export function registerNativeStageExecutionTools(
   server: McpServer,
   read: RepoReader,
   settings: Settings,
+  submit: ProposalSubmitter,
 ): void {
   server.registerTool(
     'advance_native_stage',
     {
-      title: 'Execute or advance the next native InDesign workflow stage',
+      title: 'Propose advancing the next native InDesign workflow stage',
       description:
-        'Advance one native stage (native_compose, native_reflow, native_image_qc, native_toc_convergence, native_proof_render, three_way_revision) using the shared core and single-writer lease. Fails closed if the native InDesign host is unavailable. Never approves publication.',
+        'Validate stage digest and contained document reference, then submit a pending native stage execution proposal for explicit operator approval in the local daemon. Never invokes osascript or mutates Adobe InDesign directly from MCP. Never approves publication.',
       annotations: proposalHints,
       inputSchema: ADVANCE_NATIVE_STAGE_SCHEMA,
     },
     async (input) => {
       try {
         const {
+          requestKey,
           expectedDigest,
           stage,
           allowLaunch,
@@ -185,22 +194,40 @@ export function registerNativeStageExecutionTools(
           retouchedLayoutSha256,
           ...selection
         } = input;
-        const result = await advanceNativeStage(settings.root, await read(), selection, {
-          expectedDigest,
+        const prepared = await prepareNativeStageProposal(settings.root, await read(), selection, {
           stage,
-          allowLaunch,
-          nativeDocumentId,
-          nativeDocumentPath,
-          minimumPpi,
-          retouchedLayoutFileId,
-          retouchedLayoutSha256,
+          expectedDigest,
         });
+        const response = await submit(requestKey ?? randomUUID(), {
+          kind: 'advance_native_stage',
+          projectId: selection.projectId,
+          runRef: selection.runRef,
+          stage: prepared.stage,
+          expectedDigest: prepared.expectedDigest,
+          allowLaunch,
+          ...(nativeDocumentId !== undefined ? { nativeDocumentId } : {}),
+          ...(nativeDocumentPath !== undefined ? { nativeDocumentPath } : {}),
+          ...(minimumPpi !== undefined ? { minimumPpi } : {}),
+          ...(retouchedLayoutFileId !== undefined ? { retouchedLayoutFileId } : {}),
+          ...(retouchedLayoutSha256 !== undefined ? { retouchedLayoutSha256 } : {}),
+        });
+        if (response.isError) return response;
+        const receipt = JSON.parse(response.content[0]!.text) as {
+          requestId: string;
+          state: string;
+          requiresPairedEditor?: boolean;
+          expiresInMinutesAtCreation?: number;
+        };
         return bounded({
           projectId: selection.projectId,
           runRef: selection.runRef,
-          stage: result.stage,
-          record: result.record,
-          nextStage: result.nextStage,
+          stage: prepared.stage,
+          expectedDigest: prepared.expectedDigest,
+          requestId: receipt.requestId,
+          state: receipt.state,
+          requiresOperatorApproval: true,
+          proposal: receipt,
+          next: 'inspect_native_stages',
           publicationApproved: false,
           printReady: false,
         });

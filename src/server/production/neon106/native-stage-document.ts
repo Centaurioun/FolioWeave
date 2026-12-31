@@ -1,7 +1,7 @@
 import { stampNativeStoryAnchors } from '../../../../packages/idml-core/src/composer/native-story-anchors.ts';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -39,6 +39,132 @@ export interface TargetDocumentHandle {
 
 function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function assertPathContained(canonicalRoot: string, canonicalTarget: string): void {
+  const rel = path.relative(canonicalRoot, canonicalTarget);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+}
+
+export async function resolveContainedRunDocumentPath(
+  runDir: string,
+  rawPath: string,
+): Promise<string> {
+  if (typeof rawPath !== 'string' || rawPath.trim().length === 0 || /[\u0000-\u001f\u007f]/.test(rawPath)) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  const canonicalRunDir = await realpath(runDir);
+  const candidate = path.isAbsolute(rawPath)
+    ? path.resolve(rawPath)
+    : path.resolve(canonicalRunDir, rawPath);
+  assertPathContained(canonicalRunDir, candidate);
+  let statInfo: Awaited<ReturnType<typeof lstat>>;
+  try {
+    statInfo = await lstat(candidate);
+  } catch {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  if (statInfo.isSymbolicLink() || !statInfo.isFile()) {
+    throw new IssueError('NATIVE_DOCUMENT_PATH_OUTSIDE_RUN_DIR');
+  }
+  const checked = await verifyAndHashRegularFile(candidate);
+  assertPathContained(canonicalRunDir, checked.canonicalPath);
+  return checked.canonicalPath;
+}
+
+async function writeImmutableReadOnlyCopy(
+  destPath: string,
+  bytes: Buffer,
+  expectedSha256: string,
+): Promise<string> {
+  try {
+    const handle = await open(
+      destPath,
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+      0o400,
+    );
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    const existing = await verifyAndHashRegularFile(destPath);
+    if (existing.sha256 !== expectedSha256) {
+      throw new IssueError('SOURCE_FILE_PROTECTION_HASH_MISMATCH');
+    }
+    return existing.canonicalPath;
+  }
+  const verified = await verifyAndHashRegularFile(destPath);
+  if (verified.sha256 !== expectedSha256) {
+    throw new IssueError('SOURCE_FILE_PROTECTION_HASH_MISMATCH');
+  }
+  return verified.canonicalPath;
+}
+
+export async function collectCanonicalSourceFilesToProtect(
+  ctx: NativeStageContext,
+  destinationInddPath: string,
+  targetFilePath: string | null,
+): Promise<string[]> {
+  const canonicalRunDir = await realpath(ctx.runDir);
+  const resolvedDest = path.resolve(destinationInddPath);
+  const protectedDir = path.join(canonicalRunDir, 'protected-sources');
+  await mkdir(protectedDir, { recursive: true, mode: 0o700 });
+  const protectedPaths = new Set<string>();
+
+  for (const item of ctx.plan.articles) {
+    const article = ctx.repo.getArticle(item.articleId);
+    const file = article ? ctx.repo.getFile(article.sourceFileId) : undefined;
+    const bytes = file ? ctx.repo.getFileBuffer(file.fileId) : undefined;
+    if (!file || !bytes) continue;
+    const digest = sha256Hex(bytes);
+    if (digest !== file.sha256) {
+      throw new IssueError('SOURCE_FILE_PROTECTION_HASH_MISMATCH');
+    }
+    const docxCopyPath = path.join(protectedDir, `source-${digest.slice(0, 16)}.docx`);
+    const canonicalDocx = await writeImmutableReadOnlyCopy(docxCopyPath, bytes, digest);
+    if (path.resolve(canonicalDocx) !== resolvedDest) {
+      protectedPaths.add(canonicalDocx);
+    }
+  }
+
+  const composedWorking = ctx.ledger.stages.native_compose?.workingDocumentPath;
+  if (composedWorking) {
+    const canonicalComposed = await resolveContainedRunDocumentPath(canonicalRunDir, composedWorking);
+    if (path.resolve(canonicalComposed) !== resolvedDest) {
+      protectedPaths.add(canonicalComposed);
+    }
+  } else if (ctx.composition.derivativeArtifactId) {
+    const reader = await LocalArtifactStore.openProductionReader(path.join(ctx.root, 'artifacts-v1'));
+    const composedBytes = await reader.read(ctx.composition.derivativeArtifactId);
+    const composedSha = sha256Hex(composedBytes);
+    if (composedSha !== ctx.composition.derivativeSha256) {
+      throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
+    }
+    const composedCopy = path.join(protectedDir, `composed-${composedSha.slice(0, 16)}.idml`);
+    const canonicalComposed = await writeImmutableReadOnlyCopy(composedCopy, composedBytes, composedSha);
+    if (path.resolve(canonicalComposed) !== resolvedDest) {
+      protectedPaths.add(canonicalComposed);
+    }
+  }
+
+  for (const candidate of [ctx.ledger.stages.native_proof_render?.derivativeInddPath, targetFilePath]) {
+    if (!candidate) continue;
+    const canonicalCandidate = await resolveContainedRunDocumentPath(canonicalRunDir, candidate);
+    if (path.resolve(canonicalCandidate) !== resolvedDest) {
+      protectedPaths.add(canonicalCandidate);
+    }
+  }
+
+  if (protectedPaths.size === 0) {
+    throw new IssueError('SOURCE_FILES_TO_PROTECT_REQUIRED');
+  }
+  return [...protectedPaths];
 }
 
 async function ensureMaterializedDerivativeIdml(
@@ -115,14 +241,17 @@ export async function resolveOrOpenComposeTargetDocument(
   storyIds: readonly string[],
 ): Promise<TargetDocumentHandle> {
   if (ctx.options.nativeDocumentId !== undefined) {
-    const filePath = ctx.options.nativeDocumentPath;
+    const filePath =
+      ctx.options.nativeDocumentPath !== undefined
+        ? ctx.options.nativeDocumentPath
+        : (ctx.ledger.stages.native_compose?.workingDocumentPath ?? null);
     if (filePath) {
-      const checked = await verifyAndHashRegularFile(filePath);
-      return { nativeDocumentId: String(ctx.options.nativeDocumentId), filePath: checked.canonicalPath };
+      const canonicalPath = await resolveContainedRunDocumentPath(ctx.runDir, filePath);
+      return { nativeDocumentId: String(ctx.options.nativeDocumentId), filePath: canonicalPath };
     }
     return {
       nativeDocumentId: String(ctx.options.nativeDocumentId),
-      filePath: filePath ?? ctx.ledger.stages.native_compose?.workingDocumentPath ?? null,
+      filePath: null,
     };
   }
   if (!ctx.composition.derivativeArtifactId) {
@@ -157,17 +286,17 @@ export async function resolveTargetDocumentForStage(
       : (prevProof?.derivativeInddPath ?? prevCompose?.workingDocumentPath ?? null);
   if (docId !== undefined && docId !== null && String(docId).trim().length > 0) {
     if (docPath) {
-      const checked = await verifyAndHashRegularFile(docPath);
-      return { nativeDocumentId: String(docId), filePath: checked.canonicalPath };
+      const canonicalPath = await resolveContainedRunDocumentPath(ctx.runDir, docPath);
+      return { nativeDocumentId: String(docId), filePath: canonicalPath };
     }
     return { nativeDocumentId: String(docId), filePath: null };
   }
   if (docPath) {
-    const checked = await verifyAndHashRegularFile(docPath);
+    const canonicalPath = await resolveContainedRunDocumentPath(ctx.runDir, docPath);
     return openTargetDocumentInNativeHost({
       runDir: ctx.runDir,
       runner: ctx.runner,
-      filePath: checked.canonicalPath,
+      filePath: canonicalPath,
       allowUnsaved: true,
       stepName: 'open-resumed-native-document',
     });
@@ -411,12 +540,17 @@ export async function executeAllSelectiveRevisions(
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
   const revisedInddPath = path.join(ctx.runDir, `revised-${ctx.selection.runRef.slice(0, 12)}.indd`);
+  const sourceFilesToProtect = await collectCanonicalSourceFilesToProtect(
+    ctx,
+    revisedInddPath,
+    targetDoc.filePath,
+  );
   const revisedIndd = await saveAndVerifyReopenInddDerivative({
     runDir: ctx.runDir,
     targetDocument: { nativeDocumentId: numDocId, filePath: targetDoc.filePath },
     allowUnsavedTarget: targetDoc.filePath === null,
     destinationInddPath: revisedInddPath,
-    sourceFilesToProtect: [],
+    sourceFilesToProtect,
     runner: ctx.runner,
   });
 

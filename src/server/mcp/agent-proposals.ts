@@ -4,7 +4,7 @@ import {
   IssueDraft, ProfileTemplate, ProjectDraft, ProposalHash, ReferenceEraDraft,
   type ProposalAction,
 } from '../../../packages/contracts/src/agent-proposals.ts';
-import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
+import { buildIssueDraft, canAutoApplyProposalAction, proposalBaseline } from '../agent-proposal-actions.ts';
 import {
   localDraftWriterRunning, enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
 } from '../agent-proposal-store.ts';
@@ -48,8 +48,9 @@ export function registerAgentProposals(
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
     let receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
-    const writerRunning = receipt.state === 'pending' && await localDraftWriterRunning(root);
-    const standaloneAuto = receipt.state === 'pending' && !writerRunning && isExplicitAutoLocalMode(env);
+    const autoEligible = canAutoApplyProposalAction(action);
+    const writerRunning = autoEligible && receipt.state === 'pending' && await localDraftWriterRunning(root);
+    const standaloneAuto = autoEligible && receipt.state === 'pending' && !writerRunning && isExplicitAutoLocalMode(env);
     if (writerRunning) {
       receipt = await waitForExternalDraftWriter(root, receipt.requestId);
     } else if (standaloneAuto) {

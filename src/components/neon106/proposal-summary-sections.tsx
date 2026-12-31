@@ -464,7 +464,8 @@ function ImportOrDraftSummary({
         | 'plan_images'
         | 'revise_issue'
         | 'compose_idml'
-        | 'bind_stories';
+        | 'bind_stories'
+        | 'advance_native_stage';
     }
   >;
 }) {
@@ -528,6 +529,18 @@ function ImportOrDraftSummary({
 export function ProposalSummary({ card }: { card: ProposalCard }) {
   const action = card.action;
   switch (action.kind) {
+    case 'advance_native_stage':
+      return (
+        <>
+          <p>
+            Yerel InDesign aşaması: <code>{action.stage}</code>
+          </p>
+          <p>
+            Çalıştırma referansı: <code>{action.runRef.slice(0, 12)}</code> · Onaylandıktan sonra yerel servis çalışanı
+            tarafından kilit ve yetki doğrulamasıyla yürütülür. Yayın onayı vermez.
+          </p>
+        </>
+      );
     case 'create_project':
       return <CreateProjectSummary action={action} />;
     case 'profile_template':

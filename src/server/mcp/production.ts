@@ -692,5 +692,5 @@ export function registerProduction(
   registerProofReviewAndSpreadTools(server, proof);
   registerProofStatusAndPageTools(server, proof);
   registerNativeStageInspectionTools(server, read, settings);
-  if (submit) registerNativeStageExecutionTools(server, read, settings);
+  if (submit) registerNativeStageExecutionTools(server, read, settings, submit);
 }

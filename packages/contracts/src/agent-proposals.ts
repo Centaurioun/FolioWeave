@@ -129,6 +129,35 @@ export const ProfileSelection = z.object({
   eraId: z.string().min(1).max(128), designVersion: z.number().int().positive(),
 }).strict();
 export const ProfileTemplate = ProfileSelection.extend({ layoutSha256: ProposalHash });
+export const RelativeNativeArtifactRef = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/)
+  .refine((value) => value !== '.' && value !== '..' && !value.includes('..'), {
+    message: 'Relative artifact identifier must not contain path traversal segments.',
+  });
+export const NativeStageStepName = z.enum([
+  'native_compose',
+  'native_reflow',
+  'native_image_qc',
+  'native_toc_convergence',
+  'native_proof_render',
+  'three_way_revision',
+]);
+export const NativeStageDraft = z.object({
+  projectId: ProposalId,
+  runRef: ProposalHash,
+  stage: NativeStageStepName,
+  expectedDigest: ProposalHash,
+  allowLaunch: z.boolean().default(false),
+  nativeDocumentId: z.union([z.number().int().positive(), z.string().trim().min(1).max(160)]).optional(),
+  nativeDocumentPath: RelativeNativeArtifactRef.nullable().optional(),
+  minimumPpi: z.number().int().min(1).max(2400).optional(),
+  retouchedLayoutFileId: ProposalId.optional(),
+  retouchedLayoutSha256: ProposalHash.optional(),
+}).strict();
 export const ProposalAction = z.discriminatedUnion('kind', [
   ProfileTemplate.extend({ kind: z.literal('profile_template'), digest: ProposalHash }),
   ReferenceEraDraft.extend({ kind: z.literal('reference_era'), digest: ProposalHash }),
@@ -137,6 +166,7 @@ export const ProposalAction = z.discriminatedUnion('kind', [
   RevisionDraft.extend({ kind: z.literal('revise_issue'), digest: ProposalHash }),
   BindingDraft.extend({ kind: z.literal('bind_stories') }),
   CompositionDraft.extend({ kind: z.literal('compose_idml'), digest: ProposalHash }),
+  NativeStageDraft.extend({ kind: z.literal('advance_native_stage') }),
   ProjectDraft.extend({ kind: z.literal('create_project') }),
   IssueDraft.extend({ kind: z.literal('create_issue') }),
   InboxSelection.extend({ kind: z.literal('import_files') }),
@@ -153,6 +183,9 @@ export const ProposalReceipt = z.object({
   planVersion: z.number().int().positive().optional(),
   eraId: z.string().max(80).optional(), designVersion: count.optional(),
   compositionId: z.string().min(1).max(160).optional(), derivativeSha256: ProposalHash.optional(),
+  stage: NativeStageStepName.optional(),
+  executionRunId: z.string().min(1).max(160).optional(),
+  jobId: z.string().min(1).max(160).optional(),
   nativeLayoutVerified: z.literal(false).optional(), overset: z.literal('not-measured').optional(),
   stored: z.number().int().nonnegative().optional(), duplicates: z.number().int().nonnegative().optional(),
   needsReview: z.number().int().nonnegative().optional(),

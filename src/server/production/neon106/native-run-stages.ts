@@ -2,14 +2,21 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ProposalHash, ProposalId } from '../../../../packages/contracts/src/agent-proposals.ts';
 import {
+  isIssueCompositionRecordComplete,
+  type IssueCompositionRecordV2,
+} from '../../../../packages/contracts/src/index.ts';
+import {
   NativeFontReconciliationEntrySchema,
   NativeFolioMismatchSchema,
   NativeProofPageImageSchema,
   NativeReflowAdjustmentRecordSchema,
   NativeStoryTargetCheckSchema,
 } from '../../../../packages/contracts/src/r14/native-composition-delivery.ts';
+import { fingerprint } from '../../agent-proposal-store.ts';
+import type { ProjectRepository } from '../../repository.ts';
 import { IssueError } from '../issue.ts';
 import {
+  lookupPastStep,
   NATIVE_RUN_STEPS,
   readValidatedPrivateJsonFile,
   recipeDirectory,
@@ -239,4 +246,106 @@ export function resolveNextNativeStageFromLedger(params: {
     }
   }
   return null;
+}
+
+type IssuePlanSummary = Pick<NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>, 'planId' | 'version'>;
+type CompleteCompositionRecord = IssueCompositionRecordV2 & { derivativeSha256: string };
+
+export function computeNativeStageDigest(params: {
+  selection: RunSelectionData;
+  plan: IssuePlanSummary;
+  compositionId: string;
+  derivativeSha256: string;
+  stage: NativeRunStep;
+  ledger: NativeStageLedger | null;
+}): string {
+  return fingerprint([
+    'native-stage-v1',
+    params.selection,
+    params.plan.planId,
+    params.plan.version,
+    params.compositionId,
+    params.derivativeSha256,
+    params.stage,
+    params.ledger?.stages ?? {},
+  ]);
+}
+
+export async function prepareNativeStageProposal(
+  root: string,
+  repo: ProjectRepository,
+  selection: RunSelectionData,
+  options: {
+    readonly stage?: NativeRunStep;
+    readonly expectedDigest?: string;
+  } = {},
+): Promise<{
+  readonly stage: NativeRunStep;
+  readonly expectedDigest: string;
+  readonly planId: string;
+  readonly planVersion: number;
+  readonly compositionId: string;
+  readonly derivativeSha256: string;
+}> {
+  const existingPlanId = await resolvePlanIdFromSavedRecipe(root, selection);
+  const creation = existingPlanId ? null : await lookupPastStep(root, selection, 'create_issue');
+  const createdPlanId = creation && 'planId' in creation ? creation.planId : undefined;
+  const planId = existingPlanId ?? createdPlanId;
+  if (!planId) throw new IssueError('PLAN_REQUIRED');
+  const plan = repo.getIssuePlan(planId);
+  if (!plan || plan.isSampleData || plan.projectId !== selection.projectId) {
+    throw new IssueError('PLAN_REQUIRED');
+  }
+  const composition = repo
+    .listIssueCompositions(plan.projectId)
+    .filter(
+      (r): r is CompleteCompositionRecord =>
+        isIssueCompositionRecordComplete(r) &&
+        r.planId === plan.planId &&
+        r.planVersion === plan.version &&
+        Boolean(r.derivativeSha256),
+    )
+    .at(-1);
+  if (!composition) throw new IssueError('APPLIED_COMPOSITION_REQUIRED');
+  const ledger =
+    (await readNativeStageLedger(root, selection, {
+      planId: plan.planId,
+      planVersion: plan.version,
+      compositionId: composition.compositionId,
+      derivativeSha256: composition.derivativeSha256,
+    })) ??
+    createEmptyNativeStageLedger({
+      projectId: selection.projectId,
+      runRef: selection.runRef,
+      planId: plan.planId,
+      planVersion: plan.version,
+      compositionId: composition.compositionId,
+      derivativeSha256: composition.derivativeSha256,
+    });
+  const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
+  const stage = options.stage ?? resolveNextNativeStageFromLedger({ ledger, requiresThreeWayRevision: requiresThreeWay });
+  if (!stage) throw new IssueError('ALL_NATIVE_STAGES_COMPLETED');
+  const existingRecord = ledger.stages[stage];
+  if (existingRecord && (existingRecord.status === 'running' || existingRecord.status === 'reconciliation-required')) {
+    throw new IssueError('RECONCILE_NATIVE_STAGE_FIRST');
+  }
+  const expectedDigest = computeNativeStageDigest({
+    selection,
+    plan,
+    compositionId: composition.compositionId,
+    derivativeSha256: composition.derivativeSha256,
+    stage,
+    ledger,
+  });
+  if (options.expectedDigest && options.expectedDigest !== expectedDigest) {
+    throw new IssueError('STEP_CHANGED_RESUME_FIRST');
+  }
+  return {
+    stage,
+    expectedDigest,
+    planId: plan.planId,
+    planVersion: plan.version,
+    compositionId: composition.compositionId,
+    derivativeSha256: composition.derivativeSha256,
+  };
 }

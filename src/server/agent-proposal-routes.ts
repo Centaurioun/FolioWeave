@@ -31,9 +31,11 @@ import {
   applyAutomaticProposal,
   applyProposal,
   buildIssueDraft,
+  canAutoApplyProposalAction,
   proposalBaseline,
   type ArchiveSource,
 } from './agent-proposal-actions.ts';
+import { prepareNativeStageProposal } from './production/neon106/native-run-stages.ts';
 import type { ProjectRepository } from './repository.ts';
 
 type ProposalActor = (req: Request) => string | undefined;
@@ -374,6 +376,16 @@ async function applyCardDetails(
   if (isDraftCardAction(action)) return applyDraftCardDetails(ctx, action, card);
   if (isReviewCardAction(action)) return applyReviewCardDetails(ctx, proposal, action, card);
   if (action.kind === 'import_files') return Boolean(ctx.inbox);
+  if (action.kind === 'advance_native_stage') {
+    const prepared = await prepareNativeStageProposal(
+      ctx.root,
+      ctx.repo,
+      { projectId: action.projectId, runRef: action.runRef },
+      { stage: action.stage, expectedDigest: action.expectedDigest },
+    );
+    card.titles = [`${prepared.stage} (${action.runRef.slice(0, 12)})`];
+    return prepared.expectedDigest === action.expectedDigest;
+  }
   if (action.kind === 'create_project') {
     return !ctx.repo.listProjects().some(
       (project) => project.name === action.name && project.publicationTitle === action.publicationTitle,
@@ -427,6 +439,7 @@ async function executeAcceptedDecision(
       input.requestId,
       input.proposal,
       ctx.composition,
+      input.actorId,
     );
   } catch {
     return { requestId: input.requestId, state: 'uncertain' };
@@ -638,6 +651,10 @@ async function runDrainLocalDraftQueue(
       options.retirePendingBeforeMs !== undefined &&
       proposal.created < options.retirePendingBeforeMs &&
       !isExplicitResume;
+    if (!retireStale && !canAutoApplyProposalAction(proposal.action)) {
+      summary.skipped += 1;
+      continue;
+    }
     const outcome = await applyAutomaticProposal({
       repo: ctx.repo,
       root: ctx.root,
