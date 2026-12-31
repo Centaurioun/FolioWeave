@@ -85,3 +85,8 @@ Yalnız bu işte hazırlanmış JPEG ve PNG kopyaları için kapatmadan önce ve
 ### P29–P30 — önceki sayı adayları
 
 86–88 için 15 INDD kopyası dokuz farklı özete sahip. Tüm adaylarda sırasıyla 2, 3 ve 4 farklı içerik var. Yalnız ana adı taşıyan altı kayıtta 1, 1 ve 2 farklı içerik var. 89 analize alınmadı.
+
+
+### P36 ve P40 — çevrimdışı hazırlık
+
+Yeni production_doctor çıktısı salt dosya özellikleri üzerinden varsayılan işlem deposunu, pdfinfo ve pdftotext varlığını bildirir. Yeni sunucuda depo eksikse Adobe aşamasından önce editörü uyarır.

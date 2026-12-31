@@ -99,3 +99,8 @@ Eski şablondan gelen PDF, AI ve PSD için yetkili kaynak eşleştirmesi hâlâ 
 ### P29–P30 — önceki sayı adayları
 
 Yetkili iç sayı seçimi ve izinli IDML dışa aktarımı ardından inspect_design_recurrence. 88 için sürüm belirsiz. Otomatik seçilmedi.
+
+
+### P36 ve P40 — çevrimdışı hazırlık
+
+İlk eşleştirme, proje ve içe aktarma sonrasında gerçek pilotta izinli açılışı ölç. Yetki deposunu tekrar kurma.

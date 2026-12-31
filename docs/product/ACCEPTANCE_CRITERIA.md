@@ -93,3 +93,8 @@ V06 kapsamında 61 gerçek JPEG kopyasında bir kayıp ve bir tarih düzeltmesi,
 ### P29–P30 — önceki sayı adayları
 
 V09 hazırlığı için 15 özel kopyanın SHA-256 ölçümü kaynak envanteriyle eşleşti. 26 hedefli test ve lint geçti. Native içerik açılmadı.
+
+
+### P36 ve P40 — çevrimdışı hazırlık
+
+V13 ve V15 hazırlığında 65 test ve lint geçti. Boş, eksik, bağlantılı veya izinleri uygun olmayan depo denetimleri dosya oluşturmaz.

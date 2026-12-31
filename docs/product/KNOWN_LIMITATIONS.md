@@ -69,3 +69,8 @@ Kurtarma, aynı çalışma içinde onaylı baytları mevcut ve Links klasörü d
 ### P29–P30 — önceki sayı adayları
 
 Aynı sayının alternatif sürümü, farklı sayıda aynı dosya ve değerlendirme kopyası kanıt olarak kabul edilmez. Envanter yalnız belirtilen adayları kapsar. INDD aktarma izni vermez.
+
+
+### P36 ve P40 — çevrimdışı hazırlık
+
+Depo varlığı, SQLite içeriği, kimlik, yazıcı kilidi veya kullanıcı yetkisinin doğrulandığını göstermez. Canlı Adobe işlemi yapılmadı.

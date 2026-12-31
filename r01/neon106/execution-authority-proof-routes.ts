@@ -1,3 +1,4 @@
+import { inspectAuthorityStorage } from '../../src/server/execution-authority-files.ts';
 import { inspectProofFonts } from '../../packages/native-bridge/src/r05/pdf-inspector.ts';
 import { MeasuredOverflow } from '../../packages/native-bridge/src/controlled-fit.ts';
 import crypto from 'node:crypto';
@@ -244,6 +245,7 @@ async function handleNativeReadinessRequest(ctx: ServerRouteContext, req: expres
   return res.json({
     mac: process.platform === 'darwin',
     runtime: isSafeRuntimeFile(runtime),
+    authorityStorage: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
     key: Boolean(ctx.approvalHmacKey),
     ...proof,
     sources: sourcesReady,

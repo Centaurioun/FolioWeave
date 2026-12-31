@@ -78,3 +78,8 @@ Yeniden başlatılan pilot başlangıçta fab7177c üzerinden derlendi. Güncel 
 ### P29–P30 — önceki sayı adayları
 
 MCP review_inbox_references ve CLI inbox references sayı ve dosya referanslarını güncel snapshot ile ölçer. Kalibrasyon ve değerlendirme numaralarını reservedIssues içinde tut. Varsayılan baskıyı dosya adından çıkarma.
+
+
+### P36 ve P40 — çevrimdışı hazırlık
+
+Pilotun ayrı yetki deposu resmî araçla çevrimdışı kuruldu. Sunucu bef5b6ca ile yeniden açıldı. İstemciyi kaynaktan çalıştır. Yerel eşleştirme ve kullanıcı kararı bekleniyor. Süreli talebi kendiliğinden yineleme.
