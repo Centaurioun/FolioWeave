@@ -115,6 +115,13 @@ async function inspectAndEvaluateExportedPdf(
       expectedTextParagraphs: request.expectedTextParagraphs,
       rejectUnexpectedText: request.rejectUnexpectedText,
     });
+    if (request.expectedFootnoteParagraphs?.length) {
+      verifyOrderedPdfTextCoverage({
+        pagesText: inspected.pagesText,
+        expectedTextParagraphs: request.expectedFootnoteParagraphs,
+        rejectUnexpectedText: false,
+      });
+    }
     orderedCoveragePassed = true;
     if (extractorTrust === 'full-capability-poppler') {
       pdfTextStatus = 'PDF_TEXT_VERIFIED';

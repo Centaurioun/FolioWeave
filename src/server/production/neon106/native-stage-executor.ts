@@ -13,6 +13,7 @@ import { nativeImageSelection } from '../../native-image-selection.ts';
 import { evaluateLiveNativeBridgeStatus } from '../../../../packages/native-bridge/src/live-bridge-status.ts';
 import {
   adjustStoryFit,
+  type ComposeMultiArticleBlockInput,
   composeMultiArticle,
   exportNativePdfProof,
   inspectProofFonts,
@@ -29,6 +30,7 @@ import type { ProjectRepository } from '../../repository.ts';
 import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
+import { projectNativeWordStructures } from '../native-word-structures.ts';
 import { applyOrVerifyFixedPageAssets, resolveFixedPageAssets, stageFixedPageAssets } from '../fixed-page-assets.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
 import {
@@ -239,9 +241,12 @@ function compileSingleArticlePayload(
     throw new IssueError('NATIVE_ARTICLE_SOURCE_MISSING');
   }
   const targetStoryId = item.targetStoryId;
-  return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then(({ compilation, coverage }) => {
-    if (coverage.requiresReview) throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');
-    const blocks = compilation.ir.blocks.map((block) => {
+  return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then(async (artifact) => {
+    if (artifact.coverage.requiresReview) {
+      const blocks = await projectNativeWordStructures(bytes, artifact);
+      return { articleId: item.articleId, targetStoryId, blocks };
+    }
+    const blocks = artifact.compilation.ir.blocks.map<ComposeMultiArticleBlockInput>((block) => {
       if (block.kind !== 'paragraph' || block.classification === 'unsupported') {
         throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');
       }
@@ -451,7 +456,10 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
   const articles = await compileComposeArticlePayloads(ctx);
-  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.map(({ text }) => text));
+  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
+    block.kind === 'table' ? (block.rows ?? []).flat() : [block.text ?? '']));
+  const expectedFootnoteParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
+    (block.footnotes ?? []).map(note => note.text)));
   if (!expectedTextParagraphs.some(text => text.trim())) {
     throw new IssueError('NATIVE_PROOF_SOURCE_TEXT_MISSING');
   }
@@ -495,6 +503,7 @@ async function runNativeProofRenderStage(ctx: NativeStageContext): Promise<Nativ
     sourceSha256: ctx.composition.idmlSourceSha256,
     derivativeSha256: indd.derivativeSha256,
     expectedTextParagraphs,
+    ...(expectedFootnoteParagraphs.length ? { expectedFootnoteParagraphs } : {}),
     // The article sequence is authoritative here. Folios, captions and other page
     // furniture may also appear in the proof.
     rejectUnexpectedText: false,
