@@ -2,6 +2,7 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerComposition } from './composition.ts';
@@ -69,7 +70,8 @@ export async function startCliMcpServer(options: StartCliMcpServerOptions): Prom
   registerIssuePlanning(server, read);
   registerEditorialDiagnostics(server, read);
   const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
-  const submit = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS === '1'
+  const proposalMode = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS;
+  const submit = proposalMode === '1' || (proposalMode === undefined && await localDraftWriterRunning(preflight.canonicalDataDir))
     ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
   if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
   registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
