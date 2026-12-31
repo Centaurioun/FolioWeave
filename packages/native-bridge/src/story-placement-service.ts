@@ -341,11 +341,14 @@ async function extractDocxPlacementBlocks(
     );
   }
 
-  const rawParagraphBlocks = contentLedger.blocks.filter((b) => b.kind === 'paragraph');
-  if (rawParagraphBlocks.length !== contentLedger.blocks.length) {
+  const nonParagraphCount = contentLedger.blocks.filter((b) => b.kind !== 'paragraph').length;
+  if (contentLedger.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+  if (nonParagraphCount > 0) {
     throw new DocxPlacementError(
       'ICERIK_KAYBI',
-      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${rawParagraphBlocks.length} could be placed. Silent loss is forbidden.`,
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but ${nonParagraphCount} non-paragraph block(s) could not be placed. Silent loss is forbidden.`,
     );
   }
 
