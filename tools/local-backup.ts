@@ -6,8 +6,10 @@ import {
 import { recoverLatest } from '../src/server/recovery-vault.ts';
 import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
 import {
+  completeRestoreReprovision,
   createApplicationBackup,
   createLocalBackup,
+  quarantineOrphanArtifacts,
   restoreApplicationBackup,
   restoreLocalBackup,
 } from '../src/server/local-backup.ts';
@@ -20,6 +22,8 @@ const USAGE =
   'restore-application <backup-dir> <new-data-root> | ' +
   'recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
+  'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
+  'reprovision-restored <restored-data-root> [--init-missing] | ' +
   'audit-artifacts <data-root> | ' +
   'cleanup-artifacts <data-root> [--dry-run] [--confirm-quarantine-orphans --quarantine-dir <new-quarantine-dir>] [--confirm-cleanup-derivatives]';
 
@@ -128,6 +132,22 @@ async function runCleanupArtifacts(args: readonly string[]): Promise<void> {
   process.stdout.write(`${JSON.stringify({ operation: 'cleanup-artifacts', ...result })}\n`);
 }
 
+async function runQuarantineOrphans(args: readonly string[]): Promise<void> {
+  const [source, destination, ...extra] = args;
+  if (!source || !destination || extra.length > 0) throw new Error(USAGE);
+  const result = await quarantineOrphanArtifacts(source, destination);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+async function runReprovisionRestored(args: readonly string[]): Promise<void> {
+  const [source, flag, ...extra] = args;
+  if (!source || (flag && flag !== '--init-missing') || extra.length > 0) throw new Error(USAGE);
+  const result = await completeRestoreReprovision(source, {
+    initializeIfMissing: flag === '--init-missing',
+  });
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
 async function runRecoverLatest(args: readonly string[]): Promise<void> {
   const [source, destination, ...extra] = args;
   if (!source || !destination) throw new Error(USAGE);
@@ -163,6 +183,8 @@ async function runTwoPathBackupCommand(args: readonly string[], action: TwoPathB
 const COMMAND_HANDLERS: Readonly<Record<string, CommandHandler>> = {
   'audit-artifacts': runAuditArtifacts,
   'cleanup-artifacts': runCleanupArtifacts,
+  'quarantine-orphans': runQuarantineOrphans,
+  'reprovision-restored': runReprovisionRestored,
   'recovery-point': runRecoveryPoint,
   'recover-latest': runRecoverLatest,
   create: (args) => runTwoPathBackupCommand(args, createLocalBackup),
