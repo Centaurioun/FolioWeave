@@ -14,13 +14,15 @@ import { registerIssueWorkflow } from './issue-workflow.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
 import { registerProduction } from './production.ts';
 import { registerPublicationDesign } from './publication-design.ts';
+import { enforceReadOnlyRegistrations } from './read-adapter.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
+import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
 import {
   McpPreflightError,
   preflightMcpDataDir,
   type PreflightMcpDataDirOptions,
   type ValidatedMcpDataDir,
-} from './stdio.ts';
+} from './stdio-preflight.ts';
 import { registerStyleHistory } from './style-history.ts';
 
 export interface StartCliMcpServerOptions extends PreflightMcpDataDirOptions {
@@ -30,7 +32,18 @@ export interface StartCliMcpServerOptions extends PreflightMcpDataDirOptions {
 export interface StartedCliMcpServer {
   server: McpServer;
   repository: ProjectRepository;
-  preflight: ValidatedMcpDataDir & { projectsRoot: string };
+  preflight: ValidatedMcpDataDir;
+}
+
+async function shouldEnableProposals(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  canonicalDataDir: string,
+): Promise<boolean> {
+  const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
+  if (proposalMode === '1') return true;
+  if (proposalMode !== undefined) return false;
+  if (isExplicitAutoLocalMode(env)) return true;
+  return localDraftWriterRunning(canonicalDataDir);
 }
 
 /**
@@ -39,8 +52,9 @@ export interface StartedCliMcpServer {
  * and the host-bound authenticated Unix IPC read stack.
  */
 export async function startCliMcpServer(options: StartCliMcpServerOptions): Promise<StartedCliMcpServer> {
-  const preflight = preflightMcpDataDir({ env: options.env, homeDir: options.homeDir });
-  const projectsRoot = path.join(preflight.canonicalDataDir, 'projects-v1');
+  const env = options.env ?? process.env;
+  const preflight = preflightMcpDataDir({ env, homeDir: options.homeDir });
+  const projectsRoot = preflight.projectsRoot;
   const repository = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
   try {
     await repository.ensureInitialized();
@@ -57,28 +71,50 @@ export async function startCliMcpServer(options: StartCliMcpServerOptions): Prom
     const fresh = preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: preflight.canonicalDataDir } });
     const freshProjectsRoot = path.join(fresh.canonicalDataDir, 'projects-v1');
     const identity = lstatSync(freshProjectsRoot);
-    if (freshProjectsRoot !== projectsRoot || identity.dev !== rootIdentity.dev ||
-        identity.ino !== rootIdentity.ino) throw new Error('WORKSPACE_REPLACED');
+    if (
+      freshProjectsRoot !== projectsRoot
+      || identity.dev !== rootIdentity.dev
+      || identity.ino !== rootIdentity.ino
+    ) {
+      throw new Error('WORKSPACE_REPLACED');
+    }
     const latest = new ProjectRepository(freshProjectsRoot, undefined, { accessMode: 'read-only' });
     await latest.ensureInitialized();
     return latest;
   }
-  const read = () => loading ??= openSnapshot().finally(() => { loading = undefined; });
+  const read = () => {
+    loading ??= openSnapshot().finally(() => {
+      loading = undefined;
+    });
+    return loading;
+  };
+
   const server = createFolioWeaveMcpServer(repository, read);
+  const proposalsEnabled = await shouldEnableProposals(env, preflight.canonicalDataDir);
+  if (!proposalsEnabled) enforceReadOnlyRegistrations(server);
+
   registerManuscriptTools(server, read);
   registerPublicationDesign(server, read);
   registerIssuePlanning(server, read);
   registerEditorialDiagnostics(server, read);
-  const inbox = (options.env ?? process.env).FOLIOWEAVE_INBOX_DIR;
-  const proposalMode = (options.env ?? process.env).FOLIOWEAVE_AGENT_PROPOSALS;
-  const submit = proposalMode === '1' || (proposalMode === undefined && await localDraftWriterRunning(preflight.canonicalDataDir))
-    ? registerAgentProposals(server, preflight.canonicalDataDir, read) : undefined;
+
+  const inbox = env.FOLIOWEAVE_INBOX_DIR;
+  const submit = proposalsEnabled
+    ? registerAgentProposals(server, preflight.canonicalDataDir, read, env)
+    : undefined;
   if (submit) registerStyleHistory(server, read, preflight.canonicalDataDir);
-  registerIssueWorkflow(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) });
-  registerProduction(server, read, { root: preflight.canonicalDataDir, proposals: Boolean(submit), inbox: Boolean(inbox) }, submit);
+
+  const workflowSettings = {
+    root: preflight.canonicalDataDir,
+    proposals: Boolean(submit),
+    inbox: Boolean(inbox),
+  };
+  registerIssueWorkflow(server, read, workflowSettings);
+  registerProduction(server, read, workflowSettings, submit);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
   if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
+
   await server.connect(options.transport);
-  return { server, repository, preflight: { ...preflight, projectsRoot } };
+  return { server, repository, preflight };
 }

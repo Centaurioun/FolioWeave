@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
+import {
+  isMetadataOnlySpacerBlock,
+  prepareCharacterRunMapping,
+} from '../../packages/docx-core/src/index.ts';
 import type {
   DocxFidelityBlock,
   DocxFidelityCompilationResult,
@@ -98,7 +102,7 @@ function isSimpleParagraphBlock(
 
 function assertBlankParagraphAllowed(check: BlankParagraphCheck): void {
   const { block, spacerStyleId, previewOnly } = check;
-  if (block.runs.length > 0) refuseTransfer();
+  if (block.runs.length > 0 || !isMetadataOnlySpacerBlock(block)) refuseTransfer();
   const canRepresentBlank = Boolean(spacerStyleId) || previewOnly;
   if (!canRepresentBlank) refuseTransfer();
 }
@@ -112,6 +116,15 @@ function assertVisibleParagraphMatchesSegment(
   }
   const runText = block.runs.map((r) => r.text).join('');
   if (runText !== block.text) {
+    refuseTransfer('paragraph_identity');
+  }
+  try {
+    prepareCharacterRunMapping({
+      id: block.id,
+      text: block.text,
+      runs: block.runs.map((r) => ({ ...r, hyperlinkTarget: null, revision: null })),
+    });
+  } catch {
     refuseTransfer('paragraph_identity');
   }
 }

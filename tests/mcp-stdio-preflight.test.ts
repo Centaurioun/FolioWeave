@@ -187,7 +187,7 @@ test('preflightMcpDataDir rejects missing targets, files, symlinks, unwritable d
   t.after(() => { try { chmodSync(groupReadableDir, 0o700); } catch { /* ignore */ } });
   assert.throws(
     () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: groupReadableDir } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_UNSAFE_PERMISSIONS',
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
   );
 });
 
@@ -213,14 +213,14 @@ test('loadReadIpcClientConfig fails closed on missing, symlinked, loose-permissi
   );
   rmSync(preflight.sessionDescriptorPath);
 
-  // Group-readable 0o640 descriptor => DATA_DIR_UNSAFE_PERMISSIONS
+  // Group-readable 0o640 descriptor => DATA_DIR_NOT_PRIVATE
   const sockDir = makeTempDir(t, 'fw-sock-');
   const validConfig = makeSampleConfig(path.join(sockDir, 'read.sock'));
   writeFileSync(preflight.sessionDescriptorPath, JSON.stringify(validConfig), { mode: 0o600 });
   chmodSync(preflight.sessionDescriptorPath, 0o640);
   assert.throws(
     () => loadReadIpcClientConfig(preflight),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_UNSAFE_PERMISSIONS',
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
   );
 
   // Corrupt JSON => SESSION_CONFIG_INVALID
@@ -231,12 +231,12 @@ test('loadReadIpcClientConfig fails closed on missing, symlinked, loose-permissi
     (error: unknown) => error instanceof McpPreflightError && error.code === 'SESSION_CONFIG_INVALID',
   );
 
-  // Group-readable 0o755 socket directory => DATA_DIR_UNSAFE_PERMISSIONS
+  // Group-readable 0o755 socket directory => DATA_DIR_NOT_PRIVATE
   writeFileSync(preflight.sessionDescriptorPath, JSON.stringify(validConfig), { mode: 0o600 });
   chmodSync(sockDir, 0o755);
   assert.throws(
     () => loadReadIpcClientConfig(preflight),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_UNSAFE_PERMISSIONS',
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
   );
 
   // Symlinked socket directory => DATA_DIR_SYMLINK
@@ -265,6 +265,7 @@ test('formatPreflightError returns static redacted message for MCP_INIT_FAILED w
     message: 'Symlink blocked',
     envVar: 'FOLIOWEAVE_DATA_DIR',
     source: 'env',
+    recoveryHint: 'Use a real directory path without symbolic links for FOLIOWEAVE_DATA_DIR.',
   });
 
   const sensitiveSecret = 'SUPER_SECRET_HMAC_KEY_LEAK_12345';
@@ -304,7 +305,7 @@ test('stdio subprocess fails closed with redacted stderr and zero stdout when ho
   const cases: Array<{ name: string; dataDir: string | undefined; expectedCode: string }> = [
     { name: 'unset FOLIOWEAVE_DATA_DIR with uninitialized HOME', dataDir: undefined, expectedCode: 'DATA_DIR_NOT_FOUND' },
     { name: 'relative path', dataDir: 'relative/data-dir', expectedCode: 'DATA_DIR_NOT_ABSOLUTE' },
-    { name: 'group-readable data dir', dataDir: groupReadable, expectedCode: 'DATA_DIR_UNSAFE_PERMISSIONS' },
+    { name: 'group-readable data dir', dataDir: groupReadable, expectedCode: 'DATA_DIR_NOT_PRIVATE' },
     { name: 'stopped host without session descriptor', dataDir: stoppedHostDir, expectedCode: 'HOST_UNAVAILABLE' },
     { name: 'corrupt session descriptor', dataDir: corruptDescDir, expectedCode: 'SESSION_CONFIG_INVALID' },
     { name: 'stale descriptor pointing to dead socket', dataDir: deadHostDir, expectedCode: 'MCP_INIT_FAILED' },
