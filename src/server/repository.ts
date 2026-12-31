@@ -77,7 +77,6 @@ import {
   listProjectIssueCompositions,
   validateIssueCompositionWrite,
   validateIssuePlanWrite,
-  type PlanStorageReadView,
 } from './r06/plan-storage.ts';
 
 import {
@@ -310,35 +309,14 @@ export class ProjectRepository {
     this.projects.set(demoProjectId, demoProject);
     this.designProfiles.set(demoProjectId, getSampleDesignProfile());
 
-    // 1. Seed real parsed synthetic IDML #1 (two-stories-with-orphan)
-    const idmlBuf1 = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
-    await this.ingestBufferInternal(demoProjectId, 'sayi48_forma02_yetim_oykulu.idml', idmlBuf1, true);
+    const ingestSeed = (name: string, buf: Buffer) =>
+      this.ingestBufferInternal(demoProjectId, name, buf, true);
 
-    // 2. Seed real parsed synthetic IDML #2 (threaded-story)
-    const idmlBuf2 = await buildSyntheticIdmlBuffer('threaded-story');
-    await this.ingestBufferInternal(demoProjectId, 'sayi47_forma03_zincirli_akis.idml', idmlBuf2, true);
-
-    // 3. Seed real parsed synthetic DOCX #1 (simple-article)
-    const docxBuf1 = await buildSyntheticDocxBuffer('simple-article');
-    const resDocx1 = await this.ingestBufferInternal(
-      demoProjectId,
-       'makale01_anadolu_brutalizm.docx',
-      docxBuf1,
-      true
-    );
-
-    // 4. Seed real parsed synthetic DOCX #2 (complex-article)
-    const docxBuf2 = await buildSyntheticDocxBuffer('complex-article');
-    const resDocx2 = await this.ingestBufferInternal(
-      demoProjectId,
-      'makale02_kursun_hurufat_soylesi.docx',
-      docxBuf2,
-      true
-    );
-
-    // 5. Seed real sample source proof PDF
-    const pdfBuf = buildSampleSourceProofPdfBuffer();
-    await this.ingestBufferInternal(demoProjectId, 'sayi48_s24_25_kaynak_prova.pdf', pdfBuf, true);
+    await ingestSeed('sayi48_forma02_yetim_oykulu.idml', await buildSyntheticIdmlBuffer('two-stories-with-orphan'));
+    await ingestSeed('sayi47_forma03_zincirli_akis.idml', await buildSyntheticIdmlBuffer('threaded-story'));
+    const resDocx1 = await ingestSeed('makale01_anadolu_brutalizm.docx', await buildSyntheticDocxBuffer('simple-article'));
+    const resDocx2 = await ingestSeed('makale02_kursun_hurufat_soylesi.docx', await buildSyntheticDocxBuffer('complex-article'));
+    await ingestSeed('sayi48_s24_25_kaynak_prova.pdf', buildSampleSourceProofPdfBuffer());
 
     // 6. Seed initial sample Issue Plan
     const idmlFile1 = Array.from(this.files.values()).find(
@@ -430,9 +408,7 @@ export class ProjectRepository {
     publicationTitle: string;
     issnOrCode?: string;
   }): Promise<ProjectRecord> {
-    this.assertWritable();
-    return this.serializeWrite(async () => {
-      this.assertWritable();
+    return this.runSerializedMutation(async () => {
       const { record, emptyCleanProfile, initialPlan } = buildCleanProjectRecords(input);
       this.projects.set(record.projectId, record);
       this.designProfiles.set(record.projectId, emptyCleanProfile);
@@ -496,17 +472,23 @@ export class ProjectRepository {
     return withProjectWriterOperation(this, operation);
   }
 
-  async ingestBuffer(
-    projectId: string,
-    originalName: string,
-    buffer: Buffer,
-    isSampleData: boolean,
-  ): Promise<IngestSourceResult> {
+  private assertWritableProject(projectId: string): void {
+    this.assertWritable();
+    if (!this.projects.has(projectId)) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+  }
+
+  private runPublicIngestion(ingest: () => Promise<IngestSourceResult>): Promise<IngestSourceResult> {
     return this.runWriterScoped(async () => {
       this.assertWritable();
       if (!this.initialized) await this.ensureInitialized();
-      return this.ingestBufferInternal(projectId, originalName, buffer, isSampleData);
+      return ingest();
     });
+  }
+
+  async ingestBuffer(projectId: string, originalName: string, buffer: Buffer, isSampleData: boolean): Promise<IngestSourceResult> {
+    return this.runPublicIngestion(() => this.ingestBufferInternal(projectId, originalName, buffer, isSampleData));
   }
 
   private async ingestBufferInternal(
@@ -515,15 +497,10 @@ export class ProjectRepository {
     buffer: Buffer,
     isSampleData: boolean,
   ): Promise<IngestSourceResult> {
-    this.assertWritable();
-    if (!this.projects.has(projectId)) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
-    }
-
+    this.assertWritableProject(projectId);
     const { sanitizedName, lower } = validateIncomingSourceFile(originalName, buffer);
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const fileId = `file-${crypto.randomUUID().slice(0, 8)}`;
-    const uploadedAt = new Date().toISOString();
     const meta: IncomingFileMetadata = {
       fileId,
       projectId,
@@ -531,7 +508,7 @@ export class ProjectRepository {
       sanitizedName,
       sizeBytes: buffer.byteLength,
       sha256,
-      uploadedAt,
+      uploadedAt: new Date().toISOString(),
       isSampleData,
     };
 
@@ -539,43 +516,24 @@ export class ProjectRepository {
       meta,
       lower,
       loadParserBuffer: async () => buffer,
-      writeAcceptedBlob: () => this.persistAcceptedBlobFromBuffer(fileId, buffer),
+      writeAcceptedBlob: () => this.persistAcceptedBlob(fileId, { kind: 'buffer', buffer }),
     });
   }
 
-  async ingestFile(
-    projectId: string,
-    originalName: string,
-    sourceFilePath: string,
-    isSampleData: boolean,
-  ): Promise<IngestSourceResult> {
-    return this.runWriterScoped(async () => {
-      this.assertWritable();
-      if (!this.initialized && !this.initializing) await this.ensureInitialized();
-      return this.ingestFileInternal(projectId, originalName, sourceFilePath, isSampleData);
+  async ingestFile(projectId: string, originalName: string, sourceFilePath: string, isSampleData: boolean): Promise<IngestSourceResult> {
+    return this.runPublicIngestion(async () => {
+      this.assertWritableProject(projectId);
+      const prepared = await prepareFileSourceIngestion({
+        projectId,
+        originalName,
+        sourceFilePath,
+        isSampleData,
+        persistFromBuffer: (fileId, buffer) => this.persistAcceptedBlob(fileId, { kind: 'buffer', buffer }),
+        persistFromFile: (fileId, filePath, expectedBytes) =>
+          this.persistAcceptedBlob(fileId, { kind: 'file', sourceFilePath: filePath, expectedBytes }),
+      });
+      return this.finalizeIngestedSource(prepared);
     });
-  }
-
-  private async ingestFileInternal(
-    projectId: string,
-    originalName: string,
-    sourceFilePath: string,
-    isSampleData: boolean,
-  ): Promise<IngestSourceResult> {
-    this.assertWritable();
-    if (!this.projects.has(projectId)) {
-      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
-    }
-    const prepared = await prepareFileSourceIngestion({
-      projectId,
-      originalName,
-      sourceFilePath,
-      isSampleData,
-      persistFromBuffer: (fileId, buffer) => this.persistAcceptedBlobFromBuffer(fileId, buffer),
-      persistFromFile: (fileId, filePath, expectedBytes) =>
-        this.persistAcceptedBlobFromFile(fileId, filePath, expectedBytes),
-    });
-    return this.finalizeIngestedSource(prepared);
   }
 
   private async finalizeIngestedSource(input: PreparedSourceIngestion): Promise<IngestSourceResult> {
@@ -656,26 +614,32 @@ export class ProjectRepository {
     return this.files.get(fileId);
   }
 
-  getFileBuffer(fileId: string): Buffer | undefined {
+  private lookupBlobCache(
+    fileId: string,
+    cloneCached: boolean,
+  ): { hit: true; bytes: Buffer } | { hit: false; file: UploadedFileRecord } | undefined {
     const file = this.getActiveFileRecord(fileId);
     if (!file) return undefined;
     const cached = this.blobCache.get(fileId);
-    if (cached) return cached;
-    const bytes = readVerifiedBlobSync({ dataRoot: this.dataRoot, file });
-    this.blobCache.set(fileId, bytes);
-    return bytes;
+    if (cached) return { hit: true, bytes: cloneCached ? Buffer.from(cached) : cached };
+    return { hit: false, file };
+  }
+
+  private storeLoadedBlob(fileId: string, bytes: Buffer, cloneIfStored: boolean): Buffer {
+    const stored = this.blobCache.set(fileId, bytes);
+    return cloneIfStored && stored ? Buffer.from(bytes) : bytes;
+  }
+
+  getFileBuffer(fileId: string): Buffer | undefined {
+    const entry = this.lookupBlobCache(fileId, false);
+    if (!entry) return undefined;
+    return entry.hit ? entry.bytes : this.storeLoadedBlob(fileId, readVerifiedBlobSync({ dataRoot: this.dataRoot, file: entry.file }), false);
   }
 
   async readFileBuffer(fileId: string): Promise<Buffer | undefined> {
-    const file = this.getActiveFileRecord(fileId);
-    if (!file) return undefined;
-    const cached = this.blobCache.get(fileId);
-    if (cached) return Buffer.from(cached);
-    const bytes = await readVerifiedBlobAsync({ dataRoot: this.dataRoot, file });
-    if (this.blobCache.set(fileId, bytes)) {
-      return Buffer.from(bytes);
-    }
-    return bytes;
+    const entry = this.lookupBlobCache(fileId, true);
+    if (!entry) return undefined;
+    return entry.hit ? entry.bytes : this.storeLoadedBlob(fileId, await readVerifiedBlobAsync({ dataRoot: this.dataRoot, file: entry.file }), true);
   }
 
   getIdmlReport(fileId: string): IdmlInspectionReport | undefined {
@@ -698,16 +662,6 @@ export class ProjectRepository {
     return this.issueCompositions.get(compositionId);
   }
 
-  private getPlanStorageReadView(): PlanStorageReadView {
-    return {
-      projects: this.projects,
-      files: this.files,
-      articles: this.articles,
-      issuePlans: this.issuePlans,
-      issueCompositions: this.issueCompositions,
-    };
-  }
-
   listIssueCompositions(projectId: string): IssueCompositionRecord[] {
     return listProjectIssueCompositions(this.issueCompositions, projectId);
   }
@@ -721,10 +675,8 @@ export class ProjectRepository {
   }
 
   async saveIssueComposition(record: IssueCompositionRecord): Promise<void> {
-    this.assertWritable();
-    return this.serializeWrite(async () => {
-      this.assertWritable();
-      const outcome = validateIssueCompositionWrite(this.getPlanStorageReadView(), record);
+    return this.runSerializedMutation(async () => {
+      const outcome = validateIssueCompositionWrite(this.getProjectionState(), record);
       if (outcome.action === 'noop') return;
       this.issueCompositions.set(outcome.record.compositionId, outcome.record);
       await this.persist();
@@ -736,14 +688,10 @@ export class ProjectRepository {
   }
 
   async saveIssuePlan(plan: VersionedIssuePlan, transitionRecord?: IssuePlanTransitionAuditRecord): Promise<void> {
-    this.assertWritable();
-    return this.serializeWrite(async () => {
-      this.assertWritable();
-      const validated = validateIssuePlanWrite(this.getPlanStorageReadView(), plan, transitionRecord);
+    return this.runSerializedMutation(async () => {
+      const validated = validateIssuePlanWrite(this.getProjectionState(), plan, transitionRecord);
       this.issuePlans.set(validated.plan.planId, validated.plan);
-      if (validated.transition) {
-        this.issuePlanTransitions.push(validated.transition);
-      }
+      if (validated.transition) this.issuePlanTransitions.push(validated.transition);
       await this.persist();
     });
   }
@@ -754,13 +702,8 @@ export class ProjectRepository {
 
   private getDesignStateReadView(): DesignStateReadView {
     return {
-      projects: this.projects,
-      files: this.files,
+      ...this.getProjectionState(),
       getFileBuffer: (fileId) => this.getFileBuffer(fileId),
-      idmlReports: this.idmlReports,
-      articles: this.articles,
-      designProfiles: this.designProfiles,
-      designDnaStates: this.designDnaStates,
     };
   }
 
@@ -791,7 +734,7 @@ export class ProjectRepository {
     projectId: string,
     prepare: (view: DesignStateReadView) => {
       nextState: PersistedProjectDesignDnaState;
-      nextProfile: DesignProfile;
+      nextProfile?: DesignProfile;
       result: T;
     },
   ): Promise<T> {
@@ -799,9 +742,32 @@ export class ProjectRepository {
       const { nextState, nextProfile, result } = prepare(this.getDesignStateReadView());
       this.assertWritable();
       this.designDnaStates.set(projectId, nextState);
-      this.designProfiles.set(projectId, nextProfile);
+      if (nextProfile) this.designProfiles.set(projectId, nextProfile);
       await this.persist();
       return result;
+    });
+  }
+
+  private commitDesignDnaReview<K extends 'rule' | 'archetype', TItem>(
+    projectId: string,
+    expectedEraId: string | undefined,
+    key: K,
+    prepare: (view: DesignStateReadView) => {
+      nextState: PersistedProjectDesignDnaState;
+      nextProfile: DesignProfile;
+    } & ({ updatedRule: TItem } | { updatedArchetype: TItem }),
+  ) {
+    return this.commitDesignDnaUpdate(projectId, (view) => {
+      const prepared = prepare(view);
+      const item = 'updatedRule' in prepared ? prepared.updatedRule : prepared.updatedArchetype;
+      return {
+        nextState: prepared.nextState,
+        nextProfile: prepared.nextProfile,
+        result: {
+          [key]: item,
+          ...buildDesignDnaReviewResponse(prepared.nextState, prepared.nextProfile, expectedEraId),
+        } as Record<K, TItem> & ReturnType<typeof buildDesignDnaReviewResponse>,
+      };
     });
   }
 
@@ -819,42 +785,16 @@ export class ProjectRepository {
     });
   }
 
-  async reviewDesignDnaRule(
-    projectId: string,
-    ruleId: string,
-    input: DesignDnaReviewInput,
-  ) {
-    return this.commitDesignDnaUpdate(projectId, (view) => {
-      const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(view, projectId, ruleId, input);
-      return {
-        nextState,
-        nextProfile,
-        result: { rule: updatedRule, ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId) },
-      };
-    });
+  async reviewDesignDnaRule(projectId: string, ruleId: string, input: DesignDnaReviewInput) {
+    return this.commitDesignDnaReview(projectId, input.expectedEraId, 'rule', (view) =>
+      prepareDesignDnaRuleReview(view, projectId, ruleId, input),
+    );
   }
 
-  async reviewDesignDnaArchetype(
-    projectId: string,
-    archetypeId: string,
-    input: DesignDnaReviewInput,
-  ) {
-    return this.commitDesignDnaUpdate(projectId, (view) => {
-      const { updatedArchetype, nextState, nextProfile } = prepareDesignDnaArchetypeReview(
-        view,
-        projectId,
-        archetypeId,
-        input,
-      );
-      return {
-        nextState,
-        nextProfile,
-        result: {
-          archetype: updatedArchetype,
-          ...buildDesignDnaReviewResponse(nextState, nextProfile, input.expectedEraId),
-        },
-      };
-    });
+  async reviewDesignDnaArchetype(projectId: string, archetypeId: string, input: DesignDnaReviewInput) {
+    return this.commitDesignDnaReview(projectId, input.expectedEraId, 'archetype', (view) =>
+      prepareDesignDnaArchetypeReview(view, projectId, archetypeId, input),
+    );
   }
 
   async recordDesignDnaOverride(
@@ -865,21 +805,24 @@ export class ProjectRepository {
     chainVerification: { valid: true; count: number } | { valid: false; error: string };
     designDna: ProjectDesignDnaSummary;
   }> {
-    return this.serializeWrite(async () => {
-      const { nextState, trace, chainVerification } = prepareDesignDnaOverride(
-        this.getDesignStateReadView(),
-        projectId,
-        input,
-      );
-      this.assertWritable();
-      this.designDnaStates.set(projectId, nextState);
-      await this.persist();
-
+    return this.commitDesignDnaUpdate(projectId, (view) => {
+      const { nextState, trace, chainVerification } = prepareDesignDnaOverride(view, projectId, input);
       return {
-        trace,
-        chainVerification,
-        designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
+        nextState,
+        result: {
+          trace,
+          chainVerification,
+          designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
+        },
       };
+    });
+  }
+
+  private async runSerializedMutation<T>(mutate: () => Promise<T>): Promise<T> {
+    this.assertWritable();
+    return this.serializeWrite(async () => {
+      this.assertWritable();
+      return mutate();
     });
   }
 
@@ -998,44 +941,25 @@ export class ProjectRepository {
 
   private async persistAcceptedBlob(
     fileId: string,
-    expectedBytes: number,
-    writeBlob: (
-      blobPath: string,
-      onCleanupUnreferenced: (p: string, bytes: number) => Promise<void>,
-    ) => Promise<{ blobPath: string; byteLength: number; sha256: string }>,
+    source: { kind: 'buffer'; buffer: Buffer } | { kind: 'file'; sourceFilePath: string; expectedBytes: number },
   ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
     this.assertWritable();
+    const expectedBytes = source.kind === 'buffer' ? source.buffer.byteLength : source.expectedBytes;
     this.assertWorkspaceQuota(expectedBytes);
     const blobPath = path.join(this.dataRoot, 'source-bytes', `${fileId}.blob`);
-    const written = await writeBlob(blobPath, (p, bytes) => this.cleanupOrRetainUnreferencedBlob(p, bytes));
+    const onCleanupUnreferenced = (p: string, bytes: number) => this.cleanupOrRetainUnreferencedBlob(p, bytes);
+    const written = source.kind === 'buffer'
+      ? await writeBlobFileFromBuffer({ blobPath, buffer: source.buffer, onCleanupUnreferenced })
+      : await writeBlobFileFromPrivateSource({
+          blobPath,
+          sourceFilePath: source.sourceFilePath,
+          expectedBytes,
+          assertQuota: (bytes) => this.assertWorkspaceQuota(bytes),
+          onCleanupUnreferenced,
+        });
     this.activeFileIds.add(fileId);
     this.activeBlobBytes += written.byteLength;
     return written;
-  }
-
-  private async persistAcceptedBlobFromBuffer(
-    fileId: string,
-    buffer: Buffer,
-  ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
-    return this.persistAcceptedBlob(fileId, buffer.byteLength, (blobPath, onCleanupUnreferenced) =>
-      writeBlobFileFromBuffer({ blobPath, buffer, onCleanupUnreferenced }),
-    );
-  }
-
-  private async persistAcceptedBlobFromFile(
-    fileId: string,
-    sourceFilePath: string,
-    expectedBytes: number,
-  ): Promise<{ blobPath: string; byteLength: number; sha256: string }> {
-    return this.persistAcceptedBlob(fileId, expectedBytes, (blobPath, onCleanupUnreferenced) =>
-      writeBlobFileFromPrivateSource({
-        blobPath,
-        sourceFilePath,
-        expectedBytes,
-        assertQuota: (bytes) => this.assertWorkspaceQuota(bytes),
-        onCleanupUnreferenced,
-      }),
-    );
   }
 
   private async cleanupOrRetainUnreferencedBlob(blobPath: string, fallbackBytes: number): Promise<void> {
