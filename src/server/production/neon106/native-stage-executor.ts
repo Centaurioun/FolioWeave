@@ -235,15 +235,20 @@ function compileSingleArticlePayload(
     throw new IssueError('NATIVE_ARTICLE_SOURCE_MISSING');
   }
   const targetStoryId = item.targetStoryId;
-  return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then((compiled) => ({
-    articleId: item.articleId,
-    targetStoryId,
-    blocks: compiled.compilation.ir.blocks.map((block) => ({
-      kind: block.kind === 'table' ? ('table' as const) : ('paragraph' as const),
-      text: block.text,
-      styleName: block.kind === 'paragraph' ? block.styleName ?? undefined : undefined,
-    })),
-  }));
+  return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then(({ compilation, coverage }) => {
+    if (coverage.requiresReview) throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');
+    const blocks = compilation.ir.blocks.map((block) => {
+      if (block.kind !== 'paragraph' || block.classification === 'unsupported') {
+        throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');
+      }
+      return {
+        kind: 'paragraph' as const,
+        text: block.text,
+        styleName: block.styleName ?? undefined,
+      };
+    });
+    return { articleId: item.articleId, targetStoryId, blocks };
+  });
 }
 
 async function compileComposeArticlePayloads(ctx: NativeStageContext) {
@@ -256,14 +261,16 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
   if (storyChecks.some((c) => c.checkStatus !== 'verified-active')) {
     throw new IssueError('NATIVE_STORY_TARGET_INVALID');
   }
-  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx);
   const articles = await compileComposeArticlePayloads(ctx);
+  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx, articles.map(a => a.targetStoryId));
   const receipt = await composeMultiArticle({
     runDir: ctx.runDir,
     targetDocument,
     allowContinuationPages: true,
     maxContinuationPages: 8,
-    articles,
+    articles: articles.map(article => ({
+      ...article, targetStoryAnchor: targetDocument.storyAnchors?.get(article.targetStoryId),
+    })),
     runner: ctx.runner,
   });
   return {
@@ -281,9 +288,15 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
 
 async function runNativeReflowStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
   const targetDocument = await resolveTargetDocumentForStage(ctx);
-  const targets = ctx.plan.articles
-    .filter((a) => Boolean(a.targetStoryId))
-    .map((a) => ({ storyId: a.targetStoryId!, position: a.position }));
+  const articles = [...ctx.plan.articles].sort((a, b) => a.position - b.position);
+  const checks = ctx.ledger.stages.native_compose?.storyChecks ?? [];
+  if (checks.length !== articles.length || checks.some(check => check.checkStatus !== 'verified-active')) {
+    throw new IssueError('NATIVE_STORY_MAPPING_UNAVAILABLE');
+  }
+  const targets = articles.map((article, index) => ({
+    storyId: checks[index]!.storyId,
+    position: article.position,
+  }));
   const result = await adjustStoryFit({
     runDir: ctx.runDir,
     targetDocument,
