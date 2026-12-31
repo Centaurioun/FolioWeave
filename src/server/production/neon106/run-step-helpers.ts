@@ -26,10 +26,15 @@ import { styleConsensus } from '../style-consensus.ts';
 import {
   computeStepKey,
   lookupPastStep,
-  RUN_STEPS,
+  PROPOSAL_RUN_STEPS,
+  type ProposalRunStep,
   type RunSelectionData,
-  type RunStep,
 } from './run-storage.ts';
+import {
+  readNativeStageLedger,
+  resolveNextNativeStageFromLedger,
+} from './native-run-stages.ts';
+import { computeNativeStageDigest } from './native-stage-executor.ts';
 
 export type StepResult =
   | { view: Record<string, unknown>; proposal: null }
@@ -90,9 +95,9 @@ export function makeOfferResult(
 export async function collectAppliedReceipts(
   root: string,
   selection: RunSelectionData,
-): Promise<{ receipts: Map<RunStep, ProposalReceipt>; stopResult: StepResult | null }> {
-  const receipts = new Map<RunStep, ProposalReceipt>();
-  for (const kind of RUN_STEPS) {
+): Promise<{ receipts: Map<ProposalRunStep, ProposalReceipt>; stopResult: StepResult | null }> {
+  const receipts = new Map<ProposalRunStep, ProposalReceipt>();
+  for (const kind of PROPOSAL_RUN_STEPS) {
     const receipt = await lookupPastStep(root, selection, kind);
     if (!receipt) continue;
     if (receipt.state !== 'applied') {
@@ -136,7 +141,7 @@ export async function checkRequestQueues(
 export function isPlanVersionValid(
   plan: ReturnType<ProjectRepository['getIssuePlan']>,
   key: PlanScopeKey,
-  receipts: Map<RunStep, ProposalReceipt>,
+  receipts: Map<ProposalRunStep, ProposalReceipt>,
 ): plan is IssuePlan {
   if (!plan || plan.isSampleData) return false;
   if (plan.projectId !== key.projectId || plan.version !== key.expectedVersion) return false;
@@ -158,10 +163,12 @@ export async function buildCompletedOutputStop(ctx: {
   repo: ProjectRepository;
   selection: RunSelectionData;
   key: PlanScopeKey;
+  plan: IssuePlan;
   output: ProposalReceipt;
   deferredImagesCount: number;
+  automaticLocal?: boolean;
 }): Promise<StepResult> {
-  const { root, repo, selection, key, output, deferredImagesCount } = ctx;
+  const { root, repo, selection, key, plan, output, deferredImagesCount, automaticLocal } = ctx;
   const record = repo.getIssueComposition(output.compositionId!);
   if (!isCompositionRecordConsistent(record, key, output)) {
     return makeStopResult(selection, 'reconcile-output', key);
@@ -179,7 +186,17 @@ export async function buildCompletedOutputStop(ctx: {
       next: 'get_issue_content_ledger',
     });
   }
-  return makeStopResult(selection, 'paired-editor-native-review', {
+  const nativeLedger = await readNativeStageLedger(root, selection, {
+    planId: key.planId,
+    planVersion: key.expectedVersion,
+    compositionId,
+    derivativeSha256,
+  });
+  const nextNativeStage = resolveNextNativeStageFromLedger({
+    ledger: nativeLedger,
+    requiresThreeWayRevision: plan.derivedFrom?.purpose === 'manuscript-revision',
+  });
+  const baseDetails = {
     ...key,
     editorial: {
       paragraphs: ledger.paragraphs,
@@ -191,6 +208,49 @@ export async function buildCompletedOutputStop(ctx: {
     compositionId,
     derivativeSha256,
     reviewFragment: '#fw-review=' + record!.requestDigest + '.' + derivativeSha256,
+    nativeStages: Object.fromEntries(
+      Object.entries(nativeLedger?.stages ?? {}).map(([k, v]) => [k, v?.status ?? 'pending']),
+    ),
+  };
+  if (!nextNativeStage) {
+    return makeStopResult(selection, 'native-workflow-complete', {
+      ...baseDetails,
+      readyForNativeStage: false,
+      nativeLayoutVerified: Boolean(nativeLedger?.stages.native_proof_render?.status === 'completed'),
+      tocConverged: Boolean(nativeLedger?.stages.native_toc_convergence?.tocConvergence?.converged),
+      overset: nativeLedger?.stages.native_reflow?.oversetAfter ? 'overset-remaining' : 'measured-clear',
+      derivativeInddSha256: nativeLedger?.stages.native_proof_render?.derivativeInddSha256,
+      pdfProofSha256: nativeLedger?.stages.native_proof_render?.pdfProofSha256,
+    });
+  }
+  const expectedDigest = computeNativeStageDigest({
+    selection,
+    plan,
+    compositionId,
+    derivativeSha256,
+    stage: nextNativeStage,
+    ledger: nativeLedger,
+  });
+  if (automaticLocal) {
+    return makeStopResult(selection, 'native-stage-ready', {
+      ...baseDetails,
+      stage: nextNativeStage,
+      expectedDigest,
+      readyToPropose: true,
+      readyForNativeStage: true,
+      requiresPairedEditor: false,
+      automaticLocal: true,
+      nativeLayoutVerified: false,
+      overset: 'not-measured',
+    });
+  }
+  return makeStopResult(selection, 'paired-editor-native-review', {
+    ...baseDetails,
+    stage: nextNativeStage,
+    nextStage: nextNativeStage,
+    expectedDigest,
+    readyForNativeStage: true,
+    requiresPairedEditor: true,
     nativeLayoutVerified: false,
     overset: 'not-measured',
   });
@@ -355,7 +415,7 @@ function tryRevisionReuseStep(ctx: {
   repo: ProjectRepository;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   hasRecipeImages: boolean;
 }): StepResult {
   const { repo, selection, selected, receipts, hasRecipeImages } = ctx;
@@ -378,7 +438,7 @@ export function tryBindingOrRevisionStep(ctx: {
   report: LayoutReport;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
   excludedStories: string[];
   hasRecipeImages: boolean;
@@ -475,7 +535,7 @@ export function checkConfirmedLayoutAndImages(ctx: {
   report: LayoutReport;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
   recipeImages: RecipeImages | undefined;
 }): StepResult | null {
