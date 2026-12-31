@@ -1,7 +1,7 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { acquireLocalDataLease, type LocalDataLease } from './local-backup.ts';
+import { acquireLocalDataLease, LocalDataLeaseConflictError, type LocalDataLease } from './local-backup.ts';
 
 type LeaseState = 'active' | 'draining' | 'released' | 'invalidated';
 
@@ -51,6 +51,17 @@ export interface ProjectWriterLease {
   release(options?: { timeoutMs?: number }): Promise<void>;
   releaseSync(): void;
 }
+
+export interface ProjectWriterLockIdentity {
+  readonly lockPath: string;
+  readonly lockDev: number;
+  readonly lockIno: number;
+  readonly leaseEpoch: number;
+}
+
+export type TryAcquireProjectWriterLeaseResult =
+  | { readonly acquired: true; readonly lease: ProjectWriterLease }
+  | { readonly acquired: false; readonly reason: 'lock-held' | 'lock-unavailable'; readonly message: string };
 
 let nextLeaseEpoch = 0;
 
@@ -219,6 +230,38 @@ export function getLeaseWriterFenceToken(lease: ProjectWriterLease): WriterFence
   const record = leases.get(lease);
   if (!record) throw new Error('PROJECT_WRITER_LEASE_REQUIRED');
   return getOrCreateFenceToken(record);
+}
+
+/** Return the physical lock path and inode identity for a live ProjectWriterLease. */
+export function getProjectWriterLockIdentity(lease: ProjectWriterLease): ProjectWriterLockIdentity {
+  const record = leases.get(lease);
+  if (!record) throw new Error('PROJECT_WRITER_LEASE_REQUIRED');
+  assertLeaseActive(record);
+  return {
+    lockPath: record.lockPath,
+    lockDev: record.lockDev,
+    lockIno: record.lockIno,
+    leaseEpoch: record.leaseEpoch,
+  };
+}
+
+/** Attempt to acquire the single-writer lease without throwing on active lock contention. */
+export async function tryAcquireProjectWriterLease(
+  appDataRoot: string,
+  options: { createRoot?: boolean; adjustRootPermissions?: boolean } = {},
+): Promise<TryAcquireProjectWriterLeaseResult> {
+  try {
+    const lease = await acquireProjectWriterLease(appDataRoot, options);
+    return { acquired: true, lease };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const isHeld = error instanceof LocalDataLeaseConflictError || /active|held|lease/i.test(message);
+    return {
+      acquired: false,
+      reason: isHeld ? 'lock-held' : 'lock-unavailable',
+      message,
+    };
+  }
 }
 
 /** Verify an optional WriterFenceToken against its lease epoch, drain state, and lock inode. */

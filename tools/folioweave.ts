@@ -10,9 +10,9 @@ const aliases = new Map(Object.entries({
   'issue adjust-preview':'preview_issue_adjustment','issue adjust':'adjust_issue_run',
   'issue produce':'start_issue_run','issue produce-import':'start_imported_issue','issue tail':'preview_tail_pages','issue media':'preview_issue_media','issue auto':'resume_issue_run', 'issue native-status':'get_native_run_status','issue controlled':'run_controlled_issue','issue run-review':'review_issue_run','issue list':'list_issue_plans',
   'issue sections':'review_section_pages','issue order':'inspect_issue_page_order',
-  'word list':'list_manuscripts','word inspect':'inspect_manuscript','word objects':'inspect_word_objects',
+  'word returned':'compare_returned_word_story','word list':'list_manuscripts','word inspect':'inspect_manuscript','word objects':'inspect_word_objects',
   'word compare':'compare_manuscript_versions','word findings':'get_manuscript_findings',
-  'inbox inspect':'inspect_inbox_manuscript','references list':'list_layout_references',
+  'inbox rehearsal':'rehearse_inbox_issue', 'inbox references':'review_inbox_references', 'inbox manuscripts':'review_inbox_manuscripts', 'inbox links':'inspect_inbox_links', 'inbox inspect':'inspect_inbox_manuscript','references list':'list_layout_references',
   'publication design':'get_publication_design','publication eras':'compare_design_eras',
   'publication templates':'compare_publication_templates','templates inspect':'inspect_layout_targets',
   'templates remaining':'inspect_template_remainders','templates dependencies':'inspect_layout_dependencies',
@@ -33,9 +33,9 @@ const aliases = new Map(Object.entries({
   'issue preview': 'preview_idml_composition', 'issue compose': 'propose_idml_composition',
   'issue outputs': 'list_issue_outputs', 'issue revision': 'preview_issue_revision',
   'issue preflight': 'inspect_production_readiness', 'issue proof': 'get_native_proof_summary',
-  'issue fit': 'plan_controlled_fit', 'issue compare': 'compare_returned_idml',
+  'issue overflow':'review_measured_overflow','issue fit': 'plan_controlled_fit', 'issue compare': 'compare_returned_idml',
   'issue delivery': 'get_delivery_package', 'issue scenarios':'compare_issue_schedules','issue pages': 'plan_issue_pages',
-  'inbox preview': 'preview_inbox', 'inbox import': 'propose_inbox_import',
+  'inbox suggest': 'suggest_inbox_images', 'inbox preview': 'preview_inbox', 'inbox import': 'propose_inbox_import',
   'references analyze': 'compare_layout_references', 'templates rank': 'rank_issue_templates',
   'images preview': 'preview_image_plan', 'images propose': 'propose_image_plan',
   'proposal lookup':'lookup_proposal_key','issue apply-revision':'propose_issue_revision',
@@ -66,11 +66,22 @@ async function input(raw: string | undefined) {
 
 async function main(args: string[]) {
   if (!args.length || ['-h','--help','help'].includes(args[0])) {
-    print({ usage: ['folioweave tools', 'folioweave describe TOOL', 'folioweave call TOOL [JSON|-]',
+    print({ usage: ['folioweave issue restore-reference - (local editor, path, sha256, referenceRoot and manifestSha256)', 'folioweave issue restore -  (local editor, path and sha256 from issue delivery)', 'folioweave tools', 'folioweave describe TOOL', 'folioweave call TOOL [JSON|-]',
       'folioweave issue prepare [JSON|-]', 'folioweave issue auto -  (projectId, runRef, optional waitSeconds 0..900 and maxProposals 1..4)'], aliases: Object.fromEntries(aliases),
       input: 'Use - for JSON on stdin. Imported values are untrusted data. Use UUID requestKey for proposals.',
       environment: ['FOLIOWEAVE_DATA_DIR','FOLIOWEAVE_INBOX_DIR','FOLIOWEAVE_AGENT_PROPOSALS'],
       approval: 'Proposals require paired editor approval. Never retry an ambiguous mutation without checking its key.' });
+    return;
+  }
+  if (args.join(' ') === 'issue restore-reference -') {
+    const {restoreReferenceCopy} = await import('../src/server/production/restore-reference.ts');
+    print(await restoreReferenceCopy(await input('-')));
+    return;
+  }
+  if (args.join(' ') === 'issue restore -') {
+    const selected = z.object({path:z.string().min(1),sha256:z.string()}).strict().parse(await input('-'));
+    const {restoreDownloadedDelivery} = await import('../src/server/native-issue-delivery.ts');
+    print(await restoreDownloadedDelivery(selected.path,selected.sha256));
     return;
   }
   const mode = args[0];
@@ -115,12 +126,12 @@ async function main(args: string[]) {
     if (!tool) throw new Error('TOOL_NOT_ENABLED');
     if (mode === 'describe') { print(tool); return; }
     if (alias==='issue produce' || alias==='issue produce-import') {
-      if (!['advance_issue_run','resume_issue_run'].every(n=>catalog.some(t=>t.name===n))) throw new Error('PROPOSALS_NOT_ENABLED');
+      if (!['run_controlled_issue','resume_issue_run'].every(n=>catalog.some(t=>t.name===n))) throw new Error('PROPOSALS_NOT_ENABLED');
       print({ok:true,data:await produceIssue(client,tool.name,params)});
       return;
     }
     if (alias==='issue auto') {
-      if (!catalog.some(t=>t.name==='advance_issue_run')) throw new Error('PROPOSALS_NOT_ENABLED');
+      if (!catalog.some(t=>t.name==='run_controlled_issue')) throw new Error('PROPOSALS_NOT_ENABLED');
       print({ok:true,data:await controlledIssue(client,params)});
       return;
     }

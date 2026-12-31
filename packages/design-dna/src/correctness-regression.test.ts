@@ -409,15 +409,23 @@ test('mixed-column spreads compute area-weighted dominant columnCount, per-colum
     pages: [{ pageId: 'page-1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 842, right: 595 } }],
   } as never, [], []);
 
-  const symmetricFrames = [
-    { frameId: 'f-head', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 1, bounds: { top: 50, left: 50, bottom: 110, right: 545 } },
+  const uniformFrames = [
     { frameId: 'f-body-1', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 2, bounds: { top: 130, left: 50, bottom: 450, right: 545 } },
     { frameId: 'f-body-2', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 2, bounds: { top: 460, left: 50, bottom: 780, right: 545 } },
   ];
-  const symGrid = extractGridStructure(symmetricFrames as never, [], pages);
-  assert.equal(symGrid.columnCount, 2);
-  assert.equal(symGrid.columnWidthPt, 247.5);
-  assert.equal(symGrid.isAsymmetric, false);
+  const uniformGrid = extractGridStructure(uniformFrames as never, [], pages);
+  assert.equal(uniformGrid.columnCount, 2);
+  assert.equal(uniformGrid.columnWidthPt, 247.5);
+  assert.equal(uniformGrid.isAsymmetric, false);
+
+  const mixedFrames = [
+    { frameId: 'f-head', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 1, bounds: { top: 50, left: 50, bottom: 110, right: 545 } },
+    ...uniformFrames,
+  ];
+  const mixedGrid = extractGridStructure(mixedFrames as never, [], pages);
+  assert.equal(mixedGrid.columnCount, 2);
+  assert.equal(mixedGrid.columnWidthPt, 247.5);
+  assert.equal(mixedGrid.isAsymmetric, true);
 
   const asymmetricFrames = [
     { frameId: 'f-main', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, pageId: 'page-1', columnCount: 2, bounds: { top: 100, left: 50, bottom: 750, right: 450 } },
@@ -425,7 +433,7 @@ test('mixed-column spreads compute area-weighted dominant columnCount, per-colum
   ];
   const asymGrid = extractGridStructure(asymmetricFrames as never, [], pages);
   assert.equal(asymGrid.columnCount, 2);
-  assert.equal(asymGrid.columnWidthPt, 125);
+  assert.equal(asymGrid.columnWidthPt, 170);
   assert.equal(asymGrid.isAsymmetric, true);
 });
 
