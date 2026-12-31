@@ -1,3 +1,6 @@
+import { resolveTemplateChoices } from './production/template-choice.ts';
+import { templateRemainders } from './template-remainders.ts';
+import { profileIdentity } from './production/profile-identity.ts';
 import type { z } from 'zod';
 import {
   VersionedIssuePlanSchema,
@@ -111,16 +114,6 @@ function loadValidatedTemplateContext(repo: ProjectRepository, input: SelectionI
   const plan = requireValidPlan(rawPlan, input);
   const overview = requireValidOverview(rawOverview);
   return { dna, plan, overview };
-}
-
-function resolveReferenceFiles(overview: ProjectOverview, hashes: readonly string[]) {
-  return hashes.map((sourceSha256) => {
-    const files = overview.files
-      .filter((f) => f.kind === 'idml' && !f.isSampleData && f.status === 'parsed' && f.sha256 === sourceSha256)
-      .sort((a, b) => a.fileId.localeCompare(b.fileId));
-    if (!files.length) throw new Error('REFERENCE_MISSING');
-    return { fileId: files[0].fileId, sourceSha256 };
-  });
 }
 
 function isApprovedForEra(
@@ -239,6 +232,8 @@ function matchCandidateStory(
     archetypeId: candidate.archetypeId,
     pages: target.pages.slice(0, 8),
     score: candidate.overallScore,
+    confidence: candidate.confidence,
+    factors: Object.fromEntries(Object.entries(candidate.factorBreakdown).map(([key,value]) => [key,value.score])),
   };
 }
 
@@ -252,13 +247,11 @@ function selectArticleStoryMatch(
     roleReview: articleEntry.roleReview,
     protectedItem: articleEntry.protectedItem,
   };
-  for (const candidate of articleEntry.candidates) {
+  const options = articleEntry.candidates.flatMap(candidate => {
     const match = matchCandidateStory(candidate, ctx);
-    if (!match) continue;
-    ctx.taken.add(match.storyId);
-    return { ...base, match };
-  }
-  return { ...base, match: null };
+    return match ? [match] : [];
+  });
+  return { ...base, options };
 }
 
 function hasBlockingRowIssues(
@@ -330,11 +323,14 @@ function evaluateTemplateCandidate(
   const pinnedElsewhere = ctx.articles.some(
     (a) => a.item.targetIssueFileId && a.item.targetIssueFileId !== row.fileId,
   );
-  const choices = ctx.articles.map((entry) =>
+  const rows = ctx.articles.map((entry) =>
     selectArticleStoryMatch(entry, { row, report, approved: ctx.approved, targets, flows, taken }),
   );
+  const choices = resolveTemplateChoices(rows).map((choice,index) => ({...choice,source:rows[index].source}));
+  const remainders = templateRemainders(report, taken).summary;
   return {
     ...row,
+    remainders,
     choices,
     matched: choices.filter((c) => c.match).length,
     checks,
@@ -385,7 +381,7 @@ export function publicationTemplates(repo: ProjectRepository, input: SelectionIn
   const { dna, plan, overview } = loadValidatedTemplateContext(repo, input);
   const { hashes, label } = resolveEraReferenceSet(dna, eraId);
 
-  const references = resolveReferenceFiles(overview, hashes);
+  const { digest: profileDigest, references } = profileIdentity(repo, plan, eraId, designVersion);
   const ranked = rankIssueTemplates(repo, {
     projectId,
     planId,
@@ -412,11 +408,12 @@ export function publicationTemplates(repo: ProjectRepository, input: SelectionIn
     )
     .sort(compareTemplateCandidates);
 
-  const digest = fingerprint([plan, eraId, designVersion, references, ranked.snapshot, candidates]);
+  const digest = fingerprint([plan, profileDigest, eraId, designVersion, references, ranked.snapshot, candidates]);
   return {
     plan,
     candidates,
     digest,
+    profileDigest,
     references,
     label,
     approvedRules: rules.length,
@@ -468,6 +465,7 @@ export function profileDraft(repo: ProjectRepository, input: z.infer<typeof Prof
       eraId: input.eraId,
       designVersion: input.designVersion,
       selectionDigest: digest,
+      profileDigest: comparison.profileDigest,
       layoutFileId: chosen.fileId,
       layoutSha256: chosen.layoutSha256,
       referenceHashes: comparison.references.map((r) => r.sourceSha256),
@@ -495,6 +493,7 @@ export function profileSummary(repo: ProjectRepository, input: SelectionInput) {
   const result = publicationTemplates(repo, input);
   return {
     snapshot: result.digest,
+    profileDigest: result.profileDigest,
     untrustedLabel: result.label.slice(0, 160),
     approvedRules: result.approvedRules,
     approvedLayouts: result.approvedLayouts,
@@ -510,6 +509,8 @@ export function profileSummary(repo: ProjectRepository, input: SelectionInput) {
         untrustedName: c.name,
         pages: c.pages,
         matched: c.matched,
+        remaindersBeforeDraft: c.remainders,
+        decisionCount: c.choices.filter(choice => !choice.protectedItem && !choice.match).length,
         conflicts: c.conflicts,
         exceedsBudget: c.exceedsBudget,
         hard: c.hard,

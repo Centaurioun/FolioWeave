@@ -237,6 +237,21 @@ function ReceiptSummarySection({
           deneme · Görsel olarak inceleyin.
         </p>
       ))}
+      {receipt.linkRepairs && (receipt.linkRepairs.restored > 0 || receipt.linkRepairs.datesReset > 0) && (
+        <p>
+          Yeniden açmadan önce onaylı görsellerden {receipt.linkRepairs.restored} eksik dosya geri getirildi.
+          {' '}{receipt.linkRepairs.datesReset} dosyanın değiştirilme tarihi düzeltildi.
+        </p>
+      )}
+      {!receipt.reopenedLinkRoots && <p>Bağlantıların hangi klasörde olduğu doğrulanamadı.</p>}
+      {receipt.reopenedLinkRoots && (
+        <p>
+          Links klasöründe {receipt.reopenedLinkRoots.inside}, başka klasörlerde {receipt.reopenedLinkRoots.outside} bağlantı var.
+          {' '}{receipt.reopenedLinkRoots.unresolved} bağlantının konumu belirlenemedi.
+          {(receipt.reopenedLinkRoots.outside > 0 || receipt.reopenedLinkRoots.unresolved > 0) &&
+            ' Taşımadan önce bu bağlantıları InDesign’da inceleyin.'}
+        </p>
+      )}
       {receipt.images.length > 0 && (
         <p>
           {receipt.images.length} görselin bağlantısı ve kadrajı yeniden açılan belgede denetlendi.
