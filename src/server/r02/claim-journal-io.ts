@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm, type FileHandle } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from '../fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from '../writer-authority.ts';
+import { withAtomicPidWriterLock, type AtomicPidWriterLockErrors } from '../writer-lock.ts';
 
 export const CLAIM_JOURNAL_FILENAME = 'approval-claims.journal';
 export const CLAIM_WRITER_LOCK_FILENAME = 'claims.writer-lock';
@@ -140,74 +141,13 @@ export async function appendClaimJournalLine(params: {
   });
 }
 
-async function tryCreateExclusiveLockFile(lockPath: string): Promise<FileHandle> {
-  const handle = await open(
-    lockPath,
-    constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-    0o600,
-  );
-  const stat = await handle.stat();
-  if (!isPrivateRegularStat(stat)) {
-    await handle.close().catch(() => undefined);
-    throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-  }
-  await handle.writeFile(`${process.pid}\n`);
-  await handle.sync();
-  return handle;
-}
-
-function isLockOwnerProcessAlive(ownerPid: number): boolean {
-  try {
-    process.kill(ownerPid, 0);
-    return true;
-  } catch (probeError) {
-    if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-      return false;
-    }
-    throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
-  }
-}
-
-async function tryClearStaleLockFile(lockPath: string): Promise<boolean> {
-  const lockInfo = await lstat(lockPath).catch(() => null);
-  if (!lockInfo) return true;
-  if (!isPrivateRegularLstat(lockInfo)) {
-    throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-  }
-  const rawPid = await readFile(lockPath, 'utf8').catch(() => '');
-  const trimmed = rawPid.trim();
-  const ownerPid = Number(trimmed);
-  if (trimmed.length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
-    throw new Error('CLAIM_WRITER_LOCK_INVALID');
-  }
-  if (ownerPid > 0 && ownerPid !== process.pid && !isLockOwnerProcessAlive(ownerPid)) {
-    await rm(lockPath, { force: true }).catch(() => undefined);
-    return true;
-  }
-  return false;
-}
-
-async function acquireClaimWriterLock(lockPath: string, lockTimeoutMs: number): Promise<FileHandle> {
-  const deadline = Date.now() + lockTimeoutMs;
-  while (true) {
-    try {
-      return await tryCreateExclusiveLockFile(lockPath);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') {
-        if (error instanceof Error && error.message.startsWith('CLAIM_WRITER_LOCK_')) throw error;
-        throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
-      }
-      if (await tryClearStaleLockFile(lockPath)) {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error('CLAIM_WRITER_LOCK_HELD');
-      }
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-  }
-}
+const CLAIM_WRITER_LOCK_ERRORS: AtomicPidWriterLockErrors = {
+  unsafe: 'CLAIM_WRITER_LOCK_UNSAFE',
+  unavailable: 'CLAIM_WRITER_LOCK_UNAVAILABLE',
+  invalid: 'CLAIM_WRITER_LOCK_INVALID',
+  unverifiable: 'CLAIM_WRITER_LOCK_UNVERIFIABLE',
+  held: 'CLAIM_WRITER_LOCK_HELD',
+};
 
 export async function withClaimWriterLock<T>(
   params: {
@@ -219,11 +159,13 @@ export async function withClaimWriterLock<T>(
 ): Promise<T> {
   assertWriterFenceToken(params.fenceToken);
   const lockPath = path.join(params.root, CLAIM_WRITER_LOCK_FILENAME);
-  const lockHandle = await acquireClaimWriterLock(lockPath, params.lockTimeoutMs);
-  try {
-    return await action();
-  } finally {
-    await lockHandle.close().catch(() => undefined);
-    await rm(lockPath, { force: true }).catch(() => undefined);
-  }
+  return withAtomicPidWriterLock(
+    lockPath,
+    {
+      errors: CLAIM_WRITER_LOCK_ERRORS,
+      timeoutMs: params.lockTimeoutMs,
+      retryDelayMs: 15,
+    },
+    () => action(),
+  );
 }
