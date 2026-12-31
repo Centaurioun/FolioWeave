@@ -1,7 +1,9 @@
 import type { spawn as nodeSpawn } from 'node:child_process';
 import type { DurableHostLockHandle } from '../durable-host-lock.ts';
+import { resolveDefaultInDesignAppName } from '../indesign-discovery.ts';
 
-export const DEFAULT_INDESIGN_APP_NAME = 'Adobe InDesign 2026';
+export { resolveDefaultInDesignAppName };
+export const DEFAULT_INDESIGN_APP_NAME = resolveDefaultInDesignAppName();
 export const DEFAULT_OSASCRIPT_PATH = '/usr/bin/osascript';
 export const DEFAULT_ALLOWED_RUNNER_BINARIES = Object.freeze([DEFAULT_OSASCRIPT_PATH] as const);
 export const MAX_APPLEEVENT_TIMEOUT_MS = 60_000;
