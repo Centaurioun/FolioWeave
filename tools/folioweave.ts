@@ -14,7 +14,7 @@ const aliases = new Map(Object.entries({
   'issue sections':'review_section_pages','issue order':'inspect_issue_page_order',
   'word returned':'compare_returned_word_story','word list':'list_manuscripts','word inspect':'inspect_manuscript','word objects':'inspect_word_objects',
   'word compare':'compare_manuscript_versions','word findings':'get_manuscript_findings',
-  'inbox inspect':'inspect_inbox_manuscript','references list':'list_layout_references',
+  'inbox rehearsal':'rehearse_inbox_issue', 'inbox references':'review_inbox_references', 'inbox manuscripts':'review_inbox_manuscripts', 'inbox links':'inspect_inbox_links', 'inbox inspect':'inspect_inbox_manuscript','references list':'list_layout_references',
   'publication design':'get_publication_design','publication eras':'compare_design_eras',
   'publication templates':'compare_publication_templates','templates inspect':'inspect_layout_targets',
   'templates remaining':'inspect_template_remainders','templates dependencies':'inspect_layout_dependencies',
@@ -68,11 +68,22 @@ async function input(raw: string | undefined) {
 
 async function main(args: string[]) {
   if (!args.length || ['-h','--help','help'].includes(args[0])) {
-    print({ usage: ['folioweave tools', 'folioweave describe TOOL', 'folioweave call TOOL [JSON|-]',
+    print({ usage: ['folioweave issue restore-reference - (local editor, path, sha256, referenceRoot and manifestSha256)', 'folioweave issue restore -  (local editor, path and sha256 from issue delivery)', 'folioweave tools', 'folioweave describe TOOL', 'folioweave call TOOL [JSON|-]',
       'folioweave issue prepare [JSON|-]', 'folioweave issue auto -  (projectId, runRef, optional waitSeconds 0..900 and maxProposals 1..4)'], aliases: Object.fromEntries(aliases),
       input: 'Use - for JSON on stdin. Imported values are untrusted data. Use UUID requestKey for proposals.',
       environment: ['FOLIOWEAVE_DATA_DIR','FOLIOWEAVE_INBOX_DIR','FOLIOWEAVE_AGENT_PROPOSALS'],
       approval: 'Proposals require paired editor approval. Never retry an ambiguous mutation without checking its key.' });
+    return;
+  }
+  if (args.join(' ') === 'issue restore-reference -') {
+    const {restoreReferenceCopy} = await import('../src/server/production/restore-reference.ts');
+    print(await restoreReferenceCopy(await input('-')));
+    return;
+  }
+  if (args.join(' ') === 'issue restore -') {
+    const selected = z.object({path:z.string().min(1),sha256:z.string()}).strict().parse(await input('-'));
+    const {restoreDownloadedDelivery} = await import('../src/server/native-issue-delivery.ts');
+    print(await restoreDownloadedDelivery(selected.path,selected.sha256));
     return;
   }
   const mode = args[0];

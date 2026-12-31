@@ -377,7 +377,6 @@ export async function startStdioMcpServer(
       preflight.source,
     );
   }
-
   const customTransport = options.transport ?? (options.createTransport ? options.createTransport() : undefined);
   if (customTransport) {
     const bridged = await bridgeTransportToIpcChannel(customTransport, channel);
