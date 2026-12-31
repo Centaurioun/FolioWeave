@@ -103,6 +103,14 @@ function ProposalCardItem({
   onTypographyChange: (next: string | null) => void;
   onDecide: (requestId: string, decision: 'accept' | 'decline') => void;
 }) {
+  const [expired, setExpired] = useState(() => Date.now() >= card.expiresAt);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setExpired(true), Math.max(0, card.expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [card.expiresAt]);
+  if (expired) return (
+    <p role="status">Önerinin süresi doldu. Bekleyen önerileri yeniden getirin.</p>
+  );
   const requiresTypographyConsent = Boolean(card.layoutReview?.typography);
   const acceptDisabled =
     disabled || busy || (requiresTypographyConsent && typography !== card.requestId);
@@ -224,8 +232,20 @@ export function EditorProposals({
     }
   }
 
+  const reviewOpened = useRef(false);
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (disabled || reviewOpened.current || window.location.hash !== '#oneriler') return;
+    reviewOpened.current = true;
+    panel.current?.focus();
+    void run();
+  }, [disabled]);
+
   return (
     <section
+      ref={panel}
+      id="oneriler"
+      tabIndex={-1}
       aria-label="Öneri ve onaylar"
       className="rounded-md border border-stone-300 bg-white p-4 text-sm space-y-3"
     >

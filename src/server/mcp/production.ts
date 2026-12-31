@@ -1,3 +1,6 @@
+import { inspectAuthorityStorage } from '../execution-authority-files.ts';
+import { join } from 'node:path';
+import { nativeProofDependencies } from '@folioweave/native-bridge';
 import { FolioInput, printedFolios } from '../production/printed-folios.ts';
 import { overflowReview } from '../production/overflow-review.ts';
 import { TailPages, tailPages } from '../production/tail-pages.ts';
@@ -59,6 +62,7 @@ const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
 
 async function handleProductionDoctor(read: RepoReader, settings: Settings) {
   const repo = await read().catch(() => null);
+  const authorityStorage = inspectAuthorityStorage(join(settings.root,'execution-authority-v1'));
   const next = !repo
     ? 'open-local-workspace'
     : !settings.inbox
@@ -73,6 +77,12 @@ async function handleProductionDoctor(read: RepoReader, settings: Settings) {
     inbox: settings.inbox,
     proposals: settings.proposals,
     nativeDispatch: 'paired-editor-only',
+    nativePrerequisites: {
+      defaultAuthorityStorage: authorityStorage,
+      storageCheck: 'metadata-only',
+      proofTools: await nativeProofDependencies(),
+      authorizationVerified: false,
+    },
     proofAccess: 'temporary-editor-grant',
     inDesignAvailability: 'not-probed',
     next,
@@ -524,7 +534,7 @@ function registerProofReviewAndSpreadTools(server: McpServer, proof: ProofReques
     'review_native_proof',
     {
       description:
-        'Prioritize measured frame and graphic findings from the reopened issue. PPI is a review preference. Pages are one-based. Single-line frames require visual judgment.',
+        'Prioritize measured frame and graphic findings from the reopened issue. Page one of findings includes PDF font embedding counts when available. Counts do not verify glyphs or licenses. PPI is a review preference. Pages are one-based. Single-line frames require visual judgment.',
       annotations: readHints,
       inputSchema: ProofSelection.extend({
         offset: Window.offset,

@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { isIssueCompositionRecordComplete, IssueCompositionRecordV2Schema, SafeIssuePlanIdSchema } from '@folioweave/contracts';
 import { ProposalHash, ProposalId } from '@folioweave/contracts';
 import type { ProjectRepository } from '../repository.ts';
-import { compileArticleForComposition, hasCompiledBlockContent } from '../compiled-manuscript-composition.ts';
+import { isReviewSpacer } from '../manuscript-readiness.ts';
+import { compileArticleForComposition } from '../compiled-manuscript-composition.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 import { sourceForPlan } from '../agent-layout.ts';
 
@@ -69,7 +70,7 @@ export function registerEditorialDiagnostics(server: McpServer, read: () => Prom
       for (const [index, block] of ir.blocks.entries()) {
         byBlock.set(block.id, index + 1);
         byPath.set(block.sourcePath, index + 1);
-        if (!hasCompiledBlockContent(block)) rows.set('blank-' + index, {
+        if (isReviewSpacer(block)) rows.set('blank-' + index, {
           position: index + 1, kind: 'blank-paragraph', property: null, disposition: 'review-required',
         });
       }

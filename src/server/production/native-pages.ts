@@ -159,7 +159,9 @@ function collectReadingOrderFindings(options: {
   const findings: string[] = [];
   if (isOutOfReadingOrder(start, end, previous, pages)) findings.push('CHECK_READING_ORDER');
   if (pinnedStart !== undefined && pinnedStart !== start) findings.push('PINNED_START_MOVED');
-  return { findings, nextPrevious: start };
+  if (pages?.length && (pages[0] !== start || pages[pages.length - 1] !== end ||
+      pages.some(page => page < start || page > end))) findings.push('OCCUPANCY_RANGE_MISMATCH');
+  return { findings, nextPrevious: Math.max(previous, start, end, ...(pages ?? [])) };
 }
 
 function resolveArticlePageBounds(measured: ProofArticle, proofPages: number) {
@@ -194,10 +196,11 @@ function evaluateMeasuredArticle(
     pinnedStart: context.fixed.get(item.position),
   });
   findings.push(...readingOrder.findings);
-  const collisions = (pages ?? []).filter((p) => context.reserved.has(p));
+  const knownPages = [...new Set([...(pages ?? []), start, end].filter((page): page is number => page !== null))];
+  const collisions = knownPages.filter((p) => context.reserved.has(p));
   if (collisions.length) findings.push('RESERVED_PAGE_USED');
   const usedLockedSection = inspectArticleSectionPages({
-    pages,
+    pages:knownPages,
     sectionConstraints: context.sectionConstraints,
     articleSectionId: item.sectionId,
     occupied: context.occupied,

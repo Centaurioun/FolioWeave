@@ -154,10 +154,24 @@ function isParagraphPairUnsupported(before: CompiledBlock, after: CompiledBlock)
   return hasUnsupportedParagraphFeatures(before) || hasUnsupportedParagraphFeatures(after);
 }
 
+// Word may split a continuous style across runs when saving. Compare spans
+// without changing the source runs, source IDs or the InDesign style ranges.
+function formattedSpans(block: CompiledBlock) {
+  if (block.runs.map(run => run.text).join('') !== block.text) return null;
+  const spans: {format: string; text: string}[] = [];
+  for (const run of block.runs) {
+    const format = fingerprint(run.formatting);
+    const last = spans.at(-1);
+    if (last?.format === format && last.text && run.text) last.text += run.text;
+    else spans.push({format, text: run.text});
+  }
+  return spans;
+}
+
 function haveSameFormattedRuns(before: CompiledBlock, after: CompiledBlock): boolean {
-  const beforeRuns = before.runs.map((r) => [r.text, r.formatting]);
-  const afterRuns = after.runs.map((r) => [r.text, r.formatting]);
-  return fingerprint(beforeRuns) === fingerprint(afterRuns);
+  const left = formattedSpans(before);
+  const right = formattedSpans(after);
+  return !!left && !!right && fingerprint(left) === fingerprint(right);
 }
 
 function isPlainEditableParagraph(ctx: {
@@ -172,8 +186,9 @@ function isPlainEditableParagraph(ctx: {
   if (!before.text || !after.text) return false;
   if (nodes.length !== 1 || (part.match(/<CharacterStyleRange[\s>]/g) ?? []).length !== 1) return false;
   if (/[\u0000-\u001f\u2028\u2029]/u.test(before.text + after.text)) return false;
-  if (before.runs.length !== 1 || after.runs.length !== 1) return false;
-  return fingerprint(before.runs[0].formatting) === fingerprint(after.runs[0].formatting);
+  const left = formattedSpans(before);
+  const right = formattedSpans(after);
+  return left?.length === 1 && right?.length === 1 && left[0].format === right[0].format;
 }
 
 function applyParagraphTextPatch(ctx: {

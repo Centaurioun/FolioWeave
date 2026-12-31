@@ -9,6 +9,7 @@ const guidance: Record<ManuscriptIssue, string> = {
   identity_mismatch: 'Dosya ile kayıtlı yazı eşleşmiyor. Kaynağı doğrulamadan ilerlemeyin.',
   compiler_error: 'Word yapısı okunamadı. Özgün belgeyi koruyun ve ayrı bir kopyayı inceleyin.',
   empty_manuscript: 'Yerleştirilebilecek içerik bulunamadı.',
+  alternate_content: 'Word aynı öğe için alternatif gösterimler içeriyor. Kaynakta hangi metin veya görselin kullanılacağını doğrulayın.',
   paragraph_alignment: 'Kaynak ile içe aktarılan blokların sırası, sayısı veya metni farklı. İki sürümü karşılaştırın.',
   table: 'Tablolar otomatik yerleştirilemiyor. Hücreler için ayrı dizgi gerekiyor.',
   note: 'Dipnot veya sonnotların metne bağlanması gerekiyor.',
@@ -21,6 +22,10 @@ const guidance: Record<ManuscriptIssue, string> = {
   unsupported_content: 'Desteklenmeyen Word öğeleri var. İçeriği atlamadan manuel dizgi planlayın.',
   review_required: 'Otomatik aktarımı engelleyen Word öğeleri için kaynak incelemesi gerekiyor.',
   character_style: 'Word karakter stillerini şablondaki stillerle eşleştirin.',
+  header_text: 'Üstbilgide metin bulundu. Sayfa başlığı ile yazı içeriğini ayrı inceleyin.',
+  footer_text: 'Altbilgide metin bulundu. Folyo ve diğer metinlerin aktarımını kontrol edin.',
+  other_part_text: 'Word belgesinin gövdesi dışında metin bulundu. Aktarımdan önce kaynağı inceleyin.',
+  bookmark: 'Word yer imlerinin hedeflerini ve kapsamlarını doğrulayın.',
   blank_paragraph: 'Boş paragraflar yerleşimde atlanabilir. Özellikle şiirlerde kıta aralarını kontrol edin.',
 };
 const labels: Record<ManuscriptReadiness['status'], string> = {

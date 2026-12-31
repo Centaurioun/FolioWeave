@@ -79,6 +79,7 @@ export interface HealthResponse {
   deploymentScope?: string;
   localPairingEnabled?: boolean;
   agentProposalsEnabled?: boolean;
+  automaticLocal?: boolean;
   nativeMutationEnabled?: boolean;
   jobRecoveryDiagnostics?: readonly string[];
   approvalClaimDiagnostics?: readonly string[];

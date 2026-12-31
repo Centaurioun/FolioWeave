@@ -1,3 +1,4 @@
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { StyleHistory, ReusableStyleProfile } from './style-consensus.ts';
 import path from 'node:path';
 import { z } from 'zod';
@@ -356,6 +357,15 @@ async function advanceResolvedPlan(ctx: {
 }
 
 export async function nextRunStep(root: string, repo: ProjectRepository, selection: Selection) {
+  const step = await computeRunStep(root,repo,selection);
+  if (step.proposal && await localDraftWriterRunning(root)) {
+    step.view.requiresPairedEditor = false;
+    step.view.automaticLocal = true;
+  }
+  return step;
+}
+
+async function computeRunStep(root: string, repo: ProjectRepository, selection: Selection) {
   const recipe = await savedRecipe(root, selection);
   if (repo.getProject(selection.projectId)?.isSampleData !== false) throw new IssueError('REAL_PROJECT_REQUIRED');
 

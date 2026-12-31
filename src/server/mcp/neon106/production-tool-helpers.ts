@@ -155,6 +155,7 @@ function summarizePlanPagesResult(result: ReturnType<typeof planPages>) {
     complete: result.complete,
     unplaced: result.unplaced,
     allocated: result.allocated,
+    cost: result.cost,
     firstConflicts: result.conflicts.slice(0, 5),
     conflictCount: result.conflicts.length,
   };

@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { StructuredArticle } from '@folioweave/contracts';
+import {
+  isMetadataOnlySpacerBlock,
+  prepareCharacterRunMapping,
+} from '@folioweave/docx-core';
 import type {
   DocxFidelityBlock,
   DocxFidelityCompilationResult,
@@ -22,6 +26,8 @@ export type WordTransferSet = ReadonlyMap<string, WordTransfer>;
 export class TransferReviewRequired extends Error {
   constructor(
     readonly reason:
+      | 'section_layout'
+      | 'text_direction'
       | 'word_structure'
       | 'complex_script_format'
       | 'bookmark'
@@ -96,7 +102,7 @@ function isSimpleParagraphBlock(
 
 function assertBlankParagraphAllowed(check: BlankParagraphCheck): void {
   const { block, spacerStyleId, previewOnly } = check;
-  if (block.runs.length > 0) refuseTransfer();
+  if (block.runs.length > 0 || !isMetadataOnlySpacerBlock(block)) refuseTransfer();
   const canRepresentBlank = Boolean(spacerStyleId) || previewOnly;
   if (!canRepresentBlank) refuseTransfer();
 }
@@ -110,6 +116,15 @@ function assertVisibleParagraphMatchesSegment(
   }
   const runText = block.runs.map((r) => r.text).join('');
   if (runText !== block.text) {
+    refuseTransfer('paragraph_identity');
+  }
+  try {
+    prepareCharacterRunMapping({
+      id: block.id,
+      text: block.text,
+      runs: block.runs.map((r) => ({ ...r, hyperlinkTarget: null, revision: null })),
+    });
+  } catch {
     refuseTransfer('paragraph_identity');
   }
 }

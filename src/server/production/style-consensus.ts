@@ -177,25 +177,117 @@ async function collectHistoryEvidence(
   input: { history: readonly string[]; current: ReadonlyMap<string, string[]> },
 ): Promise<Map<string, (string | null)[]>> {
   const plans = new Set<string>();
+  const requestIds = new Set<string>();
+  const actionDigests = new Set<string>();
+  const derivativeDigests = new Set<string>();
   const evidence = new Map<string, (string | null)[]>();
   for (const id of input.history) {
+    if (requestIds.has(id)) {
+      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+    }
+    requestIds.add(id);
     const receipt = await proposalStatus(root, id);
     if (!isAppliedReceipt(receipt, selection.projectId)) {
       throw new IssueError('APPLIED_STYLE_HISTORY_REQUIRED');
     }
+    if (receipt.derivativeSha256 && derivativeDigests.has(receipt.derivativeSha256)) {
+      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+    }
     const { action } = await loadProposal(root, id);
     const record = repo.getIssueComposition(receipt.compositionId);
-    if (!isIndependentHistoryAction(action, selection, plans)) {
+    if (!isIndependentHistoryAction(action, selection, plans) || actionDigests.has(action.digest)) {
       throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
     }
     if (!matchesCompositionRecord(record, action, receipt, selection.projectId)) {
       throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
     }
     plans.add(action.planId);
+    actionDigests.add(action.digest);
+    if (receipt.derivativeSha256) derivativeDigests.add(receipt.derivativeSha256);
     const report = loadVerifiedHistoryReport(repo, selection.projectId, action.layoutFileId, action.layoutSha256);
     recordActionVotes(action, indexUniqueReportStyles(report), input.current, evidence);
   }
   return evidence;
+}
+
+export interface ReferenceStyleVoteSummary {
+  signatureKey: string;
+  kind: Style['kind'];
+  fontFamily: string | null;
+  pointSize: number | null;
+  leading: string | null;
+  voteCount: number;
+  supportingSha256s: string[];
+}
+
+function deduplicateReportsBySha(reports: readonly IdmlInspectionReport[]): {
+  uniqueReports: Map<string, IdmlInspectionReport>;
+  deduplicatedDuplicateFiles: number;
+} {
+  const uniqueReports = new Map<string, IdmlInspectionReport>();
+  let deduplicatedDuplicateFiles = 0;
+  for (const report of reports) {
+    const sha = report.sha256.toLowerCase();
+    if (uniqueReports.has(sha)) {
+      deduplicatedDuplicateFiles += 1;
+      continue;
+    }
+    uniqueReports.set(sha, report);
+  }
+  return { uniqueReports, deduplicatedDuplicateFiles };
+}
+
+function tallyReportStyleVotes(
+  sha: string,
+  report: IdmlInspectionReport,
+  tally: Map<string, ReferenceStyleVoteSummary>,
+): void {
+  const seenInReport = new Set<string>();
+  for (const style of report.styles) {
+    const key = fingerprint([style.kind, style.fontFamily, style.pointSize, style.leading]);
+    if (seenInReport.has(key)) continue;
+    seenInReport.add(key);
+    const existing = tally.get(key) ?? {
+      signatureKey: key,
+      kind: style.kind,
+      fontFamily: style.fontFamily,
+      pointSize: style.pointSize,
+      leading: style.leading,
+      voteCount: 0,
+      supportingSha256s: [],
+    };
+    existing.voteCount += 1;
+    existing.supportingSha256s.push(sha);
+    tally.set(key, existing);
+  }
+}
+
+/**
+ * P29 Style Consensus across reference IDML reports:
+ * - Identical SHA-256 bytes can cast AT MOST ONE independent vote regardless of filename.
+ * - Style names/filenames are never treated as design evidence; votes group by structural typography signature.
+ */
+export function collectReferenceStyleConsensus(
+  reports: readonly IdmlInspectionReport[],
+): {
+  distinctSourceCount: number;
+  deduplicatedDuplicateFiles: number;
+  votes: ReferenceStyleVoteSummary[];
+} {
+  const { uniqueReports, deduplicatedDuplicateFiles } = deduplicateReportsBySha(reports);
+  const tally = new Map<string, ReferenceStyleVoteSummary>();
+  for (const [sha, report] of uniqueReports.entries()) {
+    tallyReportStyleVotes(sha, report, tally);
+  }
+
+  const votes = [...tally.values()].sort(
+    (a, b) => b.voteCount - a.voteCount || a.signatureKey.localeCompare(b.signatureKey),
+  );
+  return {
+    distinctSourceCount: uniqueReports.size,
+    deduplicatedDuplicateFiles,
+    votes,
+  };
 }
 
 function resolveConsensusReason(

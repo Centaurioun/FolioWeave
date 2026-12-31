@@ -103,6 +103,9 @@ function buildApprovedAssetPlan(
     occurrenceCount: associatedOccurrences.length,
     firstSourceOrder: associatedOccurrences[0].sourceOrder,
     occurrences: associatedOccurrences,
+    ...(asset.altText ? { altText: asset.altText } : {}),
+    ...(asset.objectTitle ? { objectTitle: asset.objectTitle } : {}),
+    ...(asset.objectName ? { objectName: asset.objectName } : {}),
     rights: {
       status: asset.rights.status,
       rightsHolder: asset.rights.rightsHolder,

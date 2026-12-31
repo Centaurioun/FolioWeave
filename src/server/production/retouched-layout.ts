@@ -1,3 +1,5 @@
+import { revisionStructure } from '../neon106/word-transfer-xml.ts';
+import { reviewWordTransfer } from '../word-template-transfer.ts';
 import { alignStory, needsAlignment } from './revision-alignment.ts';
 import { z } from 'zod';
 import { LayoutSelection, ProposalHash } from '@folioweave/contracts';
@@ -30,11 +32,45 @@ function isParagraphBlock(block: CompiledIrBlock | undefined): block is Paragrap
   return block?.kind === 'paragraph';
 }
 
-function paragraphs(blocks: readonly CompiledIrBlock[], position:number) {
-  return blocks.map((block,i)=>{
-    if (!isParagraphBlock(block) || hasUnsupportedParagraphFeatures(block)) throwRevisionConflict(position,i+1);
+type RevisionSource = Pick<ReturnType<typeof sourceForPlan>, 'article' | 'bytes'>;
+type Compilation = Awaited<ReturnType<typeof compileArticleForComposition>>;
+
+async function reviewRevisionSource(source: RevisionSource, compiled: Compilation) {
+  if (compiled.coverage.requiresReview) throw new Error('WORD_STRUCTURE');
+  await reviewWordTransfer(source.article,source.bytes,compiled.compilation,compiled.lossReportDigest,null,true);
+  return revisionStructure(source.bytes);
+}
+
+export async function revisionParagraphs(original: RevisionSource, next: RevisionSource,
+  before: Compilation, after: Compilation, position: number) {
+  const rows = (compiled: Compilation) => compiled.compilation.ir.blocks.map((block,i) => {
+    if (!isParagraphBlock(block) || block.sourcePart !== 'word/document.xml') throwRevisionConflict(position,i+1);
     return block;
   });
+  const left = rows(before);
+  const right = rows(after);
+  const all = [...left,...right];
+  if (!all.some(hasUnsupportedParagraphFeatures)) return [left,right] as const;
+  // The layout keeps its existing styles. Only a same-position text patch
+  // can rely on identical reviewed Word presentation in both inputs.
+  if (needsAlignment(left,right)) throwRevisionConflict(position,0);
+  try {
+    const previous = await reviewRevisionSource(original,before);
+    if (previous !== await reviewRevisionSource(next,after)) throwRevisionConflict(position,0);
+  } catch {
+    throwRevisionConflict(position,0);
+  }
+  // Keep the original findings on both compiled sources. The patch view
+  // excludes only presentation metadata checked above. Unknowns still block.
+  const presentationChecked = (block: ParagraphIrBlock) => ({
+    ...block,
+    unsupportedConstructs: block.unsupportedConstructs.filter(code =>
+      !/^(?:paragraph-property:|run-property:|character-style:|character-style-not-representable-in-native-placement:)/.test(code) &&
+      !/^(?:rendered-page-break-hint|unhandled-word-element:w:(?:bookmarkStart|bookmarkEnd|proofErr))$/.test(code)),
+  });
+  const pair = [left.map(presentationChecked),right.map(presentationChecked)] as const;
+  if (pair.some(rows => rows.some(hasUnsupportedParagraphFeatures))) throwRevisionConflict(position,0);
+  return pair;
 }
 
 function resolveTargetStoryXml(ctx: {
@@ -129,8 +165,7 @@ export async function retouchedLayout(
       before.compilation.ir.blocks.length === current.length && spans.length === current.length &&
       !before.coverage.requiresReview && !after.coverage.requiresReview;
     if (!structureValid) throwRevisionConflict(position, 0);
-    const beforeBlocks=paragraphs(before.compilation.ir.blocks,position);
-    const afterBlocks=paragraphs(after.compilation.ir.blocks,position);
+    const [beforeBlocks, afterBlocks] = await revisionParagraphs(original,next,before,after,position);
     if (needsAlignment(beforeBlocks,afterBlocks)) {
       const result=alignStory({before:beforeBlocks,after:afterBlocks,current,spans,xml,position,localReview,edits,preserved,reviewBytes});
       verifyPatchedParagraphs(result.xml,result.expected,result.expected.map(p=>p.text),position);

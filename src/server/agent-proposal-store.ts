@@ -141,6 +141,24 @@ export async function pendingProposals(root: string) {
   return pending.sort((a, b) => a.proposal.created - b.proposal.created);
 }
 
+// A project creation has no projectId yet. Include surviving claims so a
+// restart cannot turn an uncertain creation back into a fresh recommendation.
+export async function unresolvedProjectCreations(root: string) {
+  const dir = await privateDir(root);
+  const requests = [];
+  for await (const file of await opendir(dir)) {
+    if (!file.isFile() || !/^[a-f0-9]{64}\.request$/.test(file.name)) continue;
+    const requestId = file.name.slice(0,64);
+    const {state} = await proposalStatus(root,requestId);
+    if (state !== 'pending' && !INTERRUPTED_STATES.has(state)) continue;
+    const proposal = await loadProposal(root,requestId);
+    if (proposal.action.kind !== 'create_project') continue;
+    requests.push({requestId, state, operation:proposal.action.kind, expiresAt:proposal.created+lifetime});
+    if (requests.length === 32) break;
+  }
+  return requests.sort((a,b)=>a.expiresAt-b.expiresAt);
+}
+
 async function resolveExistingEnqueueKey(
   root: string,
   dir: string,
@@ -161,7 +179,13 @@ export async function enqueueProposal(root: string, value: AgentProposal) {
   const requestId = fingerprint(proposal);
   const key = fingerprint(proposal.requestKey);
   const request = { requestId, intent: fingerprint(proposal.action) };
-  if ((await pendingProposals(root)).length >= 32) throw new Error('QUEUE_FULL');
+  if ((await pendingProposals(root)).length >= 32) {
+    try { return await resolveExistingEnqueueKey(root,dir,{...request,key,requestKey:proposal.requestKey}); }
+    catch (error) {
+      if (!isErrorCode(error,'ENOENT')) throw error;
+      throw new Error('QUEUE_FULL');
+    }
+  }
   try {
     await publish(dir, key + '.key', request);
   } catch (error) {
@@ -270,4 +294,96 @@ export async function interruptedRequests(root: string, projectId: string, curso
     if (items.length === 12) break;
   }
   return { items, nextCursor: ids.length === 48 || items.length === 12 ? last : null };
+}
+
+export interface DraftWriterAnnouncementOptions {
+  lockPath?: string;
+  lockDev?: number;
+  lockIno?: number;
+  port?: number;
+}
+
+export interface DraftWriterStatus {
+  running: boolean;
+  pid?: number;
+  startedAt?: number;
+  port?: number;
+  lockPath?: string;
+}
+
+function isLockIdentityPresent(marker: Record<string, unknown>): Promise<boolean> {
+  if (
+    typeof marker.lockPath !== 'string' ||
+    !Number.isSafeInteger(marker.lockDev) ||
+    !Number.isSafeInteger(marker.lockIno)
+  ) {
+    return Promise.resolve(true);
+  }
+  return lstat(marker.lockPath)
+    .then(
+      (stat) =>
+        stat.isFile() &&
+        !stat.isSymbolicLink() &&
+        Number(stat.dev) === marker.lockDev &&
+        Number(stat.ino) === marker.lockIno,
+      () => false,
+    );
+}
+
+// Discovery only. A marker cannot authorize an operation or create a receipt.
+export async function readDraftWriterStatus(root: string): Promise<DraftWriterStatus> {
+  try {
+    const directory = path.join(await realpath(root), 'agent-proposals-v1');
+    const info = await lstat(directory);
+    if (!info.isDirectory() || !isOwnerPrivateMode(info)) return { running: false };
+    const marker = await readRecord(path.join(directory, 'automatic-writer.json')) as Record<string, unknown>;
+    if (!Number.isSafeInteger(marker.pid) || (marker.pid as number) <= 0) return { running: false };
+    process.kill(marker.pid as number, 0);
+    if (!(await isLockIdentityPresent(marker))) return { running: false };
+    return {
+      running: true,
+      pid: marker.pid as number,
+      ...(typeof marker.startedAt === 'number' ? { startedAt: marker.startedAt } : {}),
+      ...(typeof marker.port === 'number' ? { port: marker.port } : {}),
+      ...(typeof marker.lockPath === 'string' ? { lockPath: marker.lockPath } : {}),
+    };
+  } catch {
+    return { running: false };
+  }
+}
+
+export async function localDraftWriterRunning(root: string) {
+  return (await readDraftWriterStatus(root)).running;
+}
+
+export async function announceDraftWriter(root: string, options: DraftWriterAnnouncementOptions = {}) {
+  const directory = await privateDir(root);
+  const name = 'automatic-writer.json';
+  const file = path.join(directory, name);
+  const startedAt = Date.now();
+  // The exclusive workspace lease has already been acquired.
+  await unlink(file).catch(error => { if (!isErrorCode(error, 'ENOENT')) throw error; });
+  await publish(directory, name, {
+    pid: process.pid,
+    startedAt,
+    ...(options.lockPath ? { lockPath: options.lockPath } : {}),
+    ...(options.lockDev !== undefined ? { lockDev: options.lockDev } : {}),
+    ...(options.lockIno !== undefined ? { lockIno: options.lockIno } : {}),
+    ...(options.port !== undefined ? { port: options.port } : {}),
+  });
+  const publishedStat = await lstat(file).catch(() => null);
+  return async () => {
+    try {
+      const current = await lstat(file);
+      if (
+        publishedStat &&
+        (Number(current.dev) !== Number(publishedStat.dev) || Number(current.ino) !== Number(publishedStat.ino))
+      ) {
+        return;
+      }
+      await unlink(file);
+    } catch {
+      /* ignore if already removed */
+    }
+  };
 }

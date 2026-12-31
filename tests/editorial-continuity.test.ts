@@ -153,7 +153,7 @@ test('P20 actual host tracking handler rolls back the synthetic document before 
     contents: 'ABC',
     characters: { length: 3 },
     paragraphs: { length: 1 },
-    textContainers: [{ id: 9, locked: false, itemLayer: { locked: false, visible: true } }],
+    textContainers: [{ id: 9, visible: true, locked: false, itemLayer: { locked: false, visible: true } }],
   };
   const history: number[] = [];
   const doc = {
@@ -283,4 +283,65 @@ test('P17 compares returned IDML by cell and note location, refuses unsupported 
   assert.deepEqual(check(story.replace('Not', 'not')).firstDifferences, [1]);
   assert.throws(() => check(story.replace('<Footnote>', '<Rectangle/><Footnote>')));
   assert.throws(() => check('<!DOCTYPE root>' + story));
+});
+
+test('paragraph flow cannot report rollback if the host silently refused a property restore',()=>{
+  const js=readFileSync('tools/native-inspector/extendscript/folioweave-host-runtime.jsx','utf8');
+  const handler=js.slice(js.indexOf('function handleParagraphFlow('),js.indexOf('function handleBoundedTracking('));
+  let balanced=false;
+  const prefs={textColumnCount:2,get verticalBalanceColumns(){return balanced;},
+    set verticalBalanceColumns(value:boolean){if (value) balanced=true;}};
+  const frame={id:5,visible:true,locked:false,itemLayer:{visible:true,locked:false},textFramePreferences:prefs};
+  const story={id:4,contents:'Unaffected',overflows:false,textContainers:[frame],paragraphs:{length:1,item:()=>({lines:[]})}};
+  let attempts=0;
+  const doc={id:1,isValid:true,saved:false,stories:[story],recompose(){story.overflows=++attempts===1;}};
+  const execute=runInNewContext(handler+'\nhandleParagraphFlow',{app:{documents:[doc]},
+    findExactTargetDocument:()=>doc,isSafeInt:Number.isSafeInteger,numericId:String,
+    readCollection:(items:unknown)=>items,getModalState:()=>false},{timeout:1000});
+  assert.throws(()=>execute({expectedNativeDocumentId:1,targets:[{storyId:'4',frameIds:['5'],paragraphs:1,headings:[]}]}),
+    /flow-property-restore-failed/);
+  assert.equal(story.contents,'Unaffected');
+});
+
+test('P38 preserves anchored stanza breaks on insertion and refuses ambiguous spacer changes',()=>{
+  const before=['A','','B','C','','D'];
+  const after=['Intro',...before];
+  assert.deepEqual(revise(['A!','','B','C','','D'],before,after),['Intro','A!','','B','C','','D']);
+  assert.throws(()=>revise(before,before,['Intro','A','B','C','','D']),/MANUAL_REVISION/);
+  assert.throws(()=>revise(before,before,['A','','C','B','','D']),/MANUAL_REVISION/);
+  assert.throws(()=>revise(['A','manual','B','C','','D'],before,after),/MANUAL_REVISION/);
+});
+
+test('Word run splitting preserves an independent retouch and refuses overlapping style or prose edits',async()=>{
+  const {patchStoryParagraphs}=await import('../src/server/production/neon106/retouched-layout-helpers.ts');
+  const block=(parts:string[])=>{
+    const text=parts.join('');
+    return {kind:'paragraph',text,styleName:'Body',codePointCount:Array.from(text).length,
+      revisions:[],fieldReferences:[],hyperlinks:[],media:[],noteReferences:[],unsupportedConstructs:[],
+      runs:parts.map(text=>({text,formatting:{bold:false}}))};
+  };
+  const beforeBlocks=[block(['Baş','lık']),block(['Dize 😃'])];
+  const afterBlocks=[block(['Başlık']),block(['Dize ','& yeni 😃'])];
+  const original=structuredClone(beforeBlocks);
+  const xml='<Story Self="s">'+['Elle düzeltildi','Dize 😃'].map((text,i)=>
+    '<ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Body"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Base"><Content>'+
+    text+'</Content>'+(i?'':'<Br/>')+'</CharacterStyleRange></ParagraphStyleRange>').join('')+'</Story>';
+  const apply=(source=xml)=>{
+    const params:Parameters<typeof patchStoryParagraphs>[0]={
+      xml:source,beforeBlocks,afterBlocks,position:1,edits:[],preserved:[],localReview:false,reviewBytes:0,
+      spans:[...source.matchAll(/<ParagraphStyleRange[^>]*>[\s\S]*?<\/ParagraphStyleRange>/g)],
+      current:extractStoryParagraphsFromXml(source)};
+    const result=patchStoryParagraphs(params);
+    assert.deepEqual(params.preserved,[{position:1,paragraph:1}]);
+    assert.deepEqual(params.edits,[{position:1,paragraph:2,before:6,after:13}]);
+    return result.xml;
+  };
+  assert.equal(apply(),xml.replace('Dize 😃','Dize &amp; yeni 😃'));
+  assert.deepEqual(beforeBlocks,original);
+  assert.throws(()=>apply(xml.replace('Dize 😃','Rötuş')),/MANUAL_REVISION_REQUIRED_1_2/);
+  afterBlocks[1].runs[1].formatting.bold=true;
+  assert.throws(()=>apply(),/MANUAL_REVISION_REQUIRED_1_2/);
+  afterBlocks[1].runs[1].formatting.bold=false;
+  afterBlocks[1].runs[0].text='tutarsız';
+  assert.throws(()=>apply(),/MANUAL_REVISION_REQUIRED_1_2/);
 });

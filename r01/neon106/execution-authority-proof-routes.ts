@@ -1,4 +1,5 @@
-import { MeasuredOverflow } from '@folioweave/native-bridge';
+import { inspectAuthorityStorage } from '../../src/server/execution-authority-files.ts';
+import { inspectProofFonts, MeasuredOverflow } from '@folioweave/native-bridge';
 import crypto from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
@@ -243,6 +244,7 @@ async function handleNativeReadinessRequest(ctx: ServerRouteContext, req: expres
   return res.json({
     mac: process.platform === 'darwin',
     runtime: isSafeRuntimeFile(runtime),
+    authorityStorage: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
     key: Boolean(ctx.approvalHmacKey),
     ...proof,
     sources: sourcesReady,
@@ -291,6 +293,10 @@ function buildProofPackageResponse(file: NativeDeliveryResult['file'], receipt: 
     indd: receipt.indd,
     pdf: receipt.pdf,
     approvedLinks: receipt.images.length,
+    distinctApprovedFiles: new Set(receipt.images.map(image => image.sha256 + '.' + image.ext)).size,
+    linkRepairs: receipt.linkRepairs,
+    reopenedLinkRoots: receipt.reopenedLinkRoots ?? null,
+    coverage: 'approved-images-only',
     inventory: 'extracted-and-rehashed',
     relocationVerified: false,
     fontsIncluded: false,
@@ -324,6 +330,7 @@ function buildProofSummaryResponse(
     proof: 'native-app-verified',
     overset: false,
     inddReopened: true,
+    reopenedLinkRoots: receipt.reopenedLinkRoots ?? null,
     indd: receipt.indd,
     pdf: receipt.pdf,
     articles: receipt.articles.slice(offset, end).map(({ occupiedPageIndices, ...article }) => ({
@@ -334,6 +341,7 @@ function buildProofSummaryResponse(
     nextOffset: end < receipt.articles.length ? end : null,
     images: receipt.images.length,
     graphics: receipt.graphicReview,
+    linkRepairs: receipt.linkRepairs,
     flowAdjustments: receipt.flowAdjustments,
     fitChanges: receipt.fitChanges,
     printReady: false,
@@ -341,8 +349,8 @@ function buildProofSummaryResponse(
   };
 }
 
-function resolveProofDeliveryKind(action: SharedProofQuery['action']): 'summary' | 'package' | 'pdf' {
-  if (action === 'page') return 'pdf';
+function resolveProofDeliveryKind({action, offset}: SharedProofQuery): 'summary' | 'package' | 'pdf' {
+  if (action === 'page' || (action === 'review' && offset === 0)) return 'pdf';
   if (action === 'package') return 'package';
   return 'summary';
 }
@@ -371,7 +379,10 @@ async function formatSharedProofAction(params: {
     case 'pagination':
       return buildProofPaginationResponse(receipt);
     case 'review':
-      return proofReview(receipt, query.offset, query.minimumPpi ?? 300);
+      return {
+        ...proofReview(receipt, query.offset, query.minimumPpi ?? 300),
+        fontResources: file ? await inspectProofFonts(file.bytes) : undefined,
+      };
     case 'spreads':
       return proofSpreads(receipt, query.offset);
     default:
@@ -391,7 +402,7 @@ async function resolveSharedProofQuery(ctx: {
   if (!isSharedProofQueryValid(query, input, scope, executionAuthorityRoot)) throw new Error();
   if (query.action === 'status') throw new Error('MONITOR_GRANT_REQUIRED');
 
-  const { receipt, file } = await load(resolveProofDeliveryKind(query.action));
+  const { receipt, file } = await load(resolveProofDeliveryKind(query));
   assertProofReceiptMatches(receipt, initial);
   return formatSharedProofAction({ query, input, file, receipt });
 }

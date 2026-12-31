@@ -27,3 +27,13 @@ export {
 } from '@folioweave/renderer-contracts';
 export * from './controlled-fit.ts';
 export * from './issue-images.ts';
+export * from './staged-link-guard.ts';
+export {
+  hasAuthenticatedPopplerBrand,
+  inspectExportedPdfFile,
+  inspectProofFonts,
+  nativeProofDependencies,
+  renderProofPage,
+  summarizePdfFonts,
+} from './r05/pdf-inspector.ts';
+export { LinkRoots } from './r12/native-verification-contracts.ts';
