@@ -587,7 +587,7 @@ test('read-only app mounts zero mutating handlers in its Express router stack', 
   };
   walkStack((app as unknown as { _router?: { stack?: RouterLayer[] } })._router?.stack);
 
-  assert.equal(collected.length, 24, 'read-only app must register exactly the 24 read-only GET routes');
+  assert.equal(collected.length, 25, 'read-only app must register exactly the 25 read-only GET routes');
   for (const entry of collected) {
     assert.deepEqual(entry.methods, ['get'], `read-only route ${entry.path} must only allow GET`);
   }
@@ -599,6 +599,7 @@ test('read-only app mounts zero mutating handlers in its Express router stack', 
   assert.ok(paths.has('/api/projects/:projectId/manuscript-comparison'));
   assert.ok(paths.has('/api/projects/:projectId/files/:fileId/word-review'));
   assert.ok(paths.has('/api/projects/:projectId/files/:fileId/manuscript-readiness'));
+  assert.ok(paths.has('/api/operations/native-bridge/status'));
 });
 
 test('read-only app blocks mixed-case /API/* requests with 403 and zero filesystem writes', async (t) => {

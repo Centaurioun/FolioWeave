@@ -13,6 +13,12 @@ import {
   EditOperationSchema,
   validateStoryTarget,
 } from '../packages/contracts/src/index.ts';
+import {
+  evaluateLiveNativeBridgeStatus,
+  probeLiveNativeBridge,
+  type LiveBridgeAuthorityContext,
+} from '../packages/native-bridge/src/live-bridge-status.ts';
+import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { admitApprovedNativeOperation } from '../src/server/approval-claim-journal.ts';
 import { strictJsonPreflightMiddleware } from '../src/server/strict-json-preflight.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
@@ -35,7 +41,25 @@ import {
   sendAdmissionErrorResponse,
 } from './neon106/operations-helpers.ts';
 
-type DisabledNativeState = { nativeMutationEnabled: false; nativeCommandDispatches: 0 };
+type DisabledNativeState = { nativeMutationEnabled: boolean; nativeCommandDispatches: 0 };
+
+function buildBridgeAuthorityContext(ctx: ServerRouteContext, req: express.Request): LiveBridgeAuthorityContext {
+  return {
+    automaticLocal: Boolean(ctx.app.locals.automaticLocal),
+    localPairingEnabled: ctx.localPairing.enabled,
+    sessionAuthenticated: Boolean(ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'))),
+    executionAuthorityProvisioned: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
+    approvalKeyConfigured: Boolean(ctx.approvalHmacKey),
+  };
+}
+
+async function resolveOperationsNativeMutationEnabled(
+  ctx: ServerRouteContext,
+  req: express.Request,
+): Promise<boolean> {
+  const status = await evaluateLiveNativeBridgeStatus(ctx.app, buildBridgeAuthorityContext(ctx, req));
+  return status.nativeMutationEnabled;
+}
 
 async function resolveVerifiedNativeScope(params: {
   server: ServerRouteContext;
@@ -199,7 +223,7 @@ function canonicalizeApprovalMetadata(fields: {
 
 type ParsedApprovalRequestBody =
   | { ok: false; errorStatus: 400; errorBody: { error: 'INVALID_NATIVE_PUBLISH_SCOPE' } }
-  | { ok: false; errorStatus: 409; errorBody: { error: 'EXECUTION_AUTHORITY_REQUIRED'; nativeMutationEnabled: false } }
+  | { ok: false; errorStatus: 409; errorBody: { error: 'EXECUTION_AUTHORITY_REQUIRED'; nativeMutationEnabled: boolean } }
   | {
       ok: true;
       fileId: unknown;
@@ -212,7 +236,7 @@ type ParsedApprovalRequestBody =
       idempotencyKey: unknown;
     };
 
-function parseApprovalRequestBody(req: express.Request): ParsedApprovalRequestBody {
+function parseApprovalRequestBody(req: express.Request, nativeMutationEnabled: boolean): ParsedApprovalRequestBody {
   const rawBodyText = (req as express.Request & { rawBodyText?: string }).rawBodyText;
   if (rawBodyText !== undefined) assertNoDuplicateRawJsonKeys(rawBodyText);
   if (req.body !== undefined) canonicalizeUtf8NfcJson(req.body, { isProxy: nodeTypes.isProxy });
@@ -223,7 +247,7 @@ function parseApprovalRequestBody(req: express.Request): ParsedApprovalRequestBo
     return { ok: false, errorStatus: 400, errorBody: { error: 'INVALID_NATIVE_PUBLISH_SCOPE' } };
   }
   if (nativePublish === true) {
-    return { ok: false, errorStatus: 409, errorBody: { error: 'EXECUTION_AUTHORITY_REQUIRED', nativeMutationEnabled: false } };
+    return { ok: false, errorStatus: 409, errorBody: { error: 'EXECUTION_AUTHORITY_REQUIRED', nativeMutationEnabled } };
   }
   canonicalizeApprovalMetadata({ operation, fileId, planId, compositionId, idempotencyKey });
   return {
@@ -296,24 +320,25 @@ async function buildApprovalScopeAndPreflight(
   return scope;
 }
 
-function sendApprovalCreationError(res: express.Response, error: unknown) {
+function sendApprovalCreationError(res: express.Response, error: unknown, nativeMutationEnabled: boolean) {
   if (isProjectWriterAuthorityError(error)) throw error;
   if (error instanceof CanonicalizationError) {
-    return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled: false });
+    return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled });
   }
-  return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
+  return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled });
 }
 
 async function handleCreateApprovalRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
   res.setHeader('Cache-Control', 'no-store');
+  const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
-    return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled: false });
+    return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled });
   }
   const identity = ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'));
-  if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled: false });
+  if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled });
 
   try {
-    const parsed = parseApprovalRequestBody(req);
+    const parsed = parseApprovalRequestBody(req, nativeMutationEnabled);
     if (!parsed.ok) return res.status(parsed.errorStatus).json(parsed.errorBody);
     const { fileId, operation, planId, expectedVersion, expiresInSeconds, nativePublish, compositionId, idempotencyKey } = parsed;
 
@@ -351,27 +376,28 @@ async function handleCreateApprovalRequest(ctx: ServerRouteContext, req: express
         contractVersion: APPROVAL_CONSUMPTION_CONTRACT_VERSION,
         schemaFingerprint: APPROVAL_CONSUMPTION_SCHEMA_FINGERPRINT,
       },
-      nativeMutationEnabled: false,
+      nativeMutationEnabled,
     });
   } catch (error) {
-    return sendApprovalCreationError(res, error);
+    return sendApprovalCreationError(res, error, nativeMutationEnabled);
   }
 }
 
 async function handleRevokeApprovalRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
   res.setHeader('Cache-Control', 'no-store');
+  const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
-    return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED' });
+    return res.status(403).json({ error: 'LOCAL_APPROVAL_ORIGIN_REQUIRED', nativeMutationEnabled });
   }
   const identity = ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'));
-  if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
+  if (!identity) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED', nativeMutationEnabled });
   try {
     ctx.assertWritable();
     const revoked = await ctx.approvalStore.revoke(req.params.approvalId, identity.actorId);
-    return res.json({ approval: revoked, nativeMutationEnabled: false });
+    return res.json({ approval: revoked, nativeMutationEnabled });
   } catch (error) {
     if (isProjectWriterAuthorityError(error)) throw error;
-    return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled: false });
+    return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled });
   }
 }
 
@@ -384,6 +410,7 @@ function hasValidIdmlAuditTarget(
 }
 
 async function handleValidateOperationRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+  const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   try {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const fileId = String(body.fileId || '');
@@ -410,7 +437,7 @@ async function handleValidateOperationRequest(ctx: ServerRouteContext, req: expr
         return res.status(422).json({
           valid: false,
           authorizationStatus,
-          nativeMutationEnabled: false,
+          nativeMutationEnabled,
           error: verified.error,
         });
       }
@@ -420,15 +447,17 @@ async function handleValidateOperationRequest(ctx: ServerRouteContext, req: expr
     return res.json({
       valid: result.valid,
       authorizationStatus,
-      nativeMutationEnabled: false,
+      nativeMutationEnabled,
       preservationStatus: result.preservationStatus,
-      message: `İşlem (${parsedOp.operationId}) salt okunur anlamsal ön kontrolden geçti; yerel belge değişikliği devre dışıdır.`,
+      message: nativeMutationEnabled
+        ? `İşlem (${parsedOp.operationId}) salt okunur anlamsal ön kontrolden geçti; koordineli yerel yürütme için /api/operations/execution-authority kullanılabilir.`
+        : `İşlem (${parsedOp.operationId}) salt okunur anlamsal ön kontrolden geçti; yerel belge değişikliği devre dışıdır.`,
     });
   } catch (err) {
     return res.status(422).json({
       valid: false,
       authorizationStatus: 'denied',
-      nativeMutationEnabled: false,
+      nativeMutationEnabled,
       error: (err as Error).message,
     });
   }
@@ -561,7 +590,8 @@ async function resolveConsumedNativePayload(params: {
 
 async function handleAdmitOperationRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
   res.setHeader('Cache-Control', 'no-store');
-  const disabled: DisabledNativeState = { nativeMutationEnabled: false, nativeCommandDispatches: 0 };
+  const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
+  const disabled: DisabledNativeState = { nativeMutationEnabled, nativeCommandDispatches: 0 };
   const validated = validateAdmitRequestEnvelope(ctx, req, disabled);
   if ('status' in validated) return res.status(validated.status).json(validated.payload);
   const { record, identity } = validated;
@@ -605,7 +635,7 @@ async function handleAdmitOperationRequest(ctx: ServerRouteContext, req: express
       ...disabled,
     });
   } catch (err) {
-    return sendAdmissionErrorResponse(res, err, disabled);
+    return sendAdmissionErrorResponse(res, err, disabled as { nativeMutationEnabled: false; nativeCommandDispatches: 0 });
   }
 }
 
@@ -619,8 +649,31 @@ export function registerOperationsRoutes(ctx: ServerRouteContext): void {
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
   ctx.readWriteApiRouter.post('/api/operations/validate', (req, res) => handleValidateOperationRequest(ctx, req, res));
   // Atomic single-use approval consumption + durable queued job admission (Option B).
-  // Preserves nativeMutationEnabled: false and never dispatches to live InDesign.
+  // Preserves nativeCommandDispatches: 0 and never dispatches directly without ExecutionCoordinator.
   ctx.readWriteApiRouter.post('/api/operations/admit', ctx.wrapWriterRoute((req, res) =>
     handleAdmitOperationRequest(ctx, req, res),
   ));
+
+  ctx.readOnlyApiRouter.get('/api/operations/native-bridge/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!ctx.isStandardLoopbackApiRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_NATIVE_BRIDGE_ORIGIN_REQUIRED' });
+    }
+    const evaluation = await evaluateLiveNativeBridgeStatus(ctx.app, buildBridgeAuthorityContext(ctx, req));
+    return res.json(evaluation);
+  });
+
+  ctx.readWriteApiRouter.post('/api/operations/native-bridge/probe', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
+      return res.status(403).json({ error: 'LOCAL_NATIVE_BRIDGE_ORIGIN_REQUIRED' });
+    }
+    const authCtx = buildBridgeAuthorityContext(ctx, req);
+    if (!authCtx.automaticLocal && !authCtx.sessionAuthenticated) {
+      return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
+    }
+    const allowLaunch = req.body?.allowLaunch === true;
+    const evaluation = await probeLiveNativeBridge(ctx.app, authCtx, { allowLaunch });
+    return res.json({ ok: true, ...evaluation });
+  });
 }
