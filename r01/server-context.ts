@@ -110,6 +110,7 @@ export function getOperationContext(
 }
 
 export function getCookie(req: express.Request, name: string): string | undefined {
+  if (name === 'folio_local_session' && req.res?.locals.localSessionToken) return req.res.locals.localSessionToken;
   const cookieHeader = req.headers.cookie;
   if (!cookieHeader) return undefined;
   for (const part of cookieHeader.split(';')) {
