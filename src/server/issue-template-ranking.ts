@@ -185,7 +185,7 @@ function collectRecurringSignals(layouts: ReadonlyArray<{ signals: Map<string, D
     .sort(([a, x], [b, y]) => y.sources.length - x.sources.length || a.localeCompare(b));
 }
 
-function countComparableStoryLengths(remaining: readonly number[], sizes: readonly number[]): number {
+export function countComparableStoryLengths(remaining: readonly number[], sizes: readonly number[]): number {
   let similar = 0;
   let cursor = 0;
   for (const length of remaining) {

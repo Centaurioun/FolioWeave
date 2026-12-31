@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, realpath, open, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from './appleevent-runner.ts';
@@ -27,7 +27,15 @@ export async function stageImages(runDir: string, images: NativeImages) {
     if (written.has(name)) continue;
     const bytes = images.assets.get(row.sha256);
     if (!bytes || createHash('sha256').update(bytes).digest('hex') !== row.sha256) throw new Error('IMAGE_BYTES_CHANGED');
-    await writeFile(join(dir, name), bytes, { flag: 'wx', mode: 0o400 });
+    const target = await open(join(dir, name), 'wx', 0o400);
+    try {
+      await target.writeFile(bytes);
+      // ZIP timestamps have two-second precision. Align the new copy before InDesign sees it.
+      const time = new Date(Math.floor(Date.now() / 2000) * 2000);
+      await target.utimes(time, time);
+    } finally {
+      await target.close();
+    }
     written.add(name);
   }
 }
@@ -36,14 +44,17 @@ export async function placeOrInspectImages(runner: AppleEventScriptRunner, runDi
   doc: { nativeDocumentId: string | number; filePath: string | null }, images: NativeImages) {
   const apply = doc.filePath === null;
   const directory = join(runDir, 'Links');
-  const checked = new Set<string>();
+  const checked = new Map<string, number>();
   for (const item of images.instructions) {
     const name = imageName(item);
     if (checked.has(name)) continue;
     const path = join(directory, name);
+    const before = await lstat(path);
     const file = await verifyAndHashRegularFile(path);
     if (file.canonicalPath !== path || file.sha256 !== item.sha256) throw new Error('IMAGE_BYTES_CHANGED');
-    checked.add(name);
+    const after = await lstat(path);
+    if (!after.isFile() || after.ino !== before.ino || after.ctimeMs !== before.ctimeMs) throw new Error('IMAGE_CHANGED');
+    checked.set(name, Math.round(after.mtimeMs));
   }
   const response = await runner({
     runDir, stepName: apply ? '02b-place-images' : '06b-check-images', timeoutMs: 60000,
@@ -60,5 +71,7 @@ export async function placeOrInspectImages(runner: AppleEventScriptRunner, runDi
         const r = images.instructions[i];
         return f.frameRef !== r.frameRef || f.sha256 !== r.sha256 || f.pageIndex !== r.pageIndex;
       })) throw new Error('IMAGE_HOST_SCOPE_CHANGED');
-  return result.frames;
+  return result.frames.map((frame, i) => ({
+    ...frame, mtimeMs: checked.get(imageName(images.instructions[i]))!,
+  }));
 }
