@@ -26,7 +26,7 @@ import {
   IssuePlanOptimizePreviewError,
   previewIssuePlanOptimization,
 } from '../src/server/issue-plan-optimizer-preview.ts';
-import { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
+import { StoryFlowReviewService, StoryFlowServiceError } from '../src/server/story-flow-service.ts';
 import {
   createLeasedTestProjectRepository,
   releaseLeasedTestProjectRepository,
@@ -340,23 +340,24 @@ test('4. StoryFlowReviewService.recomputeWholeIssue injects LiveDesignDnaAdapter
       expectedArticleSha256: article.sourceSha256,
     });
 
-    const continuation = await storyFlow.continuation(project.projectId, {
-      planId: savedPlan.planId,
-      articleId: article.articleId,
-      idmlFileId: idmlIngest.file.fileId,
-      storyId: 'u310',
-      expectedPlanVersion: savedPlan.version,
-      expectedIdmlSha256: idmlIngest.file.sha256,
-      expectedArticleSha256: article.sourceSha256,
-      expectedPlanDigest: analysis.planDigest,
-    });
-
-    assert.equal(continuation.result.status, 'refused');
-    assert.ok(
-      continuation.result.diagnostics.some((d) =>
-        d.message.includes('CROSS_ERA_CONTAMINATION_PREVENTED')
-      ),
-      `Expected CROSS_ERA_CONTAMINATION_PREVENTED diagnostic, got ${JSON.stringify(continuation.result.diagnostics)}`
+    await assert.rejects(
+      () =>
+        storyFlow.continuation(project.projectId, {
+          planId: savedPlan.planId,
+          articleId: article.articleId,
+          idmlFileId: idmlIngest.file.fileId,
+          storyId: 'u310',
+          expectedPlanVersion: savedPlan.version,
+          expectedIdmlSha256: idmlIngest.file.sha256,
+          expectedArticleSha256: article.sourceSha256,
+          expectedPlanDigest: analysis.planDigest,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof StoryFlowServiceError);
+        assert.equal(err.status, 422);
+        assert.equal(err.code, 'CROSS_ERA_CONTAMINATION_PREVENTED');
+        return true;
+      }
     );
   } finally {
     await releaseLeasedTestProjectRepository(repo);

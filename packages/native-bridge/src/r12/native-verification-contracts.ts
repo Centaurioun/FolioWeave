@@ -86,12 +86,21 @@ export const NativeComposedStorySchema = z.object({
 });
 
 export const NativeComposedFontSchema = z.object({
+  rangeUse: z.object({
+    installed: z.number().int().nonnegative(),
+    documentLocal: z.number().int().nonnegative(),
+    unavailable: z.number().int().nonnegative(),
+  }).strict().refine(r => r.documentLocal <= r.installed).optional(),
   name: z.string().nullable(),
   fontFamily: z.string().nullable(),
   postScriptName: z.string().nullable(),
   status: z.enum(['installed', 'missing-or-uninstalled']),
   rawStatus: z.string().nullable(),
 });
+
+
+const count = z.number().int().nonnegative();
+export const LinkRoots = z.object({ inside: count, outside: count, unresolved: count }).strict();
 
 export const NativeComposedInspectionReportSchema = z.object({
   ok: z.literal(true),
@@ -103,6 +112,7 @@ export const NativeComposedInspectionReportSchema = z.object({
     effectivePpi: z.tuple([z.number().finite().positive(), z.number().finite().positive()]).nullable(),
   }).strict()).nullable().optional(),
   linkSummary: z.object({
+    roots: LinkRoots.optional(),
     total: z.number().int().nonnegative(),
     normal: z.number().int().nonnegative(),
     embedded: z.number().int().nonnegative(),
