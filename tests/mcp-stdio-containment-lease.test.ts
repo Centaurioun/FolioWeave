@@ -497,11 +497,23 @@ test('server.ts issues a proposal lease only when agentProposalsEnabled is true 
     else process.env.FOLIOWEAVE_AGENT_PROPOSALS = prevProposalsEnv;
   });
 
-  // Pairing disabled -> no lease issued even if env is 1
+  // Manual mode with pairing disabled -> no lease issued even if env is 1
   process.env.FOLIOWEAVE_AGENT_PROPOSALS = '1';
-  const unpairedApp = await createAppServer({ dataRoot: root, projectRepository: repo, pairingSecret: undefined });
+  const unpairedApp = await createAppServer({
+    dataRoot: root,
+    projectRepository: repo,
+    localMode: 'manual',
+    pairingSecret: undefined,
+  });
   assert.equal(unpairedApp.locals.proposalLeaseManager, undefined);
   assert.deepEqual(await verifyProposalSessionLease(root), { ok: false, code: 'PROPOSAL_LEASE_REQUIRED' });
+
+  // Auto mode with FOLIOWEAVE_AGENT_PROPOSALS=0 -> no lease issued
+  process.env.FOLIOWEAVE_AGENT_PROPOSALS = '0';
+  const autoDisabledApp = await createAppServer({ dataRoot: root, projectRepository: repo });
+  assert.equal(autoDisabledApp.locals.proposalLeaseManager, undefined);
+  assert.deepEqual(await verifyProposalSessionLease(root), { ok: false, code: 'PROPOSAL_LEASE_REQUIRED' });
+  process.env.FOLIOWEAVE_AGENT_PROPOSALS = '1';
 
   // Read-only mode -> no lease issued even with pairing secret
   const pairingSecret = 'local-test-pairing-secret-at-least-32-chars!!';
