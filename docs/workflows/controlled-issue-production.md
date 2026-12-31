@@ -4,17 +4,25 @@ FolioWeave uses an external client for orchestration. The desktop editor owns ap
 
 ## Connect a local workspace
 
-Use the repository's Node 22 version and dependency lock. Build the server with `npm run build:server` after installing dependencies. Open FolioWeave once to initialize the local workspace. Select an owned, private, absolute workspace directory and a separate inbox outside it. Never place the inbox inside the checkout. The editor and agent must point to the same workspace and inbox.
-
-Start read-only. Use the command for the intended client. It prints a configuration fragment and does not edit user settings.
+Use the repository's Node 22 version (`>=22.23.3 <23`) and dependency lock (`bun@1.4.0`). For automated one-shot Mac setup (runtime build, clean `0700` workspace initialization, `auto` local mode, MCP config merge, and skills), use `folioweave-setup`:
 
 ```sh
-npm run --silent setup:client -- claude read-only
-npm run --silent setup:client -- codex read-only
-npm run --silent setup:client -- cli read-only
+bun run folioweave-setup -- doctor --json
+bun run folioweave-setup -- setup --client all --mode auto --install-skills --with-sample
 ```
 
-For controlled proposals, enable local pairing and set FOLIOWEAVE_AGENT_PROPOSALS=1 in the editor environment. Choose proposals instead of read-only for the client. Set FOLIOWEAVE_INBOX_DIR only for the intended incoming folder. Keep native signing secrets and browser credentials out of client configuration. The CLI configuration is a launch description. Pass only the listed variables plus essential runtime settings. Clear variables listed in unset.
+See [INSTALL.md](../../INSTALL.md) and [clean-mac-onboarding.md](clean-mac-onboarding.md) for backup, upgrade, uninstall, and multi-version InDesign discovery details.
+
+To inspect or print standalone configuration fragments without modifying user settings, use `setup:client`. It resolves Node 22 canonically and handles Node paths containing spaces (such as `Application Support` or nvm/Homebrew):
+
+```sh
+npm run --silent setup:client -- claude auto
+npm run --silent setup:client -- claude read-only
+npm run --silent setup:client -- codex auto
+npm run --silent setup:client -- cli auto
+```
+
+Choose `auto` for standard single-user local execution (`FOLIOWEAVE_LOCAL_MODE=auto`, zero PIN/pairing friction while keeping final publication human-only), `read-only` for inspection-only sessions, or `proposals` for manual pairing mode (`FOLIOWEAVE_LOCAL_MODE=manual`). Set `FOLIOWEAVE_INBOX_DIR` only for an incoming folder outside both the checkout and `FOLIOWEAVE_DATA_DIR`. Keep native signing secrets and browser credentials out of client configuration. The CLI configuration is a launch description; pass only the listed variables plus essential runtime settings and clear variables listed in `unset`.
 
 ## First session
 
