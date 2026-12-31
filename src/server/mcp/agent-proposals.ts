@@ -6,12 +6,17 @@ import {
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
 import {
-  enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
+  localDraftWriterRunning, enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
 } from '../agent-proposal-store.ts';
 import { observeProposal } from '../proposal-reconciliation.ts';
 import { profileDraft } from '../publication-template.ts';
 import { prepareReferenceEra } from '../reference-era.ts';
 import type { ProjectRepository } from '../repository.ts';
+import {
+  executeStandaloneAutoDraft,
+  isExplicitAutoLocalMode,
+  waitForExternalDraftWriter,
+} from './standalone-auto-writer.ts';
 
 export function proposalReply(value: unknown, isError = false) {
   return { isError, content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
@@ -32,14 +37,28 @@ async function guardReply(
   }
 }
 
-export function registerAgentProposals(server: McpServer, root: string, read: () => Promise<ProjectRepository>) {
+export function registerAgentProposals(
+  server: McpServer,
+  root: string,
+  read: () => Promise<ProjectRepository>,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+) {
   async function submit(key: string, action: ProposalAction) {
     const repo = await read();
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-    const receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+    let receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+    const writerRunning = receipt.state === 'pending' && await localDraftWriterRunning(root);
+    const standaloneAuto = receipt.state === 'pending' && !writerRunning && isExplicitAutoLocalMode(env);
+    if (writerRunning) {
+      receipt = await waitForExternalDraftWriter(root, receipt.requestId);
+    } else if (standaloneAuto) {
+      const applied = await executeStandaloneAutoDraft(root, receipt.requestId, env);
+      if (applied) receipt = applied;
+    }
+    const automatic = writerRunning || standaloneAuto;
     return proposalReply({
-      ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: true, expiresInMinutesAtCreation: 15 } : {}),
+      ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: !automatic, expiresInMinutesAtCreation: 15 } : {}),
       ...(draft ? { minPages: draft.minPages, maxPages: draft.maxPages, fit: 'heuristic-unmeasured' } : {}),
     });
   }
@@ -71,7 +90,7 @@ export function registerAgentProposals(server: McpServer, root: string, read: ()
 
   server.registerTool('propose_project', {
     title: 'Request a publication project',
-    description: 'Queue a new empty publication for paired editor approval. Pending is not created. Check get_proposal_status before continuing.',
+    description: 'Request a new empty publication. The local automatic writer applies it directly. Manual mode requires editor approval. Pending is not created. Check get_proposal_status before continuing.',
     annotations: proposalHints, inputSchema: ProjectDraft.extend({ requestKey }),
   }, ({ requestKey, ...draft }) => guardReply(
     () => submit(requestKey, { kind: 'create_project', ...draft }),

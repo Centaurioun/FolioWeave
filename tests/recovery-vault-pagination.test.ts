@@ -1,0 +1,43 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, mkdir, rm, realpath, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
+import { recoverLatest } from '../src/server/recovery-vault.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
+import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
+
+test('recover older verified work after twelve incomplete backups without activating or reusing authority',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'fw-vault-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const [source,vault,parent]=['source','vault','recovered'].map(name=>join(root,name));
+  for(const dir of [source,vault,parent]) await mkdir(dir,{mode:0o700});
+  const repo=await createLeasedTestProjectRepository(source);
+  await repo.ensureInitialized();
+  const project=repo.createProject({name:'Synthetic',publicationTitle:'Local'});
+  const bytes=await buildSyntheticDocxBuffer('simple-article');
+  await repo.ingestBuffer(project.projectId,'article.docx',bytes,false);
+  await releaseLeasedTestProjectRepository(repo);
+  const {LocalArtifactStore}=await import('../src/server/artifact-store.ts');
+  const {NativeJobStore}=await import('../src/server/native-job-store.ts');
+  await new LocalArtifactStore(join(source,'artifacts-v1')).load();
+  await new NativeJobStore(join(source,'native-jobs-v1')).load();
+  const point=await createRecoveryPoint(source,vault);
+  assert.ok(point.verified);
+  const broken=()=>mkdir(join(vault,'9999-12-31T23-59-59-000Z-'+randomUUID()),{mode:0o700});
+  for(let i=0;i<12;i++) await broken();
+  const page=await recoverLatest(vault,parent);
+  assert.ok('nextCursor' in page && page.nextCursor);
+  assert.equal(page.skipped.length,12);
+  const restored=await recoverLatest(vault,parent,page.nextCursor);
+  assert.ok('destination' in restored && restored.verified);
+  assert.equal(restored.activated,false);
+  assert.equal(restored.previouslySkipped,12);
+  assert.ok('authorizationResetRequired' in restored && restored.authorizationResetRequired);
+  assert.deepEqual(await readFile(join(restored.destination,'projects-v1','workspace-v1.json')),
+    await readFile(join(source,'projects-v1','workspace-v1.json')));
+  await broken();
+  await assert.rejects(recoverLatest(vault,parent,page.nextCursor),/RESTART_RECOVERY_SEARCH/);
+});
