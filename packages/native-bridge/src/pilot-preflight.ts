@@ -4,6 +4,11 @@ import { execFile } from 'node:child_process';
 import { homedir, platform, arch } from 'node:os';
 import { join } from 'node:path';
 import { buildScrubbedChildEnv } from './child-env.ts';
+import {
+  compareInDesignVersions,
+  extractInDesignAppName,
+  parseInDesignYearFromName,
+} from './indesign-discovery.ts';
 
 const MAX_ENTRIES_PER_ROOT = 128;
 const MAX_PLIST_BYTES = 128 * 1024;
@@ -21,6 +26,19 @@ export interface LocalHostInventorySource {
   readBundleMetadata(bundlePath: string): Promise<LocalBundleMetadata | undefined>;
 }
 
+export interface DiscoveredInDesignInstallation {
+  readonly appName: string;
+  readonly bundlePath: string;
+  readonly bundleVersion: string;
+  readonly documentedPluginMinimum: 'met' | 'not-met';
+  readonly year: number | null;
+}
+
+export interface InspectLocalInDesignHostOptions {
+  readonly preferredAppName?: string;
+  readonly preferredBundlePath?: string;
+}
+
 export interface LocalHostPreflightReport {
   readonly platform: string;
   /** Architecture of the Bun/Node process performing this inventory, not the app binary. */
@@ -30,6 +48,9 @@ export interface LocalHostPreflightReport {
   readonly installation: 'installed' | 'absent' | 'unknown' | 'unsupported-platform';
   readonly bundlePath?: string;
   readonly bundleVersion?: string;
+  readonly selectedAppName?: string;
+  readonly installations: readonly DiscoveredInDesignInstallation[];
+  readonly selectionAmbiguous?: boolean;
   readonly documentedPluginMinimum: 'met' | 'not-met' | 'unknown';
   readonly documentedMinimumVersion: '18.5.0';
   readonly runtimeUxpVersion: 'unknown';
@@ -41,21 +62,86 @@ function validVersion(value: unknown): value is string {
   return typeof value === 'string' && VERSION_PATTERN.test(value);
 }
 
-function compareVersions(left: string, right: string): number {
-  const a = left.split('.').slice(0, 3).map(Number);
-  while (a.length < 3) a.push(0);
-  const b = right.split('.').map(Number);
-  for (let index = 0; index < 3; index += 1) {
-    if (a[index] !== b[index]) return a[index]! < b[index]! ? -1 : 1;
+function compareInstallations(
+  left: DiscoveredInDesignInstallation,
+  right: DiscoveredInDesignInstallation,
+): number {
+  if (left.documentedPluginMinimum !== right.documentedPluginMinimum) {
+    return left.documentedPluginMinimum === 'met' ? -1 : 1;
   }
-  return 0;
+  const versionCmp = compareInDesignVersions(right.bundleVersion, left.bundleVersion);
+  if (versionCmp !== 0) return versionCmp;
+  const yearCmp = (right.year ?? -1) - (left.year ?? -1);
+  if (yearCmp !== 0) return yearCmp;
+  return left.bundlePath.localeCompare(right.bundlePath);
 }
 
-export async function inspectLocalInDesignHost(source: LocalHostInventorySource): Promise<LocalHostPreflightReport> {
+function isTopInstallationAmbiguous(installations: readonly DiscoveredInDesignInstallation[]): boolean {
+  if (installations.length < 2) return false;
+  const first = installations[0]!;
+  const second = installations[1]!;
+  return (
+    first.documentedPluginMinimum === second.documentedPluginMinimum &&
+    compareInDesignVersions(first.bundleVersion, second.bundleVersion) === 0 &&
+    first.year === second.year
+  );
+}
+
+function selectTargetInstallation(
+  installations: readonly DiscoveredInDesignInstallation[],
+  options?: InspectLocalInDesignHostOptions,
+): { selected?: DiscoveredInDesignInstallation; ambiguous: boolean } {
+  if (options?.preferredBundlePath) {
+    const match = installations.find((item) => item.bundlePath === options.preferredBundlePath);
+    return { selected: match, ambiguous: !match };
+  }
+  if (options?.preferredAppName) {
+    const match = installations.find((item) => item.appName === options.preferredAppName);
+    return { selected: match, ambiguous: !match };
+  }
+  if (installations.length === 1) {
+    return { selected: installations[0], ambiguous: false };
+  }
+  if (isTopInstallationAmbiguous(installations)) {
+    return { selected: undefined, ambiguous: true };
+  }
+  return { selected: installations[0], ambiguous: false };
+}
+
+async function collectValidInstallations(
+  source: LocalHostInventorySource,
+  candidates: readonly string[],
+): Promise<DiscoveredInDesignInstallation[]> {
+  const found: DiscoveredInDesignInstallation[] = [];
+  for (const candidate of candidates) {
+    try {
+      const metadata = await source.readBundleMetadata(candidate);
+      if (metadata && validVersion(metadata.version)) {
+        const appName = extractInDesignAppName(candidate);
+        found.push({
+          appName,
+          bundlePath: candidate,
+          bundleVersion: metadata.version,
+          documentedPluginMinimum: compareInDesignVersions(metadata.version, '18.5.0') >= 0 ? 'met' : 'not-met',
+          year: parseInDesignYearFromName(appName),
+        });
+      }
+    } catch {
+      // An unreadable bundle cannot establish either absence or its version.
+    }
+  }
+  return found.sort(compareInstallations);
+}
+
+export async function inspectLocalInDesignHost(
+  source: LocalHostInventorySource,
+  options?: InspectLocalInDesignHostOptions,
+): Promise<LocalHostPreflightReport> {
   const base = {
     platform: source.platform,
     inspectorArchitecture: source.architecture,
     bundleArchitecture: 'unknown' as const,
+    installations: [] as readonly DiscoveredInDesignInstallation[],
     documentedMinimumVersion: '18.5.0' as const,
     runtimeUxpVersion: 'unknown' as const,
     runningHost: 'unknown' as const,
@@ -74,33 +160,31 @@ export async function inspectLocalInDesignHost(source: LocalHostInventorySource)
   if (candidates.length === 0) {
     return { ...base, installation: 'absent', documentedPluginMinimum: 'unknown' };
   }
-  if (candidates.length !== 1) {
+
+  const installations = await collectValidInstallations(source, candidates);
+  if (installations.length === 0) {
     return { ...base, installation: 'unknown', documentedPluginMinimum: 'unknown' };
   }
 
-  let metadata: LocalBundleMetadata | undefined;
-  let bundlePath: string | undefined;
-  for (const candidate of candidates) {
-    try {
-      const found = await source.readBundleMetadata(candidate);
-      if (found && validVersion(found.version)) {
-        metadata = found;
-        bundlePath = candidate;
-        break;
-      }
-    } catch {
-      // An unreadable bundle cannot establish either absence or its version.
-    }
+  const { selected, ambiguous } = selectTargetInstallation(installations, options);
+  if (!selected) {
+    return {
+      ...base,
+      installations,
+      installation: 'unknown',
+      selectionAmbiguous: ambiguous,
+      documentedPluginMinimum: 'unknown',
+    };
   }
-  if (!metadata || !bundlePath) {
-    return { ...base, installation: 'unknown', documentedPluginMinimum: 'unknown' };
-  }
+
   return {
     ...base,
+    installations,
     installation: 'installed',
-    bundlePath,
-    bundleVersion: metadata.version,
-    documentedPluginMinimum: compareVersions(metadata.version!, '18.5.0') >= 0 ? 'met' : 'not-met',
+    bundlePath: selected.bundlePath,
+    bundleVersion: selected.bundleVersion,
+    selectedAppName: selected.appName,
+    documentedPluginMinimum: selected.documentedPluginMinimum,
   };
 }
 

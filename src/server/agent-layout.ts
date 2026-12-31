@@ -1,5 +1,6 @@
 import { resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 import { templateRemainders } from './template-remainders.ts';
+import { requireCurrentProfile } from './production/profile-identity.ts';
 import type { WordTransfer } from './word-template-transfer.ts';
 import type { z } from 'zod';
 import {
@@ -49,6 +50,7 @@ function hasTemplateMismatch(
 export function loadLayout(repo: ProjectRepository, selection: Selection) {
   const { planId, layoutFileId, layoutSha256 } = selection;
   const plan = repo.getIssuePlan(planId);
+  if (plan) requireCurrentProfile(repo, plan);
   if (hasTemplateMismatch(plan, layoutFileId, layoutSha256)) {
     throw new Error('PROFILE_LAYOUT_MISMATCH');
   }

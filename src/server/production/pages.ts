@@ -43,7 +43,9 @@ function hasInvalidReservationsOrPlan(
   policy: Policy,
   maps: { fixed: ReadonlyMap<number, number>; blocked: ReadonlySet<number> },
 ): boolean {
-  if (budget > 2000) return true;
+  if (budget > 2000 || budget < 1) return true;
+  if (new Set(items.map(item => item.position)).size !== items.length) return true;
+  if (items.some(item => item.estimatedPages.min > item.estimatedPages.max)) return true;
   if (!items.length || items.length > 100) return true;
   if (maps.fixed.size !== policy.fixedStarts.length || maps.blocked.size !== policy.reservedPages.length) {
     return true;
@@ -145,13 +147,25 @@ function buildPlanPagesResult(
   blockedCount: number,
   state: { items: readonly PlanArticle[]; spans: Span[]; conflicts: Conflict[] },
 ) {
+  const allocated = state.spans.reduce((n, x) => n + x.end - x.start + 1, 0);
+  const complete = state.spans.length === state.items.length && !state.conflicts.length && state.items.length > 0;
+  const end = state.spans.at(-1)?.end ?? 0;
+  const trailingReservations = policy.reservedPages.filter(page => page > end).length;
+  const articleDemand = state.items.reduce((sum, item) => sum +
+    (policy.scenario === 'compact' ? item.estimatedPages.min : item.estimatedPages.max), 0);
   return {
+    cost: {
+      articleDemand,
+      minimumShortfall: Math.max(0, articleDemand + blockedCount - budget),
+      unassignedNonReserved: complete ? budget - blockedCount - allocated : null,
+      gapsBeforeLastArticle: complete ? end - allocated - (blockedCount - trailingReservations) : null,
+    },
     evidence: 'heuristic-unmeasured',
     scenario: policy.scenario,
     budget,
     reserved: blockedCount,
-    allocated: state.spans.reduce((n, x) => n + x.end - x.start + 1, 0),
-    complete: state.spans.length === state.items.length && state.conflicts.length === 0 && state.items.length > 0,
+    allocated,
+    complete,
     unplaced: state.items.length - state.spans.length,
     placements: state.spans,
     conflicts: state.conflicts,
@@ -219,6 +233,11 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
   }
 
   const sectionMap = new Map(sections.map((s) => [s.sectionId, s]));
+  if (sectionMap.size !== sections.length) {
+    conflicts.push({code:'DUPLICATE_SECTION_ID'});
+    return buildPlanPagesResult(policy, budget, blocked.size, { items, spans, conflicts });
+  }
+  let lastOrder = -1;
   const seen = new Set<string>();
   let cursor = 1;
   for (let i = 0; i < items.length;) {
@@ -227,6 +246,12 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
       conflicts.push(nextGroup.conflict);
       break;
     }
+    const order = nextGroup.section?.orderIndex;
+    if (order !== undefined && order <= lastOrder) {
+      conflicts.push({ code:'SECTION_ORDER_CONFLICT', position:items[i].position });
+      break;
+    }
+    if (order !== undefined) lastOrder = order;
     const scheduled = scheduleSectionGroup({
       group: nextGroup.group,
       section: nextGroup.section,

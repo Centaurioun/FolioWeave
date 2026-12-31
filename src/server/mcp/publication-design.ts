@@ -61,6 +61,12 @@ function formatProfileChoice(choice: ProfileChoice) {
     sourceSha256: choice.source,
     requiresRoleReview: choice.roleReview,
     preserved: choice.protectedItem,
+    reason: choice.reason,
+    alternativeCount: choice.alternativeCount,
+    alternatives: choice.alternatives.map(option => ({
+      storyRef: option.storyRef, archetypeRef: fingerprint(option.archetypeId),
+      score: option.score, confidence: option.confidence, factors: option.factors,
+    })),
     suggestion: choice.match
       ? {
           storyRef: choice.match.storyRef,
@@ -173,6 +179,12 @@ function formatArchetypeDesignRow(archetype: DesignDna['archetypes'][number]) {
     approved: isApprovedDesignItem(archetype),
     status: archetype.status,
     granularity: archetype.granularity,
+    slotRoles: [...new Set(archetype.slots.map(slot => slot.role))].sort(),
+    requiredRoles: [...new Set(archetype.slots.filter(slot => slot.isRequired).map(slot => slot.role))].sort(),
+    unlocatedSlots: archetype.slots.filter(slot => !slot.relativeBounds).length,
+    paragraphStyles: archetype.typography.appliedParagraphStyles.length,
+    characterStyles: archetype.typography.appliedCharacterStyles.length,
+    independentSources: new Set([archetype.provenance, ...archetype.secondaryEvidence].map(p => p.sourceSha256)).size,
   };
 }
 
