@@ -6,7 +6,7 @@ import {
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
 import {
-  enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
+  localDraftWriterRunning, enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
 } from '../agent-proposal-store.ts';
 import { observeProposal } from '../proposal-reconciliation.ts';
 import { profileDraft } from '../publication-template.ts';
@@ -37,9 +37,16 @@ export function registerAgentProposals(server: McpServer, root: string, read: ()
     const repo = await read();
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-    const receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+    let receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
+    const automatic = receipt.state === 'pending' && await localDraftWriterRunning(root);
+    if (automatic) {
+      for (let attempt=0; attempt<20 && (receipt.state==='pending' || receipt.state==='claimed_or_uncertain'); attempt++) {
+        await new Promise(resolve=>setTimeout(resolve,100));
+        receipt = await proposalStatus(root,receipt.requestId);
+      }
+    }
     return proposalReply({
-      ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: true, expiresInMinutesAtCreation: 15 } : {}),
+      ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: !automatic, expiresInMinutesAtCreation: 15 } : {}),
       ...(draft ? { minPages: draft.minPages, maxPages: draft.maxPages, fit: 'heuristic-unmeasured' } : {}),
     });
   }
@@ -71,7 +78,7 @@ export function registerAgentProposals(server: McpServer, root: string, read: ()
 
   server.registerTool('propose_project', {
     title: 'Request a publication project',
-    description: 'Queue a new empty publication for paired editor approval. Pending is not created. Check get_proposal_status before continuing.',
+    description: 'Request a new empty publication. The local automatic writer applies it directly. Manual mode requires editor approval. Pending is not created. Check get_proposal_status before continuing.',
     annotations: proposalHints, inputSchema: ProjectDraft.extend({ requestKey }),
   }, ({ requestKey, ...draft }) => guardReply(
     () => submit(requestKey, { kind: 'create_project', ...draft }),

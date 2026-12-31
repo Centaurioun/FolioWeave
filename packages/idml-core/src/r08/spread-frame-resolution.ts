@@ -22,6 +22,15 @@ import {
   type BoundsBox,
   type StoryReferenceMaps,
 } from './shared.ts';
+import {
+  appendDiscoveredFrame,
+  buildFrameGeometryMetadata,
+  isEmptyGraphicRectangle,
+  parseAnchorPoint,
+  processSpreadDiscoveredFrames,
+  recordStoryFrameReference,
+  resolveTextFrameConfidence,
+} from './neon106/spread-frame-helpers.ts';
 
 export interface ResolvedNodeGeometry {
   rawBounds: BoundsBox;
@@ -31,7 +40,7 @@ export interface ResolvedNodeGeometry {
 
 export interface DiscoveredFrameItem {
   kind: 'textFrame' | 'graphicFrame';
-  shapeTag?:string;
+  shapeTag?: string;
   node: Record<string, any>;
   parentGroupId: string | null;
   nestingDepth: number;
@@ -49,52 +58,68 @@ export interface ResolvedSpreadsAndFrames {
   readonly nestedGroupFramesCount: number;
 }
 
+interface FrameTraversalContext {
+  parentGroupId: string | null;
+  nestingDepth: number;
+  acc: DiscoveredFrameItem[];
+  ancestorsVisible: boolean;
+  parentTransformChain: TransformResolution[];
+}
+
 export function parseBoundsAttribute(rawBounds: unknown): BoundsBox | null {
   if (typeof rawBounds !== 'string') return null;
-  const parts = rawBounds
-    .trim()
-    .split(/\s+/)
-    .map((n) => Number(n));
+  const parts = rawBounds.trim().split(/\s+/).map((n) => Number(n));
   if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
     return { top: parts[0]!, left: parts[1]!, bottom: parts[2]!, right: parts[3]! };
   }
   return null;
 }
 
+function collectPathGeometryCoords(geomTypes: Array<Record<string, any>>): { xs: number[]; ys: number[] } | null {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const gt of geomTypes) {
+    for (const pt of toArray(gt?.PathPointArray?.PathPointType)) {
+      const coords = parseAnchorPoint(pt);
+      if (!coords) return null;
+      xs.push(coords[0]);
+      ys.push(coords[1]);
+    }
+  }
+  return { xs, ys };
+}
+
+function hasEnoughPathCoords(
+  coords: { xs: number[]; ys: number[] } | null,
+): coords is { xs: number[]; ys: number[] } {
+  if (!coords) return false;
+  return coords.xs.length >= 2 && coords.ys.length >= 2;
+}
+
+function extractBoundsFromPathGeometry(rawPathGeometry: Record<string, any>): BoundsBox | null {
+  const geomTypes = toArray(rawPathGeometry?.GeometryPathType);
+  if (geomTypes.length === 0) return null;
+  const coords = collectPathGeometryCoords(geomTypes);
+  if (!hasEnoughPathCoords(coords)) return null;
+  return {
+    top: Math.min(...coords.ys),
+    left: Math.min(...coords.xs),
+    bottom: Math.max(...coords.ys),
+    right: Math.max(...coords.xs),
+  };
+}
+
 export function extractBoundsFromGeometry(node: Record<string, any>): BoundsBox | null {
   const rawPathGeometry = node.Properties?.PathGeometry;
   if (rawPathGeometry !== undefined) {
-    const geomTypes = toArray(rawPathGeometry?.GeometryPathType);
-    const xs: number[] = [];
-    const ys: number[] = [];
-    for (const gt of geomTypes) {
-      const points = toArray(gt?.PathPointArray?.PathPointType);
-      for (const pt of points) {
-        const anchor = pt?.['@_Anchor'];
-        if (typeof anchor !== 'string') return null;
-        const parts = anchor.trim().split(/\s+/);
-        if (parts.length !== 2) return null;
-        const x = Number(parts[0]);
-        const y = Number(parts[1]);
-        if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-        xs.push(x);
-        ys.push(y);
-      }
-    }
-    if (geomTypes.length === 0 || xs.length < 2 || ys.length < 2) return null;
-    return {
-      top: Math.min(...ys),
-      left: Math.min(...xs),
-      bottom: Math.max(...ys),
-      right: Math.max(...xs),
-    };
+    return extractBoundsFromPathGeometry(rawPathGeometry);
   }
   return parseBoundsAttribute(node['@_GeometricBounds']);
 }
 
 export function resolveNodeBoundsInSpread(
   node: Record<string, any>,
-  parentTransformChain: TransformResolution[]
+  parentTransformChain: TransformResolution[],
 ): ResolvedNodeGeometry | null {
   const localBounds = extractBoundsFromGeometry(node);
   if (!localBounds) return null;
@@ -111,6 +136,64 @@ export function resolveNodeBoundsInSpread(
   }
 }
 
+const GRAPHIC_SHAPE_TAGS = ['Rectangle', 'Oval', 'Polygon'] as const;
+
+function collectDirectTextFrames(container: Record<string, any>, ctx: FrameTraversalContext): void {
+  for (const tf of toArray(container.TextFrame)) {
+    if (!tf || typeof tf !== 'object') continue;
+    appendDiscoveredFrame({
+      acc: ctx.acc,
+      kind: 'textFrame',
+      node: tf,
+      parentGroupId: ctx.parentGroupId,
+      nestingDepth: ctx.nestingDepth,
+      visible: ctx.ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
+      transformChain: [...ctx.parentTransformChain, parseAffineTransform(tf['@_ItemTransform'])],
+    });
+  }
+}
+
+function collectShapeTagFrames(
+  container: Record<string, any>,
+  shapeTag: (typeof GRAPHIC_SHAPE_TAGS)[number],
+  ctx: FrameTraversalContext,
+): void {
+  for (const shapeNode of toArray(container[shapeTag])) {
+    if (!shapeNode || typeof shapeNode !== 'object') continue;
+    appendDiscoveredFrame({
+      acc: ctx.acc,
+      kind: 'graphicFrame',
+      shapeTag,
+      node: shapeNode,
+      parentGroupId: ctx.parentGroupId,
+      nestingDepth: ctx.nestingDepth,
+      visible: ctx.ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
+      transformChain: [...ctx.parentTransformChain, parseAffineTransform(shapeNode['@_ItemTransform'])],
+    });
+  }
+}
+
+function collectGraphicShapeFrames(container: Record<string, any>, ctx: FrameTraversalContext): void {
+  for (const shapeTag of GRAPHIC_SHAPE_TAGS) {
+    collectShapeTagFrames(container, shapeTag, ctx);
+  }
+}
+
+function collectGroupedFrames(container: Record<string, any>, ctx: FrameTraversalContext): void {
+  for (const grp of toArray(container.Group)) {
+    if (!grp || typeof grp !== 'object') continue;
+    const groupId = grp['@_Self'] ? String(grp['@_Self']) : ctx.parentGroupId ?? 'group';
+    collectFramesRecursively(
+      grp,
+      groupId,
+      ctx.nestingDepth + 1,
+      ctx.acc,
+      ctx.ancestorsVisible && isVisibleAttribute(grp['@_Visible']),
+      [...ctx.parentTransformChain, parseAffineTransform(grp['@_ItemTransform'])],
+    );
+  }
+}
+
 /**
  * Recursively collects TextFrames and Graphic/Image frames (Rectangle, Oval, Polygon)
  * across Spread, Page, and bounded Group containers.
@@ -121,90 +204,58 @@ export function collectFramesRecursively(
   nestingDepth = 0,
   acc: DiscoveredFrameItem[] = [],
   ancestorsVisible = true,
-  parentTransformChain: TransformResolution[] = []
+  parentTransformChain: TransformResolution[] = [],
 ): DiscoveredFrameItem[] {
   if (!container || typeof container !== 'object') return acc;
   if (nestingDepth > DEFAULT_MAX_XML_DEPTH) {
     throw new Error(`GUVENLIK_IHLALI_XML_DEPTH: IDML Group traversal exceeded ${DEFAULT_MAX_XML_DEPTH} levels.`);
   }
-
-  for (const tf of toArray(container.TextFrame)) {
-    if (tf && typeof tf === 'object') {
-      acc.push({
-        kind: 'textFrame',
-        node: tf,
-        parentGroupId,
-        nestingDepth,
-        visible: ancestorsVisible && isVisibleAttribute(tf['@_Visible']),
-        transformChain: [...parentTransformChain, parseAffineTransform(tf['@_ItemTransform'])],
-      });
-    }
-  }
-
-  for (const shapeTag of ['Rectangle', 'Oval', 'Polygon'] as const) {
-    for (const shapeNode of toArray(container[shapeTag])) {
-      if (shapeNode && typeof shapeNode === 'object') {
-        acc.push({
-          kind: 'graphicFrame', shapeTag,
-          node: shapeNode,
-          parentGroupId,
-          nestingDepth,
-          visible: ancestorsVisible && isVisibleAttribute(shapeNode['@_Visible']),
-          transformChain: [...parentTransformChain, parseAffineTransform(shapeNode['@_ItemTransform'])],
-        });
-      }
-    }
-  }
-
-  // Recurse into nested <Group> elements
-  for (const grp of toArray(container.Group)) {
-    if (grp && typeof grp === 'object') {
-      const groupId = grp['@_Self'] ? String(grp['@_Self']) : parentGroupId ?? 'group';
-      collectFramesRecursively(
-        grp,
-        groupId,
-        nestingDepth + 1,
-        acc,
-        ancestorsVisible && isVisibleAttribute(grp['@_Visible']),
-        [...parentTransformChain, parseAffineTransform(grp['@_ItemTransform'])]
-      );
-    }
-  }
-
+  const ctx: FrameTraversalContext = {
+    parentGroupId,
+    nestingDepth,
+    acc,
+    ancestorsVisible,
+    parentTransformChain,
+  };
+  collectDirectTextFrames(container, ctx);
+  collectGraphicShapeFrames(container, ctx);
+  collectGroupedFrames(container, ctx);
   return acc;
 }
 
-function buildSpreadPages(
-  pageNodes: any[],
-  spreadId: string
-): IdmlSpreadRecord['pages'] {
-  const pageGeometries = pageNodes.map((p: any) => {
-    const localBounds = parseBoundsAttribute(p['@_GeometricBounds']);
-    const transform = parseAffineTransform(p['@_ItemTransform']);
-    if (!localBounds || transform.status !== 'resolved') {
-      return { rawBounds: localBounds, worldBounds: null, polygon: null };
-    }
-    try {
-      const polygon = transformPolygon(transform.transform, boundsToPolygon(localBounds));
-      return { rawBounds: localBounds, worldBounds: transformBounds(transform.transform, localBounds), polygon };
-    } catch {
-      return { rawBounds: localBounds, worldBounds: null, polygon: null };
-    }
-  });
+function resolveSinglePageGeometry(pageNode: Record<string, any>): {
+  rawBounds: BoundsBox | null;
+  worldBounds: BoundsBox | null;
+  polygon: Point2D[] | null;
+} {
+  const localBounds = parseBoundsAttribute(pageNode['@_GeometricBounds']);
+  const transform = parseAffineTransform(pageNode['@_ItemTransform']);
+  if (!localBounds || transform.status !== 'resolved') {
+    return { rawBounds: localBounds, worldBounds: null, polygon: null };
+  }
+  try {
+    const polygon = transformPolygon(transform.transform, boundsToPolygon(localBounds));
+    return { rawBounds: localBounds, worldBounds: transformBounds(transform.transform, localBounds), polygon };
+  } catch {
+    return { rawBounds: localBounds, worldBounds: null, polygon: null };
+  }
+}
 
-  return pageNodes.map((p: any, idx: number) => ({
-    pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
-    name: String(p['@_Name'] || `${idx + 1}`),
-    appliedMaster:
-      p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
-    // Preserve the established raw IDML attribute semantics. World coordinates
-    // are exposed separately for the structural preview and geometry consumers.
-    geometricBounds: pageGeometries[idx]!.rawBounds,
-    rawBounds: pageGeometries[idx]!.rawBounds,
-    worldBounds: pageGeometries[idx]!.worldBounds,
-    coordinateFrame: 'raw-object' as const,
-    polygon: pageGeometries[idx]!.polygon,
-  }));
+function buildSpreadPages(pageNodes: Array<Record<string, any>>, spreadId: string): IdmlSpreadRecord['pages'] {
+  return pageNodes.map((p, idx) => {
+    const geom = resolveSinglePageGeometry(p);
+    return {
+      pageId: String(p['@_Self'] || `${spreadId}_page_${idx + 1}`),
+      name: String(p['@_Name'] || `${idx + 1}`),
+      appliedMaster:
+        p['@_AppliedMaster'] && p['@_AppliedMaster'] !== 'n' ? String(p['@_AppliedMaster']) : null,
+      geometricBounds: geom.rawBounds,
+      rawBounds: geom.rawBounds,
+      worldBounds: geom.worldBounds,
+      coordinateFrame: 'raw-object' as const,
+      polygon: geom.polygon,
+    };
+  });
 }
 
 function normalizeOptionalRef(rawValue: unknown): string | null {
@@ -213,48 +264,10 @@ function normalizeOptionalRef(rawValue: unknown): string | null {
     : null;
 }
 
-function recordStoryFrameReference(
-  storyReferences: StoryReferenceMaps,
-  spreadType: 'document-spread' | 'master-spread',
-  parentStoryId: string,
-  frameId: string,
-  spreadId: string,
-  isVisible: boolean
-): void {
-  if (spreadType === 'document-spread') {
-    if (!storyReferences.docStoryToFramesMap.has(parentStoryId)) {
-      storyReferences.docStoryToFramesMap.set(parentStoryId, new Set());
-    }
-    storyReferences.docStoryToFramesMap.get(parentStoryId)!.add(frameId);
-
-    if (!storyReferences.docStoryToSpreadsMap.has(parentStoryId)) {
-      storyReferences.docStoryToSpreadsMap.set(parentStoryId, new Set());
-    }
-    storyReferences.docStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
-
-    if (isVisible) {
-      if (!storyReferences.visibleDocStoryToFramesMap.has(parentStoryId)) {
-        storyReferences.visibleDocStoryToFramesMap.set(parentStoryId, new Set());
-      }
-      storyReferences.visibleDocStoryToFramesMap.get(parentStoryId)!.add(frameId);
-    }
-  } else {
-    if (!storyReferences.masterStoryToFramesMap.has(parentStoryId)) {
-      storyReferences.masterStoryToFramesMap.set(parentStoryId, new Set());
-    }
-    storyReferences.masterStoryToFramesMap.get(parentStoryId)!.add(frameId);
-
-    if (!storyReferences.masterStoryToSpreadsMap.has(parentStoryId)) {
-      storyReferences.masterStoryToSpreadsMap.set(parentStoryId, new Set());
-    }
-    storyReferences.masterStoryToSpreadsMap.get(parentStoryId)!.add(spreadId);
-  }
-}
-
 function resolveFramePageGeometry(
   node: Record<string, any>,
   transformChain: TransformResolution[],
-  pages: IdmlSpreadRecord['pages']
+  pages: IdmlSpreadRecord['pages'],
 ) {
   const resolvedGeometry = resolveNodeBoundsInSpread(node, transformChain.slice(0, -1));
   const bounds = resolvedGeometry?.rawBounds ?? null;
@@ -262,15 +275,46 @@ function resolveFramePageGeometry(
   const pageAssignment = resolvedGeometry
     ? resolvePolygonPage(
         resolvedGeometry.polygon,
-        pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon ?? null }))
+        pages.map((page) => ({ pageId: page.pageId, polygon: page.polygon ?? null })),
       )
     : { status: 'ambiguous' as const, reason: 'missing-polygon' as const, candidatePageIds: [] };
   const attributedPage =
     pageAssignment.status === 'resolved'
       ? pages.find((page) => page.pageId === pageAssignment.pageId)
       : undefined;
-
   return { resolvedGeometry, bounds, worldBounds, pageAssignment, attributedPage };
+}
+
+function resolveOptionalLayerVisibility(
+  node: Record<string, any>,
+  layerVisibility: ReadonlyMap<string, boolean>,
+): { layerId: string | undefined; layerVisible: boolean } {
+  const layerId = node['@_ItemLayer'] ? String(node['@_ItemLayer']) : undefined;
+  const layerVisible = layerId ? layerVisibility.get(layerId) === true : true;
+  return { layerId, layerVisible };
+}
+
+function parsePositiveColumnCount(tf: Record<string, any>): number | undefined {
+  const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
+  if (!colCountRaw) return undefined;
+  const columnCount = Number(colCountRaw);
+  return Number.isFinite(columnCount) && columnCount > 0 ? columnCount : undefined;
+}
+
+function maybeAddNestedTextFrameFinding(
+  item: DiscoveredFrameItem,
+  frameId: string,
+  entryPath: string,
+  addFinding: AddFindingFn,
+): void {
+  if (item.nestingDepth <= 0) return;
+  addFinding(
+    'info',
+    'NESTED_GROUP_FRAME',
+    `TextFrame (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor; koordinat çözümlemesi yaklaşık grup geometrisine dayanır.`,
+    frameId,
+    entryPath,
+  );
 }
 
 function buildTextFrameRecord(params: {
@@ -286,58 +330,19 @@ function buildTextFrameRecord(params: {
 }): IdmlTextFrameRecord {
   const { item, frameId, spreadId, spreadType, entryPath, pages, layerVisibility, storyReferences, addFinding } = params;
   const tf = item.node;
-
-  if (item.nestingDepth > 0) {
-    addFinding(
-      'info',
-      'NESTED_GROUP_FRAME',
-      `TextFrame (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor; koordinat çözümlemesi yaklaşık grup geometrisine dayanır.`,
-      frameId,
-      entryPath
-    );
-  }
-
+  maybeAddNestedTextFrameFinding(item, frameId, entryPath, addFinding);
   const parentStoryId = normalizeOptionalRef(tf['@_ParentStory']);
-  const previousFrameId = normalizeOptionalRef(tf['@_PreviousTextFrame']);
-  const nextFrameId = normalizeOptionalRef(tf['@_NextTextFrame']);
-
-  const colCountRaw = tf.TextFramePreference?.['@_TextColumnCount'];
-  const columnCount = colCountRaw ? Number(colCountRaw) : undefined;
   const { resolvedGeometry, bounds, worldBounds, pageAssignment, attributedPage } =
     resolveFramePageGeometry(tf, item.transformChain, pages);
-
-  const layerId = tf['@_ItemLayer'] ? String(tf['@_ItemLayer']) : undefined;
-  const layerVisible = layerId ? layerVisibility.get(layerId) === true : true;
+  const { layerId, layerVisible } = resolveOptionalLayerVisibility(tf, layerVisibility);
   const isVisible = item.visible && layerVisible;
 
-  let resolutionConfidence: IdmlTextFrameRecord['resolutionConfidence'] = 'exact';
-  if (!worldBounds) {
-    resolutionConfidence = 'ambiguous';
-    addFinding(
-      'warning',
-      'AMBIGUOUS_RESOLUTION',
-      `TextFrame (${frameId}) için kesin geometrik sınırlar (GeometricBounds / PathGeometry) çözümlenemedi.`,
-      frameId,
-      entryPath
-    );
-  } else if (item.nestingDepth > 0) {
-    resolutionConfidence = 'nested-group-approximate';
-  }
-  if (!attributedPage) {
-    resolutionConfidence = 'ambiguous';
-    addFinding(
-      'warning',
-      'AMBIGUOUS_RESOLUTION',
-      `TextFrame (${frameId}) tek bir sayfaya güvenle atanamadı (${pageAssignment.status === 'ambiguous' ? pageAssignment.reason : 'unknown'}).`,
-      frameId,
-      entryPath
-    );
-  }
-
+  const resolutionConfidence = resolveTextFrameConfidence({
+    frameId, entryPath, nestingDepth: item.nestingDepth, worldBounds, attributedPage, pageAssignment, addFinding,
+  });
   if (parentStoryId) {
-    recordStoryFrameReference(storyReferences, spreadType, parentStoryId, frameId, spreadId, isVisible);
+    recordStoryFrameReference({ storyReferences, spreadType, parentStoryId, frameId, spreadId, isVisible });
   }
-
   return {
     frameId,
     spreadId,
@@ -347,8 +352,8 @@ function buildTextFrameRecord(params: {
     pageName: attributedPage?.name,
     parentStoryId,
     parentStoryResolved: false,
-    previousFrameId,
-    nextFrameId,
+    previousFrameId: normalizeOptionalRef(tf['@_PreviousTextFrame']),
+    nextFrameId: normalizeOptionalRef(tf['@_NextTextFrame']),
     parentGroupId: item.parentGroupId,
     nestingDepth: item.nestingDepth,
     resolutionConfidence,
@@ -356,20 +361,54 @@ function buildTextFrameRecord(params: {
     bounds,
     rawBounds: bounds,
     worldBounds,
-    geometry: {
-      version: '1.0.0',
-      coordinateFrame: 'raw-object',
-      geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
-      pageAssignment: {
-        status: pageAssignment.status,
-        candidatePageIds: pageAssignment.candidatePageIds,
-        ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}),
-      },
-      polygon: resolvedGeometry?.polygon ?? undefined,
-    },
-    columnCount: Number.isFinite(columnCount) && (columnCount as number) > 0 ? columnCount : undefined,
+    geometry: buildFrameGeometryMetadata(resolvedGeometry, worldBounds, pageAssignment),
+    columnCount: parsePositiveColumnCount(tf),
     layerId,
   };
+}
+
+function maybeAddNestedImageFrameFinding(
+  item: DiscoveredFrameItem,
+  frameId: string,
+  entryPath: string,
+  addFinding: AddFindingFn,
+): void {
+  if (item.nestingDepth <= 0) return;
+  addFinding(
+    'info',
+    'NESTED_GROUP_FRAME',
+    `Görsel çerçevesi (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor.`,
+    frameId,
+    entryPath,
+  );
+}
+
+function resolveImageLinkUri(
+  imgNode: any,
+  frameId: string,
+  entryPath: string,
+  addFinding: AddFindingFn,
+): string | null {
+  const linkUri = imgNode?.Link?.['@_LinkResourceURI'] ? String(imgNode.Link['@_LinkResourceURI']) : null;
+  if (!linkUri) {
+    addFinding(
+      'warning',
+      'UNLINKED_IMAGE_ASSET',
+      `Görsel çerçevesi (${frameId}) içinde bağlı bir kaynak URI (LinkResourceURI) bulunamadı.`,
+      frameId,
+      entryPath,
+    );
+  }
+  return linkUri;
+}
+
+function resolveImageResolutionConfidence(
+  worldBounds: BoundsBox | null,
+  attributedPage: IdmlSpreadRecord['pages'][number] | undefined,
+  nestingDepth: number,
+): IdmlImageFrameRecord['resolutionConfidence'] {
+  if (!worldBounds || !attributedPage) return 'ambiguous';
+  return nestingDepth > 0 ? 'nested-group-approximate' : 'exact';
 }
 
 function buildImageFrameRecord(params: {
@@ -386,91 +425,127 @@ function buildImageFrameRecord(params: {
 }): IdmlImageFrameRecord {
   const { item, frameId, imgNode, contentType, spreadId, spreadType, entryPath, pages, layerVisibility, addFinding } = params;
   const rect = item.node;
-
-  if (item.nestingDepth > 0) {
-    addFinding(
-      'info',
-      'NESTED_GROUP_FRAME',
-      `Görsel çerçevesi (${frameId}) bir Group (${item.parentGroupId}) içinde ${item.nestingDepth}. derinlik seviyesinde yer alıyor.`,
-      frameId,
-      entryPath
-    );
-  }
-
-  const linkUri = imgNode?.Link?.['@_LinkResourceURI']
-    ? String(imgNode.Link['@_LinkResourceURI'])
-    : null;
-
-  if (!linkUri) {
-    addFinding(
-      'warning',
-      'UNLINKED_IMAGE_ASSET',
-      `Görsel çerçevesi (${frameId}) içinde bağlı bir kaynak URI (LinkResourceURI) bulunamadı.`,
-      frameId,
-      entryPath
-    );
-  }
-
+  maybeAddNestedImageFrameFinding(item, frameId, entryPath, addFinding);
+  const linkUri = resolveImageLinkUri(imgNode, frameId, entryPath, addFinding);
   const { resolvedGeometry, bounds, worldBounds, pageAssignment, attributedPage } =
     resolveFramePageGeometry(rect, item.transformChain, pages);
-
-  const resolutionConfidence: IdmlImageFrameRecord['resolutionConfidence'] =
-    !worldBounds || !attributedPage
-      ? 'ambiguous'
-      : item.nestingDepth > 0
-      ? 'nested-group-approximate'
-      : 'exact';
-  const imageLayerId = rect['@_ItemLayer'] ? String(rect['@_ItemLayer']) : undefined;
-  const imageLayerVisible = imageLayerId ? layerVisibility.get(imageLayerId) === true : true;
+  const { layerVisible } = resolveOptionalLayerVisibility(rect, layerVisibility);
 
   return {
     frameId,
     spreadId,
     spreadType,
-    isVisible: item.visible && imageLayerVisible,
+    isVisible: item.visible && layerVisible,
     pageId: attributedPage?.pageId,
     pageName: attributedPage?.name,
     parentGroupId: item.parentGroupId,
     nestingDepth: item.nestingDepth,
-    resolutionConfidence,
+    resolutionConfidence: resolveImageResolutionConfidence(worldBounds, attributedPage, item.nestingDepth),
     linkedResourceUri: linkUri,
-          ...(!imgNode && item.shapeTag==='Rectangle' && contentType==='GraphicType' && !rect.Link &&
-            !rect.Graphic && !rect.ImportedPage && !rect.Movie && !rect.Sound && !rect.SVG && !rect.TextFrame
-            ? {emptyGraphicRectangle:true as const}:{}),
+    ...(isEmptyGraphicRectangle(item, imgNode, contentType) ? { emptyGraphicRectangle: true as const } : {}),
     contentType,
     bounds,
     rawBounds: bounds,
     worldBounds,
-    geometry: {
-      version: '1.0.0',
-      coordinateFrame: 'raw-object',
-      geometryResolution: worldBounds ? 'resolved' : 'ambiguous',
-      pageAssignment: {
-        status: pageAssignment.status,
-        candidatePageIds: pageAssignment.candidatePageIds,
-        ...(pageAssignment.status === 'ambiguous' ? { reason: pageAssignment.reason } : {}),
-      },
-      polygon: resolvedGeometry?.polygon ?? undefined,
-    },
+    geometry: buildFrameGeometryMetadata(resolvedGeometry, worldBounds, pageAssignment),
   };
 }
 
 function recordDocumentSpreadPageTransforms(
-  pageNodes: any[],
+  pageNodes: Array<Record<string, any>>,
   spreadPageTransforms: Map<string, string>,
-  duplicateSpreadPageIds: Set<string>
+  duplicateSpreadPageIds: Set<string>,
 ): void {
   for (const p of pageNodes) {
     const pageId = p?.['@_Self'];
     const pageTransform = p?.['@_ItemTransform'];
-    if (typeof pageId === 'string' && typeof pageTransform === 'string') {
-      if (spreadPageTransforms.has(pageId)) {
-        duplicateSpreadPageIds.add(pageId);
-      } else {
-        spreadPageTransforms.set(pageId, pageTransform);
-      }
-    }
+    if (typeof pageId !== 'string' || typeof pageTransform !== 'string') continue;
+    if (spreadPageTransforms.has(pageId)) duplicateSpreadPageIds.add(pageId);
+    else spreadPageTransforms.set(pageId, pageTransform);
   }
+}
+
+function parseSpreadXmlOrThrow(xmlParser: SafeXmlParser, xmlText: string, entryPath: string): Record<string, any> {
+  try {
+    return xmlParser.parse(xmlText, entryPath);
+  } catch (err) {
+    throw new Error(`XML_AYRISTIRMA_HATASI: "${entryPath}" ayrıştırılamadı (${(err as Error).message}).`);
+  }
+}
+
+function createEmptyStoryReferences(): StoryReferenceMaps {
+  return {
+    docStoryToFramesMap: new Map<string, Set<string>>(),
+    docStoryToSpreadsMap: new Map<string, Set<string>>(),
+    visibleDocStoryToFramesMap: new Map<string, Set<string>>(),
+    masterStoryToFramesMap: new Map<string, Set<string>>(),
+    masterStoryToSpreadsMap: new Map<string, Set<string>>(),
+  };
+}
+
+function isDocumentSpreadXml(
+  spreadType: 'document-spread' | 'master-spread',
+  entryPath: string,
+  parsed: Record<string, any>,
+): boolean {
+  if (spreadType !== 'document-spread') return false;
+  if (!entryPath.toLowerCase().endsWith('.xml')) return false;
+  return Boolean(parsed['idPkg:Spread']?.Spread);
+}
+
+function extractSpreadNode(parsed: Record<string, any>): Record<string, any> | undefined {
+  const pkgNode = parsed['idPkg:Spread'] || parsed['idPkg:MasterSpread'] || parsed;
+  return pkgNode?.Spread || pkgNode?.MasterSpread;
+}
+
+function resolveSingleSpreadEntry(params: {
+  entry: ZipManifestEntry;
+  rawFiles: ReadonlyMap<string, string>;
+  xmlParser: SafeXmlParser;
+  layerVisibility: ReadonlyMap<string, boolean>;
+  addFinding: AddFindingFn;
+  spreads: IdmlSpreadRecord[];
+  textFrames: IdmlTextFrameRecord[];
+  imageFrames: IdmlImageFrameRecord[];
+  spreadPageTransforms: Map<string, string>;
+  duplicateSpreadPageIds: Set<string>;
+  storyReferences: StoryReferenceMaps;
+}): number {
+  const { entry, rawFiles, xmlParser, layerVisibility, addFinding } = params;
+  const xmlText = rawFiles.get(entry.path);
+  if (!xmlText) return 0;
+  const parsed = parseSpreadXmlOrThrow(xmlParser, xmlText, entry.path);
+  const spreadNode = extractSpreadNode(parsed);
+  if (!spreadNode) return 0;
+
+  const spreadType: 'document-spread' | 'master-spread' =
+    entry.category === 'master-spread' ? 'master-spread' : 'document-spread';
+  const spreadId = String(spreadNode['@_Self'] || entry.path);
+  const pageNodes = toArray(spreadNode.Page);
+  if (isDocumentSpreadXml(spreadType, entry.path, parsed)) {
+    recordDocumentSpreadPageTransforms(pageNodes, params.spreadPageTransforms, params.duplicateSpreadPageIds);
+  }
+
+  const pages = buildSpreadPages(pageNodes, spreadId);
+  const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
+  for (const pNode of pageNodes) collectFramesRecursively(pNode, null, 0, discoveredFrames);
+
+  const frameStats = processSpreadDiscoveredFrames({
+    discoveredFrames, spreadId, spreadType, entryPath: entry.path, pages,
+    layerVisibility, storyReferences: params.storyReferences, addFinding,
+    textFrames: params.textFrames, imageFrames: params.imageFrames,
+    buildTextFrame: buildTextFrameRecord, buildImageFrame: buildImageFrameRecord,
+  });
+  params.spreads.push({
+    spreadId,
+    filePath: entry.path,
+    spreadType,
+    pageCount: pages.length,
+    pages,
+    textFrameIds: frameStats.spreadTfIds,
+    imageFrameIds: frameStats.spreadImgIds,
+  });
+  return frameStats.nestedGroupFramesCount;
 }
 
 export function resolveSpreadsAndFrames(params: {
@@ -481,124 +556,22 @@ export function resolveSpreadsAndFrames(params: {
   addFinding: AddFindingFn;
 }): ResolvedSpreadsAndFrames {
   const { zipManifest, rawFiles, xmlParser, layerVisibility, addFinding } = params;
-
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
   const spreadPageTransforms = new Map<string, string>();
   const duplicateSpreadPageIds = new Set<string>();
-
-  const storyReferences: StoryReferenceMaps = {
-    docStoryToFramesMap: new Map<string, Set<string>>(),
-    docStoryToSpreadsMap: new Map<string, Set<string>>(),
-    visibleDocStoryToFramesMap: new Map<string, Set<string>>(),
-    masterStoryToFramesMap: new Map<string, Set<string>>(),
-    masterStoryToSpreadsMap: new Map<string, Set<string>>(),
-  };
+  const storyReferences = createEmptyStoryReferences();
   let nestedGroupFramesCount = 0;
 
   const spreadEntries = zipManifest.filter(
-    (e) => e.category === 'spread' || e.category === 'master-spread'
+    (e) => e.category === 'spread' || e.category === 'master-spread',
   );
-
   for (const entry of spreadEntries) {
-    const xmlText = rawFiles.get(entry.path);
-    if (!xmlText) continue;
-
-    let parsed: any;
-    try {
-      parsed = xmlParser.parse(xmlText, entry.path);
-    } catch (err) {
-      throw new Error(`XML_AYRISTIRMA_HATASI: "${entry.path}" ayrıştırılamadı (${(err as Error).message}).`);
-    }
-
-    const pkgNode = parsed['idPkg:Spread'] || parsed['idPkg:MasterSpread'] || parsed;
-    const spreadNode = pkgNode?.Spread || pkgNode?.MasterSpread;
-    if (!spreadNode) continue;
-
-    const spreadType: 'document-spread' | 'master-spread' =
-      entry.category === 'master-spread' ? 'master-spread' : 'document-spread';
-    const spreadId = String(spreadNode['@_Self'] || entry.path);
-
-    const pageNodes = toArray(spreadNode.Page);
-    if (
-      spreadType === 'document-spread' &&
-      entry.path.toLowerCase().endsWith('.xml') &&
-      parsed['idPkg:Spread']?.Spread
-    ) {
-      recordDocumentSpreadPageTransforms(pageNodes, spreadPageTransforms, duplicateSpreadPageIds);
-    }
-
-    const pages = buildSpreadPages(pageNodes, spreadId);
-
-    // Collect frames at spread level, inside nested groups, and inside page nodes if any
-    const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
-    for (const pNode of pageNodes) {
-      collectFramesRecursively(pNode, null, 0, discoveredFrames);
-    }
-
-    const spreadTfIds: string[] = [];
-    const spreadImgIds: string[] = [];
-    const seenFrameIdsInSpread = new Set<string>();
-
-    for (const item of discoveredFrames) {
-      if (item.kind === 'textFrame') {
-        const frameId = String(item.node['@_Self'] || '');
-        if (!frameId || seenFrameIdsInSpread.has(frameId)) continue;
-        seenFrameIdsInSpread.add(frameId);
-        spreadTfIds.push(frameId);
-        if (item.nestingDepth > 0) nestedGroupFramesCount++;
-
-        textFrames.push(
-          buildTextFrameRecord({
-            item,
-            frameId,
-            spreadId,
-            spreadType,
-            entryPath: entry.path,
-            pages,
-            layerVisibility,
-            storyReferences,
-            addFinding,
-          })
-        );
-      } else {
-        const rect = item.node;
-        const imgNode = rect.Image || rect.PDF || rect.EPS;
-        const contentType = rect['@_ContentType'] ? String(rect['@_ContentType']) : undefined;
-        if (!imgNode && contentType !== 'GraphicType') continue;
-
-        const frameId = String(rect['@_Self'] || '');
-        if (!frameId || seenFrameIdsInSpread.has(frameId)) continue;
-        seenFrameIdsInSpread.add(frameId);
-        spreadImgIds.push(frameId);
-        if (item.nestingDepth > 0) nestedGroupFramesCount++;
-
-        imageFrames.push(
-          buildImageFrameRecord({
-            item,
-            frameId,
-            imgNode,
-            contentType,
-            spreadId,
-            spreadType,
-            entryPath: entry.path,
-            pages,
-            layerVisibility,
-            addFinding,
-          })
-        );
-      }
-    }
-
-    spreads.push({
-      spreadId,
-      filePath: entry.path,
-      spreadType,
-      pageCount: pages.length,
-      pages,
-      textFrameIds: spreadTfIds,
-      imageFrameIds: spreadImgIds,
+    nestedGroupFramesCount += resolveSingleSpreadEntry({
+      entry, rawFiles, xmlParser, layerVisibility, addFinding,
+      spreads, textFrames, imageFrames, spreadPageTransforms,
+      duplicateSpreadPageIds, storyReferences,
     });
   }
 
