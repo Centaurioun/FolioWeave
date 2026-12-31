@@ -1,4 +1,4 @@
 interface:
   display_name: "FolioWeave Editorial QC"
-  short_description: "Review editorial fidelity and proof evidence"
-  default_prompt: "Use $folioweave-editorial-qc to check the latest draft."
+  short_description: "Audit prose fidelity, image/font QC, TOC convergence, 3-way revisions, and native proofs"
+  default_prompt: "Use $folioweave-editorial-qc to audit the latest issue run, native stages, image/TOC QC, and rendered proofs."
