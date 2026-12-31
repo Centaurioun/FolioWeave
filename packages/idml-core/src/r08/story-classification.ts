@@ -5,6 +5,7 @@ import type {
   ZipManifestEntry,
 } from '@folioweave/contracts';
 import { analyzeStoryXml } from '../composer/index.ts';
+import type { SafeXmlInput } from '../xml-security-gate.ts';
 import type { AddFindingFn, StoryReferenceMaps } from './shared.ts';
 
 export interface ClassifiedStoriesResult {
@@ -13,11 +14,11 @@ export interface ClassifiedStoriesResult {
 }
 
 function parseStoryXmlSafely(
-  xmlText: string,
+  xmlInput: SafeXmlInput,
   entryPath: string,
 ): ReturnType<typeof analyzeStoryXml> {
   try {
-    return analyzeStoryXml(xmlText, entryPath);
+    return analyzeStoryXml(xmlInput, entryPath);
   } catch (err) {
     const message = (err as Error).message;
     if (message.includes('GUVENLIK_IHLALI_XXE')) {
@@ -141,7 +142,7 @@ function buildClassifiedStoryRecord(
 
 export function classifyIdmlStories(params: {
   zipManifest: readonly ZipManifestEntry[];
-  rawFiles: ReadonlyMap<string, string>;
+  rawFiles: ReadonlyMap<string, SafeXmlInput>;
   storyReferences: StoryReferenceMaps;
   addFinding: AddFindingFn;
 }): ClassifiedStoriesResult {

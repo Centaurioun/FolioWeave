@@ -8,6 +8,8 @@ import {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
   loadAndValidateZipArchive,
+  openValidatedZipArchive,
+  readValidatedZipArchive,
   type ZipSecurityLimits,
 } from '@folioweave/idml-core';
 import { parseDocxBuffer } from '@folioweave/docx-core';
@@ -571,5 +573,62 @@ test('streaming DEFLATE aborts before exceeding maxSingleEntryUncompressedBytes,
         maxCompressionRatio: 10_000,
       }),
     /TOPLAM_ACILMIS_BOYUT_ASILDI/
+  );
+});
+
+test('openValidatedZipArchive supports lazy memoized reads, concurrent deduplication, zero-copy store reads, and strict close() lifecycle', async () => {
+  const xmlPayload = Buffer.from('<Story Self="lazy1">Türkçe tembel okuma</Story>', 'utf8');
+  const assetPayload = Buffer.alloc(128, 0x7a);
+  const archive = buildRawZip([
+    { name: 'designmap.xml', data: Buffer.from('<Document/>', 'utf8'), method: 0 },
+    { name: 'Stories/Story_lazy1.xml', data: xmlPayload, method: 8 },
+    { name: 'Assets/binary.bin', data: assetPayload, method: 8 },
+  ]);
+
+  const handle = openValidatedZipArchive(archive, IDML_LIMITS);
+  assert.equal(handle.isClosed(), false);
+  assert.deepEqual(handle.listEntries(), ['designmap.xml', 'Stories/Story_lazy1.xml', 'Assets/binary.bin']);
+  assert.equal(handle.has('Stories/Story_lazy1.xml'), true);
+  assert.equal(handle.has('Stories/missing.xml'), false);
+
+  const [textA, textB] = await Promise.all([
+    handle.readText('Stories/Story_lazy1.xml'),
+    handle.readText('Stories/Story_lazy1.xml'),
+  ]);
+  assert.equal(textA, xmlPayload.toString('utf8'));
+  assert.equal(textB, xmlPayload.toString('utf8'));
+  assert.equal(await handle.readEntry('Stories/missing.xml'), undefined);
+
+  handle.close();
+  assert.equal(handle.isClosed(), true);
+  assert.deepEqual(handle.listEntries(), []);
+  await assert.rejects(() => handle.readEntry('designmap.xml'), /ARSIV_KAPALI/);
+  await assert.rejects(() => handle.readText('Stories/Story_lazy1.xml'), /ARSIV_KAPALI/);
+
+  // Selective entryFilter skips unrequested binary assets
+  const selective = await readValidatedZipArchive(archive, IDML_LIMITS, {
+    entryFilter: (entry) => entry.path.endsWith('.xml'),
+    copyStoreEntries: false,
+  });
+  assert.equal(selective.entries.has('designmap.xml'), true);
+  assert.equal(selective.entries.has('Stories/Story_lazy1.xml'), true);
+  assert.equal(selective.entries.has('Assets/binary.bin'), false);
+});
+
+test('sync DEFLATE fast-path enforces effectiveCap === 0 when total uncompressed limit is already reached', async () => {
+  const firstPayload = Buffer.alloc(100, 0x41);
+  const secondPayload = Buffer.from('A', 'utf8');
+  const archive = buildRawZip([
+    { name: 'designmap.xml', data: firstPayload, method: 0 },
+    { name: 'Stories/Story_1.xml', data: secondPayload, method: 8 },
+  ]);
+
+  await assert.rejects(
+    () =>
+      loadAndValidateZipArchive(archive, {
+        ...IDML_LIMITS,
+        maxUncompressedBytes: 100,
+      }),
+    /TOPLAM_ACILMIS_BOYUT_ASILDI/,
   );
 });

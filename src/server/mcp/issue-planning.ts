@@ -14,6 +14,7 @@ import {
   previewIssuePlanOptimization,
 } from '../issue-plan-optimizer-preview.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 type ProjectFile = NonNullable<ReturnType<ProjectRepository['getFile']>>;
@@ -341,7 +342,7 @@ async function handleInspectIssuePageOrder(
     nativePageNumbersVerified: false,
     items: items.slice(input.offset, end).map((row) => ({
       position: row.position,
-      untrustedFirstFramePage: row.firstFramePage?.slice(0, 64) ?? null,
+      untrustedFirstFramePage: row.firstFramePage ? sanitizeUntrustedLabel(row.firstFramePage, 64) : null,
       framePageCount: row.framePages.length,
       hasBylineCandidate: Boolean(row.bylineCandidate),
       warnings: row.warnings,
@@ -452,7 +453,7 @@ async function handleCompareLayoutReferences(
     items: rows.slice(input.offset, end).map(([reference, row]) => ({
       reference,
       kind: row.kind,
-      untrustedLabel: row.label.slice(0, 100),
+      untrustedLabel: sanitizeUntrustedLabel(row.label, 100),
       sourceNumbers: [...row.sources],
       observedVariants: row.variants.size,
       requiresReview: true,

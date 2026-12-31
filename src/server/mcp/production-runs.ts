@@ -4,6 +4,7 @@ import { IssueError, Window, windowOf } from '../production/issue.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { ProposalHash, ProposalId } from '@folioweave/contracts';
+import { RUN_STEPS } from '../production/neon106/run-storage.ts';
 import {
   listRuns,
   nextRunStep,
@@ -340,13 +341,13 @@ function registerRunAdvancementTools(
         'Continue a saved issue through paired editor decisions. Submit only explicitly permitted proposal types. Stop at any unknown outcome, changed version, unsupported content or missing choice. Does not start Adobe or approve publication.',
       annotations: proposalHints,
       inputSchema: RunSelection.extend({
-        expectedFirstDigest:ProposalHash.optional(),
+        expectedFirstDigest: ProposalHash.optional(),
         allowedStages: z
-          .array(z.enum(['create_issue', 'bind_stories', 'plan_images', 'compose_idml']))
+          .array(z.enum(RUN_STEPS))
           .min(1)
-          .max(4),
+          .max(RUN_STEPS.length),
         waitSeconds: z.number().int().min(0).max(40).default(0),
-        maxProposals: z.number().int().positive().max(4).default(1),
+        maxProposals: z.number().int().positive().max(RUN_STEPS.length).default(1),
       }),
     },
     async ({ allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection }, extra) => {

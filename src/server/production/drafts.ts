@@ -124,9 +124,9 @@ export const ImageBatch = LayoutSelection.extend({
         .strict(),
     )
     .min(1)
-    .max(40),
+    .max(500),
   minimumPpi: z.number().int().min(1).max(2400).default(240),
-  allowedFrames: z.array(ProposalHash).max(100).optional(),
+  allowedFrames: z.array(ProposalHash).max(1000).optional(),
   maximumEmptyPercent: z.number().min(0).max(100).default(30),
 });
 

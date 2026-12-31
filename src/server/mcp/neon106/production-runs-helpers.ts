@@ -2,12 +2,14 @@ import { z } from 'zod';
 import { IssueDraft, ProposalHash } from '@folioweave/contracts';
 import { sourceForPlan } from '../../agent-layout.ts';
 import { buildIssueDraft } from '../../agent-proposal-actions.ts';
-import { fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
+import { localDraftWriterRunning, fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
 import { IssueError } from '../../production/issue.ts';
-import { nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
+import { isNativeRunStep, type RunStep } from '../../production/neon106/run-storage.ts';
+import { advanceNativeStage, nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { bounded } from '../production-responses.ts';
 import type { registerAgentProposals } from '../agent-proposals.ts';
+import { isExplicitAutoLocalMode } from '../standalone-auto-writer.ts';
 
 export const ImportedIssueSchema = IssueDraft.omit({ manuscripts: true }).extend({
   importRequests: z.array(ProposalHash).min(1).max(10),
@@ -50,8 +52,8 @@ interface ControlledIssueLoopParams {
   read: () => Promise<ProjectRepository>;
   submit: ReturnType<typeof registerAgentProposals>;
   selection: z.infer<typeof RunSelection>;
-  expectedFirstDigest?:string;
-  allowedStages: ReadonlyArray<'create_issue' | 'bind_stories' | 'plan_images' | 'compose_idml'>;
+  expectedFirstDigest?: string;
+  allowedStages: ReadonlyArray<RunStep>;
   waitSeconds: number;
   maxProposals: number;
   signal: AbortSignal;
@@ -348,12 +350,62 @@ type LoopStepOutcome =
   | { kind: 'reply'; response: Awaited<ReturnType<ReturnType<typeof registerAgentProposals>>> }
   | { kind: 'continue'; step: RunStepResult };
 
+async function advanceNativeControlledStep(
+  params: ControlledIssueLoopParams,
+  view: Record<string, unknown>,
+  proposed: Set<string>,
+  end: number,
+): Promise<LoopStepOutcome> {
+  const stage = typeof view.stage === 'string' && isNativeRunStep(view.stage) ? view.stage : null;
+  const expectedDigest = typeof view.expectedDigest === 'string' ? view.expectedDigest : undefined;
+  if (!stage || !expectedDigest) return { kind: 'finish', view };
+  if (!proposed.size && params.expectedFirstDigest && expectedDigest !== params.expectedFirstDigest) {
+    return { kind: 'finish', view: { reason: 'step-changed', next: 'resume_issue_run' } };
+  }
+  const canSubmit = isProposalAllowedToSubmit({
+    actionKind: stage,
+    proposed,
+    maxProposals: params.maxProposals,
+    allowedStages: params.allowedStages,
+    waitSeconds: params.waitSeconds,
+    end,
+  });
+  if (!canSubmit) return { kind: 'finish', view };
+  try {
+    const advanced = await advanceNativeStage(params.root, await params.read(), params.selection, {
+      expectedDigest,
+      stage,
+    });
+    proposed.add(stage);
+    const next = await nextRunStep(params.root, await params.read(), params.selection);
+    if (params.maxProposals <= proposed.size || advanced.record.status === 'failed' || advanced.record.status === 'rolled-back') {
+      return { kind: 'finish', view: { stage, nativeRecord: advanced.record, nextStage: advanced.nextStage } };
+    }
+    return { kind: 'continue', step: next };
+  } catch (error) {
+    const code = error instanceof IssueError ? error.message : 'NATIVE_STAGE_UNAVAILABLE';
+    return {
+      kind: 'finish',
+      view: {
+        ...view,
+        stage,
+        reason: code === 'NATIVE_HOST_UNAVAILABLE' ? 'native-host-unavailable' : code,
+        next: 'get_native_bridge_status',
+      },
+    };
+  }
+}
+
 async function advanceAwaitingEditorStep(
   params: ControlledIssueLoopParams,
   step: RunStepResult,
-  end: number
+  proposed: Set<string>,
+  end: number,
 ): Promise<LoopStepOutcome> {
   const view = step.view as Record<string, unknown>;
+  if (view.readyForNativeStage === true && view.automaticLocal === true) {
+    return advanceNativeControlledStep(params, view, proposed, end);
+  }
   if (!canWaitForEditor(view, params.waitSeconds, end)) {
     return { kind: 'finish', view };
   }
@@ -419,6 +471,7 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
   const { root, read, selection, waitSeconds, signal } = params;
   const end = Date.now() + waitSeconds * 1000;
   const proposed = new Set<string>();
+  const automaticLocal = (await localDraftWriterRunning(root)) || isExplicitAutoLocalMode(process.env);
   const finish = (view: unknown) =>
     bounded({
       ...selection,
@@ -426,10 +479,11 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
       submitted: [...proposed],
       proposed: proposed.size,
       allowedStages: params.allowedStages,
-      remainingProposals: params.maxProposals-proposed.size,
+      remainingProposals: params.maxProposals - proposed.size,
       resumeSelection: selection,
       resume: 'resume_issue_run',
-      editorApprovalRequired: true,
+      automaticLocal,
+      editorApprovalRequired: !automaticLocal,
       publicationApproved: false,
     });
 
@@ -437,7 +491,7 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
   while (!signal.aborted) {
     const outcome = step.proposal
       ? await advanceProposalStep(params, { ...step, proposal: step.proposal }, proposed, end)
-      : await advanceAwaitingEditorStep(params, step, end);
+      : await advanceAwaitingEditorStep(params, step, proposed, end);
     if (outcome.kind === 'reply') return outcome.response;
     if (outcome.kind === 'finish') return finish(outcome.view);
     step = outcome.step;

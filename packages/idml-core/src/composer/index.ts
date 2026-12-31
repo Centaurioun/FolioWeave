@@ -103,3 +103,4 @@ export {
   type OverflowLayoutExpectedBinding,
   type ReconstructedOverflowBlock,
 } from './multi-frame.ts';
+export { stampNativeStoryAnchors } from './native-story-anchors.ts';

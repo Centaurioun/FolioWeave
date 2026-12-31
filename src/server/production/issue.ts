@@ -7,7 +7,9 @@ import {
   ProposalId,
   type ProposalAction,
 } from '@folioweave/contracts';
-import { fingerprint, pendingProposals, lifetime } from '../agent-proposal-store.ts';
+import { fingerprint, localDraftWriterRunning, pendingProposals, lifetime } from '../agent-proposal-store.ts';
+import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
+import { readNativeStageLedger } from './neon106/native-run-stages.ts';
 import { sourceForPlan, loadLayout } from '../agent-layout.ts';
 import { imagePlanState, imageTargets, plannedImageSource } from '../issue-image-plan.ts';
 import { reviewSectionPages } from '../section-page-review.ts';
@@ -28,6 +30,7 @@ export const Preparation = IssueKey.extend({
   policy: PagePolicy.optional(),
   references: TemplateComparison.shape.references.optional(),
   compositionId: ProposalId.optional(),
+  runRef: ProposalHash.optional(),
 });
 export type Settings = { root: string; inbox: boolean; proposals: boolean };
 export class IssueError extends Error {}
@@ -323,8 +326,20 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
   const selection = formatOutputSelection(plan, output);
   const next = pickNextBriefTool(decisions, Boolean(selection));
   const sourceDigest = fingerprint([plan, sourceIdentity, files.map((f) => [f.fileId, f.sha256, f.status])]);
+  const automaticLocal = (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode();
+  const nativeLedger = input.runRef && output?.derivativeSha256
+    ? await readNativeStageLedger(settings.root, { projectId: plan.projectId, runRef: input.runRef }, {
+        planId: plan.planId,
+        planVersion: plan.version,
+        compositionId: output.compositionId,
+        derivativeSha256: output.derivativeSha256,
+      }).catch(() => null)
+    : null;
+  const nativeLayoutVerified = Boolean(nativeLedger?.stages.native_proof_render?.status === 'completed');
   return {
-    ...key, sourceDigest, layout, selection, next, approval: 'paired-editor-only',
+    ...key, sourceDigest, layout, selection, next,
+    localMode: automaticLocal ? 'auto' : 'manual',
+    approval: automaticLocal ? 'automatic-local-coordinated' : 'paired-editor-only',
     counts: {
       articles: plan.articles.length, otherProjectManuscripts: unselected.length,
       plannedImages: plan.plannedImages?.length ?? 0, pending: requests.length, structuralOutputs: complete.length,
@@ -332,7 +347,18 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
     schedule: { complete: schedule.complete, scenario: policy.scenario, unplaced: schedule.unplaced, estimatedOnly: true },
     structural, ranking, decisions: windowOf(decisions, input, [sourceDigest, policy, selection, ranking?.snapshot]),
     decisionGroups: groupIssueDecisions(decisions, input.offset, 12),
+    ...(nativeLedger
+      ? {
+          nativeStages: Object.fromEntries(
+            Object.entries(nativeLedger.stages).map(([stage, rec]) => [stage, rec?.status ?? 'pending']),
+          ),
+        }
+      : {}),
     scope: 'source-identity-and-structural-records', textEquivalenceVerified: false,
-    nativeLayoutVerified: false, overset: 'not-measured', printReady: false, publicationApproved: false,
+    nativeLayoutVerified,
+    overset: nativeLedger?.stages.native_reflow
+      ? (nativeLedger.stages.native_reflow.oversetAfter ? 'overset-remaining' : 'measured-clear')
+      : 'not-measured',
+    printReady: false, publicationApproved: false,
   };
 }
