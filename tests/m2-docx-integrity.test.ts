@@ -7,6 +7,8 @@ import test from 'node:test';
 import JSZip from 'jszip';
 import {
   compileDocxFidelity,
+  isMetadataOnlySpacerBlock,
+  isMetadataOnlySpacerConstruct,
   parseDocxBuffer,
   reconcileDocxCompilation,
   projectAgentSafeReconciliationSummary,
@@ -291,8 +293,6 @@ test('M2: reconciles tables with header rows, merged cells, images with alt-text
     <w:p>
       <w:ins w:id="1" w:author="Editör"><w:r><w:t>Eklenen</w:t></w:r></w:ins>
       <w:del w:id="2" w:author="Editör"><w:r><w:delText>Silinen</w:delText></w:r></w:del>
-      <m:oMath><m:r><m:t>x+y</m:t></m:r></m:oMath>
-      <w:r><w:pict><w:txbxContent><w:p><w:r><w:t>Kutu içi</w:t></w:r></w:p></w:txbxContent></w:pict></w:r>
     </w:p>
     <w:tbl>
       <w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Başlık A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Başlık B</w:t></w:r></w:p></w:tc></w:tr>
@@ -327,7 +327,7 @@ test('M2: reconciles tables with header rows, merged cells, images with alt-text
 
   for (const expectedCategory of [
     'direction', 'complexScript', 'bookmarks', 'links', 'fields',
-    'images', 'revisions', 'equations', 'textBoxes', 'tables',
+    'images', 'revisions', 'tables',
     'headers', 'footers', 'comments',
   ] as const) {
     assert.ok(recon.reviewCategories.includes(expectedCategory), `Missing reviewCategory: ${expectedCategory}`);
@@ -342,7 +342,7 @@ test('M2: reconciles tables with header rows, merged cells, images with alt-text
   // Agent-safe projection never leaks private prose
   const safe = projectAgentSafeReconciliationSummary(recon);
   const safeJson = JSON.stringify(safe);
-  assert.doesNotMatch(safeJson, /Sağdan sola|Kutu içi|Yorum metni|Üstbilgi|Altbilgi/);
+  assert.doesNotMatch(safeJson, /Sağdan sola|Yorum metni|Üstbilgi|Altbilgi/);
 
   // Review bundle embeds reconciliation.json
   const repoRoot = await mkdtemp(path.join(os.tmpdir(), 'fw-m2-rev-'));
@@ -356,6 +356,20 @@ test('M2: reconciles tables with header rows, merged cells, images with alt-text
   const bundle = await buildWordReviewBundle(mat);
   const loadedZip = await JSZip.loadAsync(bundle.bytes);
   assert.ok(loadedZip.file('reconciliation.json'));
+
+  // Equations & textBoxes are surfaced and block delivery rather than silently passing
+  const eqBoxBytes = await buildDocx({
+    bodyXml: `
+      <w:p><m:oMath><m:r><m:t>x+y</m:t></m:r></m:oMath></w:p>
+      <w:p><w:r><w:pict><w:txbxContent><w:p><w:r><w:t>Kutu içi</w:t></w:r></w:p></w:txbxContent></w:pict></w:r></w:p>
+    `,
+  });
+  const eqBoxArticle = await parseDocxBuffer(eqBoxBytes, { articleId: 'eq-1', sourceFileId: 'f-eq', fileName: 'eq.docx' });
+  const eqBoxCompiled = await compileArticleForComposition({ article: eqBoxArticle, sourceDocxBytes: eqBoxBytes });
+  assert.equal(eqBoxCompiled.reconciliation.blockDelivery, true);
+  assert.ok(eqBoxCompiled.reconciliation.reviewCategories.includes('equations'));
+  assert.ok(eqBoxCompiled.reconciliation.reviewCategories.includes('textBoxes'));
+  assert.doesNotMatch(JSON.stringify(projectAgentSafeReconciliationSummary(eqBoxCompiled.reconciliation)), /Kutu içi|x\+y/);
 });
 
 test('M2: zero silent degradation — blocks if compiled output mutates or drops source prose', async () => {
@@ -440,4 +454,127 @@ test('M2: empty spacer paragraphs with tracked pPrChange, sectionLayout, and sta
   assert.ok(recon.reviewCategories.includes('sectionLayout'));
   assert.ok(recon.reviewCategories.includes('revisions'));
   assert.ok(recon.reviewCategories.includes('images'));
+});
+
+test('M2 regression: paragraph with prose + bookmark/image never bypasses text comparison on prose alteration', async () => {
+  const bytes = await buildDocx({
+    bodyXml: `
+      <w:p>
+        <w:bookmarkStart w:id="1" w:name="B1"/>
+        <w:r><w:t>Yer imli özgün metin.</w:t></w:r>
+        <w:bookmarkEnd w:id="1"/>
+      </w:p>
+      <w:p>
+        <w:r>
+          <w:drawing>
+            <wp:inline>
+              <wp:docPr id="2" name="Img2" descr="Açıklama"/>
+              <a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="rIdImg"/></pic:blipFill></pic:pic></a:graphicData></a:graphic>
+            </wp:inline>
+          </w:drawing>
+        </w:r>
+        <w:r><w:t>Görselli özgün metin.</w:t></w:r>
+      </w:p>
+    `,
+    relsXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/img.png"/>
+</Relationships>`,
+    media: { 'img.png': TINY_PNG },
+  });
+
+  const article = await parseDocxBuffer(bytes, { articleId: 'reg-1', sourceFileId: 'f-reg-1', fileName: 'reg1.docx' });
+  const compiled = await compileDocxFidelity(bytes, { articleId: 'reg-1', sourceFileId: 'f-reg-1' });
+  const coverage = await editorialCoverage(bytes, compiled.ir.blocks);
+
+  // Mutate segment text on both non-empty blocks; must fail reconciliation despite bookmark & image categories
+  const mutatedArticle = {
+    ...article,
+    segments: article.segments.map((seg, idx) => ({
+      ...seg,
+      text: idx === 0 ? 'Değişen yer imli metin.' : 'Değişen görselli metin.',
+    })),
+  };
+  const recon = reconcileDocxCompilation({
+    sourceSha256: article.sourceSha256,
+    article: mutatedArticle,
+    compilation: compiled,
+    coverage,
+  });
+
+  assert.equal(recon.unexplainedBlockCount, 2);
+  assert.equal(recon.blockDelivery, true);
+  assert.equal(recon.blocks[0]!.reconciliationStatus, 'unexplained');
+  assert.equal(recon.blocks[1]!.reconciliationStatus, 'unexplained');
+  assert.ok(recon.blocks[0]!.reviewCategories.includes('alignment'));
+  assert.ok(recon.blocks[1]!.reviewCategories.includes('alignment'));
+});
+
+test('M2 regression: compileArticleForComposition preserves body sourceBlockId and role across footnotes, endnotes, headers, and footers', async () => {
+  const bytes = await buildDocx({
+    bodyXml: `
+      <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Başlık</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Bu gövde paragrafında yazar imzası olmayan uzun bir metin ve dipnot yer alır</w:t><w:footnoteReference w:id="2"/></w:r></w:p>
+      <w:p><w:r><w:t>Sonraki gövde paragrafı ise sonnot bağlantısı taşır</w:t><w:endnoteReference w:id="3"/></w:r></w:p>
+    `,
+    footnotesXml: `
+      <w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:footnote w:id="2"><w:p><w:r><w:footnoteRef/><w:t>Dipnot içeriği</w:t></w:r></w:p></w:footnote>
+      </w:footnotes>
+    `,
+    endnotesXml: `
+      <w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:endnote w:id="3"><w:p><w:r><w:endnoteRef/><w:t>Sonnot içeriği</w:t></w:r></w:p></w:endnote>
+      </w:endnotes>
+    `,
+    headerXml: '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Üstbilgi metni</w:t></w:r></w:p></w:hdr>',
+    footerXml: '<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Altbilgi metni</w:t></w:r></w:p></w:ftr>',
+  });
+
+  const article = await parseDocxBuffer(bytes, { articleId: 'reg-2', sourceFileId: 'f-reg-2', fileName: 'reg2.docx' });
+  const compiled = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
+  const { blocks } = compiled.contract;
+
+  // Body segments in parseDocxBuffer: block-1 (headline), block-2 (body), block-3 (footnote), block-4 (body), block-5 (endnote)
+  const block1 = blocks.find((b) => b.sourceBlockId === 'block-1');
+  const block2 = blocks.find((b) => b.sourceBlockId === 'block-2');
+  const block3 = blocks.find((b) => b.sourceBlockId === 'block-3');
+  const block4 = blocks.find((b) => b.sourceBlockId === 'block-4');
+  const block5 = blocks.find((b) => b.sourceBlockId === 'block-5');
+
+  assert.equal(block1?.role, 'headline');
+  assert.equal(block1?.text, 'Başlık');
+  assert.equal(block2?.role, 'body');
+  assert.equal(block2?.text, 'Bu gövde paragrafında yazar imzası olmayan uzun bir metin ve dipnot yer alır');
+  assert.equal(block4?.role, 'body');
+  assert.equal(block4?.text, 'Sonraki gövde paragrafı ise sonnot bağlantısı taşır');
+  assert.equal(block3?.role, 'footnote');
+  assert.equal(block3?.text, 'Dipnot içeriği');
+  assert.equal(block5?.role, 'endnote');
+  assert.equal(block5?.text, 'Sonnot içeriği');
+
+  const headerFooterBlocks = blocks.filter((b) => b.text === 'Üstbilgi metni' || b.text === 'Altbilgi metni');
+  assert.equal(headerFooterBlocks.length, 2);
+  assert.ok(headerFooterBlocks.every((b) => b.role === 'unsupported' && b.sourceBlockId.startsWith('docx:block:')));
+  assert.equal(compiled.reconciliation.unexplainedBlockCount, 0);
+});
+
+test('M2 regression: empty run with explicit-off toggle (w:b w:val="0") is metadata spacer without paragraph_alignment', async () => {
+  assert.equal(isMetadataOnlySpacerConstruct('run-formatting-explicit-off-toggle:bold'), true);
+
+  const bytes = await buildDocx({
+    bodyXml: `
+      <w:p><w:r><w:rPr><w:b w:val="0"/></w:rPr></w:r></w:p>
+      <w:p><w:r><w:t>Asıl metin paragrafı.</w:t></w:r></w:p>
+    `,
+  });
+
+  const article = await parseDocxBuffer(bytes, { articleId: 'reg-3', sourceFileId: 'f-reg-3', fileName: 'reg3.docx' });
+  const compiled = await compileDocxFidelity(bytes, { articleId: 'reg-3', sourceFileId: 'f-reg-3' });
+  assert.equal(isMetadataOnlySpacerBlock(compiled.ir.blocks[0]!), true);
+
+  const readiness = await inspectInboxManuscript('f-reg-3', article.sourceSha256, article, bytes);
+  assert.ok(!readiness.issues.some((i) => i.code === 'paragraph_alignment'));
+  assert.deepEqual(readiness.issues.find((i) => i.code === 'blank_paragraph')?.firstSourcePositions, [1]);
+  assert.equal(readiness.reconciliation?.unexplainedBlockCount, 0);
 });

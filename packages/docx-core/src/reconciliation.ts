@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { StructuredArticle } from '../../contracts/src/index.ts';
+import { embeddedObjectLabel, unsupportedBlockLabel } from './r07/unsupported-accounting.ts';
 import type {
   DocxFidelityBlock,
   DocxFidelityCompilationResult,
@@ -302,10 +303,6 @@ function indexCoverageByPosition(coverage: CoverageReport): Map<number, Coverage
   return byPos;
 }
 
-const OBJECT_LABEL_EXPLAINERS: ReadonlySet<ReconciliationReviewCategory> = new Set([
-  'alternateContent', 'bookmarks', 'images', 'equations', 'unsupported',
-]);
-
 function formatPreparedTableAsSegmentText(table: DocxFidelityTableBlock['table']): string {
   return table.rows
     .map((row) =>
@@ -329,23 +326,39 @@ function formatPreparedTableAsSegmentText(table: DocxFidelityTableBlock['table']
     .join('\n');
 }
 
+function isAllowedEmptyObjectLabel(
+  block: DocxFidelityBlock,
+  segment: StructuredArticle['segments'][number],
+): boolean {
+  if (block.kind === 'paragraph' && block.media.length > 0 && segment.text === embeddedObjectLabel) {
+    return true;
+  }
+  const tag = segment.styleName;
+  return Boolean(
+    segment.role === 'unsupported' &&
+    segment.preservationStatus === 'unsupported' &&
+    tag &&
+    segment.text === unsupportedBlockLabel(tag),
+  );
+}
+
 function matchesSegmentOrLabel(params: {
   block: DocxFidelityBlock;
   isBodyDoc: boolean;
   isSpacer: boolean;
   blockText: string;
-  segmentText: string | undefined;
-  categories: readonly ReconciliationReviewCategory[];
+  segment: StructuredArticle['segments'][number] | undefined;
 }): boolean {
-  const { block, isBodyDoc, isSpacer, blockText, segmentText, categories } = params;
+  const { block, isBodyDoc, isSpacer, blockText, segment } = params;
   if (!isBodyDoc || isSpacer) return true;
-  if (segmentText === undefined) return false;
-  if (segmentText === blockText) return true;
+  if (!segment) return false;
+  if (segment.text === blockText) return true;
   if (block.kind === 'table') {
     const formattedTable = formatPreparedTableAsSegmentText(block.table) || '[Boş Tablo]';
-    if (formattedTable === segmentText) return true;
+    if (formattedTable === segment.text) return true;
   }
-  return categories.some((category) => OBJECT_LABEL_EXPLAINERS.has(category));
+  if (blockText !== '') return false;
+  return isAllowedEmptyObjectLabel(block, segment);
 }
 
 function resolveBlockReconciliationStatus(params: {
@@ -407,8 +420,7 @@ function processReconciledBlock(
     isBodyDoc,
     isSpacer,
     blockText: block.text,
-    segmentText: segment?.text,
-    categories,
+    segment,
   });
   const compiledChecked = Boolean(ctx.compiledParagraphs && isBodyDoc && !isSpacer);
   const compiledOutputMatched = compiledChecked ? checkCompiledParagraphMatch(block, compiled) : false;

@@ -105,6 +105,68 @@ export function hasCompiledBlockContent(block: DocxFidelityBlock): boolean {
   );
 }
 
+function buildContractBlocks(
+  article: StructuredArticle,
+  compilation: DocxFidelityCompilationResult,
+  projectedIrBlocks: readonly DocxFidelityBlock[],
+): CompiledManuscriptBlock[] {
+  const bodySegments = article.segments.filter((s) => s.role !== 'footnote' && s.role !== 'endnote');
+  const noteSegments = article.segments.filter(
+    (s): s is StructuredArticle['segments'][number] & { role: 'footnote' | 'endnote' } =>
+      s.role === 'footnote' || s.role === 'endnote',
+  );
+  const noteDefsByKey = new Map(
+    compilation.ir.notes.definitions.map((d) => [`${d.kind}:${d.id}`, d] as const),
+  );
+  let bodySegmentCursor = 0;
+
+  const blocks: CompiledManuscriptBlock[] = projectedIrBlocks.map((block, index) => {
+    const isBodyDoc = block.sourcePart === 'word/document.xml';
+    const segment = isBodyDoc ? bodySegments[bodySegmentCursor++] : undefined;
+    const fallbackRole = !isBodyDoc
+      ? 'unsupported'
+      : block.kind === 'table'
+        ? 'table'
+        : block.kind === 'unsupported'
+          ? 'unsupported'
+          : 'body';
+    const role = segment?.role ?? fallbackRole;
+    const sourceBlockId = segment?.sourceBlockId ?? block.id;
+    return {
+      sourceBlockId,
+      orderIndex: index,
+      kind: block.kind,
+      role,
+      text: block.text,
+      codePointCount: Array.from(block.text).length,
+      classification: block.classification,
+      runs:
+        block.kind === 'paragraph'
+          ? block.runs.map(({ formattingHints: _hints, ...contractRun }) => contractRun)
+          : [],
+      unsupportedConstructs: [...block.unsupportedConstructs],
+    };
+  });
+
+  for (const noteSeg of noteSegments) {
+    const noteId = noteSeg.footnoteId ?? noteSeg.endnoteId ?? '';
+    const noteDef = noteId ? noteDefsByKey.get(`${noteSeg.role}:${noteId}`) : undefined;
+    const text = noteDef?.text ?? noteSeg.text;
+    blocks.push({
+      sourceBlockId: noteSeg.sourceBlockId,
+      orderIndex: blocks.length,
+      kind: noteSeg.preservationStatus === 'unsupported' ? 'unsupported' : 'paragraph',
+      role: noteSeg.role,
+      text,
+      codePointCount: Array.from(text).length,
+      classification: noteSeg.preservationStatus === 'unsupported' ? 'unsupported' : 'review-required',
+      runs: [],
+      unsupportedConstructs: [...noteSeg.unsupportedFormattingFlags],
+    });
+  }
+  return blocks;
+}
+
 /**
  * Compile a DOCX manuscript buffer into the authoritative versioned
  * CompiledManuscriptCompositionContract and canonical DocxLossAccountingReport digest.
@@ -135,25 +197,7 @@ export async function compileArticleForComposition(input: {
     const empty = compilation.ir.blocks.every((b) => b.kind === 'paragraph' && b.text === '' && !b.runs.length);
     throw new CompositionRefusalError(empty ? 'EMPTY_MANUSCRIPT' : 'WORD_EDITORIAL_REVIEW_REQUIRED');
   }
-  const blocks: CompiledManuscriptBlock[] = projectedIrBlocks.map((block, index) => {
-    const segment = article.segments[index];
-    const role = segment?.role ?? (block.kind === 'table' ? 'table' : block.kind === 'unsupported' ? 'unsupported' : 'body');
-    const sourceBlockId = segment?.sourceBlockId ?? block.id;
-    return {
-      sourceBlockId,
-      orderIndex: index,
-      kind: block.kind,
-      role,
-      text: block.text,
-      codePointCount: Array.from(block.text).length,
-      classification: block.classification,
-      runs:
-        block.kind === 'paragraph'
-          ? block.runs.map(({ formattingHints: _hints, ...contractRun }) => contractRun)
-          : [],
-      unsupportedConstructs: [...block.unsupportedConstructs],
-    };
-  });
+  const blocks = buildContractBlocks(article, compilation, projectedIrBlocks);
 
   const contract = CompiledManuscriptCompositionContractSchema.parse({
     schemaVersion: SCHEMA_VERSION,

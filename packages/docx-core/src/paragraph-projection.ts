@@ -50,6 +50,7 @@ export interface SpacerCandidateBlock {
 const METADATA_ONLY_CONSTRUCT_PREFIXES = [
   'paragraph-property:',
   'run-property:',
+  'run-formatting-explicit-off-toggle:',
 ] as const;
 
 const METADATA_ONLY_EXACT_CONSTRUCTS = new Set([
