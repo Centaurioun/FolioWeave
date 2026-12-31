@@ -1,10 +1,8 @@
-import {
-  cleanupOfflineEligibleDerivatives,
-  quarantineOrphanArtifacts,
-} from '../src/server/local-artifact-remediate.ts';
+import { cleanupOfflineEligibleDerivatives } from '../src/server/local-artifact-remediate.ts';
+import { quarantineOrphanArtifacts } from '../src/server/r03/artifact-quarantine.ts';
 
 const USAGE =
-  'Usage: tsx tools/local-artifact-remediate.ts quarantine-orphans <data-root> <new-quarantine-dir> | cleanup-derivatives <data-root>';
+  'Usage: tsx tools/local-artifact-remediate.ts quarantine-orphans <absolute-data-root> <new-quarantine-dir> | cleanup-derivatives <data-root>';
 
 async function main(): Promise<void> {
   const [operation, dataRoot, destination, ...extra] = process.argv.slice(2);
