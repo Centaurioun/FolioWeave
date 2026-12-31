@@ -1,3 +1,8 @@
+import { inspectAuthorityStorage } from '../execution-authority-files.ts';
+import { join } from 'node:path';
+import { nativeProofDependencies } from '../../../packages/native-bridge/src/pdf-proof-service.ts';
+import { FolioInput, printedFolios } from '../production/printed-folios.ts';
+import { overflowReview } from '../production/overflow-review.ts';
 import { TailPages, tailPages } from '../production/tail-pages.ts';
 import { retouchedLayout } from '../production/retouched-layout.ts';
 import { RunSelection } from '../production/run.ts';
@@ -50,13 +55,14 @@ type ProposalSubmitter = ReturnType<typeof registerAgentProposals>;
 const TAIL_PAGES_PREVIEW_SCHEMA = TailPages.omit({ approvedDigest: true }).strict();
 const PLAN_ISSUE_PAGES_SCHEMA = IssueKey.extend({ ...Window, policy: PagePolicy });
 const LAYOUT_WINDOW_SCHEMA = LayoutSelection.extend(Window);
-const COMPARE_NATIVE_PAGES_SCHEMA = ProofSelection.extend({ ...Window, policy: PagePolicy });
+const COMPARE_NATIVE_PAGES_SCHEMA = ProofSelection.extend({ ...Window, policy: PagePolicy, folios: FolioInput.optional() });
 const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
   page: z.number().int().positive().max(10000),
 });
 
 async function handleProductionDoctor(read: RepoReader, settings: Settings) {
   const repo = await read().catch(() => null);
+  const authorityStorage = inspectAuthorityStorage(join(settings.root,'execution-authority-v1'));
   const next = !repo
     ? 'open-local-workspace'
     : !settings.inbox
@@ -71,6 +77,12 @@ async function handleProductionDoctor(read: RepoReader, settings: Settings) {
     inbox: settings.inbox,
     proposals: settings.proposals,
     nativeDispatch: 'paired-editor-only',
+    nativePrerequisites: {
+      defaultAuthorityStorage: authorityStorage,
+      storageCheck: 'metadata-only',
+      proofTools: await nativeProofDependencies(),
+      authorizationVerified: false,
+    },
     proofAccess: 'temporary-editor-grant',
     inDesignAvailability: 'not-probed',
     next,
@@ -146,6 +158,11 @@ async function handleCompareNativePages(
   const evidence = await proof(input, 'pagination');
   const plan = issue(await read(), input);
   const { rows, summary } = measuredPagePlan(plan, input.policy, evidence.data);
+  if (input.folios) {
+    const report = printedFolios(evidence.data, input.folios);
+    return bounded({ pdfSha256: input.folios.pdfSha256, scope: 'caller-supplied-editor-observations',
+      printReady: false, ...report.summary, ...windowOf([...report.findings], input, [plan, summary, input.folios]) });
+  }
   return bounded({ ...summary, ...windowOf(rows, input, [plan, input.policy, summary]) });
 }
 
@@ -496,7 +513,7 @@ function registerProofComparisonTools(
     'compare_native_pages',
     {
       description:
-        'Compare actual composition pages to the reviewed policy. Report physical article starts for contents review, reservation collisions, fixed sections and differences from estimates. Printed folios are not inferred.',
+        'Compare actual composition pages to the reviewed policy. Report physical article starts for contents review, reservation collisions, fixed sections and differences from estimates. Optional folios returns findings instead. Supply only explicit editor observations bound to this PDF digest, null for observed blank, omit unobserved pages. Printed folios are not inferred.',
       annotations: readHints,
       inputSchema: COMPARE_NATIVE_PAGES_SCHEMA,
     },
@@ -517,7 +534,7 @@ function registerProofReviewAndSpreadTools(server: McpServer, proof: ProofReques
     'review_native_proof',
     {
       description:
-        'Prioritize measured frame and graphic findings from the reopened issue. PPI is a review preference. Pages are one-based. Single-line frames require visual judgment.',
+        'Prioritize measured frame and graphic findings from the reopened issue. Page one of findings includes PDF font embedding counts when available. Counts do not verify glyphs or licenses. PPI is a review preference. Pages are one-based. Single-line frames require visual judgment.',
       annotations: readHints,
       inputSchema: ProofSelection.extend({
         offset: Window.offset,
@@ -626,6 +643,25 @@ export function registerProduction(
   registerScheduleTools(server, read, settings);
   registerRevisionPreviewTools(server, read);
   const proof = createProofRequester(read, settings);
+  server.registerTool('review_measured_overflow',{
+    description:'Read overset positions under a temporary monitor grant. Preview a bounded last-story continuation only when eligible. Reconcile unknown jobs before any new action. Never dispatches or approves.',
+    annotations:readHints,
+    inputSchema:ProofSelection.extend({policy:PagePolicy,count:TailPages.shape.count.default(1)}),
+  },async ({policy,count,...selection})=>{
+    try {
+      const status=await proof(selection,'status');
+      const repo=await read();
+      const plan=issue(repo,selection);
+      const review=overflowReview(status.data,plan.articles.map(a=>a.position),policy,count);
+      if (!review.candidatePages) return bounded({...review,next:'editor-review'});
+      const {grant,...identity}=selection;
+      const tail=await tailPages(settings.root,repo,{...identity,count});
+      if (tail.kind!=='preview' || tail.position!==review.affected[0]) throw new IssueError('OVERSET_SCOPE_CHANGED');
+      const blocked=policy.reservedPages.some(page=>page>tail.currentPages && page<=tail.newPages);
+      if (blocked) return bounded({...review,candidatePages:0,next:'editor-review',reason:'RESERVED_PAGE'});
+      return bounded({...review,tail,next:review.requiresReconciliation?'reconcile-in-editor':'paired-editor-tail-review'});
+    } catch(e) {return failure(e);}
+  });
   registerProofSummaryTools(server, proof);
   registerProofComparisonTools(server, read, settings, proof, submit);
   registerProofReviewAndSpreadTools(server, proof);

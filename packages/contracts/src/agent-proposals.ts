@@ -16,6 +16,7 @@ export const InboxSelection = z.object({
   projectId: ProposalId,
   files: z.array(z.object({
     reference: ProposalHash, sha256: ProposalHash, name: label.max(120),
+    folders: z.array(label.max(255)).min(1).max(7).optional(),
     sizeBytes: z.number().int().positive().max(25 * 1024 * 1024),
   }).strict()).min(1).max(40),
 }).strict();
