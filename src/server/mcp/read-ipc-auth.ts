@@ -1,80 +1,30 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { link, lstat, realpath, unlink } from 'node:fs/promises';
-import { createConnection, createServer, type Socket } from 'node:net';
+import { randomBytes } from 'node:crypto';
+import { link, lstat, unlink } from 'node:fs/promises';
+import { createServer, type Socket } from 'node:net';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { z } from 'zod';
-import { ReadBindingSchema, ReadId } from './read-contract.ts';
+import { ReadBindingSchema } from './read-contract.ts';
 import {
-  READ_IPC_VERSION, READ_IPC_HANDSHAKE_MS, READ_IPC_MAX_CONNECTIONS,
-  ReadIpcClientConfigSchema, ReadIpcSecret,
-  type ReadIpcClientConfig, type ReadIpcFrameChannel, type ReadIpcHostOptions,
+  READ_IPC_HANDSHAKE_MS,
+  READ_IPC_MAX_CONNECTIONS,
+  type ReadIpcHostOptions,
 } from './read-ipc-contract.ts';
+import {
+  assertPrivateReadIpcDirectory as privateDirectory,
+  computeReadIpcProof as proof,
+  connectReadIpc,
+  equalReadIpcProof as equal,
+  failReadIpcAuth as fail,
+  ReadIpcHelloSchema as Hello,
+  ReadIpcProofSchema as Proof,
+  ReadIpcTokenSchema as Token,
+  withReadIpcDeadline as deadline,
+} from './read-ipc-client.ts';
 import { createReadIpcFrameChannel, createReadIpcRpcTransport } from './read-ipc-frames.ts';
 import { createReadOnlyMcpHostSession } from './read-host.ts';
 import { createReadSourceWorkGroup } from './read-service.ts';
 
-const Token = z.string().regex(/^[A-Za-z0-9_-]{43}$/).refine(s =>
-  Buffer.from(s, 'base64url').length === 32 && Buffer.from(s, 'base64url').toString('base64url') === s);
-const Hello = z.object({ type: z.literal('hello'), version: z.literal(READ_IPC_VERSION),
-  binding: ReadBindingSchema, sessionId: ReadId, clientNonce: Token }).strict();
-const Challenge = z.object({ type: z.literal('challenge'), serverNonce: Token, proof: Token }).strict();
-const Proof = z.object({ type: z.literal('proof'), proof: Token }).strict();
-const Ready = z.object({ type: z.literal('ready'), proof: Token }).strict();
-
-function fail(): never { throw new Error('Read IPC authentication failed'); }
-function proof(secret: string, role: 'server' | 'client' | 'ready',
-  binding: z.infer<typeof ReadBindingSchema>, sessionId: string, clientNonce: string, serverNonce: string) {
-  return createHmac('sha256', Buffer.from(secret, 'base64url'))
-    .update(JSON.stringify(['fw-read-ipc-v1', role, binding, sessionId, clientNonce, serverNonce])).digest('base64url');
-}
-function equal(a: string, b: string) {
-  const x = Buffer.from(a, 'base64url'), y = Buffer.from(b, 'base64url');
-  return x.length === 32 && y.length === 32 && timingSafeEqual(x, y);
-}
-
-async function privateDirectory(socketPath: string) {
-  if (typeof process.getuid !== 'function' || !path.isAbsolute(socketPath) ||
-      path.normalize(socketPath) !== socketPath || socketPath.includes('\0') ||
-      Buffer.byteLength(socketPath) > 100) fail();
-  const dir = path.dirname(socketPath);
-  if (await realpath(dir) !== dir) fail();
-  const st = await lstat(dir);
-  if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o077) !== 0) fail();
-}
-
-async function deadline<T>(socket: Socket, work: () => Promise<T>): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => { socket.destroy(); reject(new Error('Read IPC handshake timed out')); }, READ_IPC_HANDSHAKE_MS);
-  });
-  try { return await Promise.race([work(), timeout]); }
-  finally { if (timer) clearTimeout(timer); }
-}
-
-export async function connectReadIpc(input: ReadIpcClientConfig): Promise<ReadIpcFrameChannel> {
-  const config = ReadIpcClientConfigSchema.parse(input);
-  ReadIpcSecret.parse(config.secret);
-  await privateDirectory(config.socketPath);
-  const socket = createConnection(config.socketPath);
-  // Keep socket errors contained even during the connection and handshake.
-  socket.on('error', () => {});
-  const channel = createReadIpcFrameChannel(socket);
-  try {
-    await deadline(socket, async () => {
-      const clientNonce = randomBytes(32).toString('base64url');
-      await channel.send({ type: 'hello', version: READ_IPC_VERSION, binding: config.binding,
-        sessionId: config.sessionId, clientNonce });
-      const challenge = Challenge.parse(await channel.receive());
-      const args = [config.binding, config.sessionId, clientNonce, challenge.serverNonce] as const;
-      if (!equal(challenge.proof, proof(config.secret, 'server', ...args))) fail();
-      await channel.send({ type: 'proof', proof: proof(config.secret, 'client', ...args) });
-      const ready = Ready.parse(await channel.receive());
-      if (!equal(ready.proof, proof(config.secret, 'ready', ...args))) fail();
-    });
-    return channel;
-  } catch { channel.close(); socket.destroy(); return fail(); }
-}
+export { connectReadIpc };
 
 export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ close(): Promise<void> }> {
   const binding = ReadBindingSchema.parse(options.binding);

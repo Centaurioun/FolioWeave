@@ -123,8 +123,8 @@ test('startStdioMcpServer and tools/folioweave.ts connect through listenReadIpc 
   );
 });
 
-test('all 19 proposal and recipe tools fail closed when host lacks proposal capability or agentProposalsEnabled is false', async (t) => {
-  assert.equal(PROPOSAL_WRITE_TOOLS.size, 19);
+test('all 20 proposal and recipe tools fail closed when host lacks proposal capability or agentProposalsEnabled is false', async (t) => {
+  assert.equal(PROPOSAL_WRITE_TOOLS.size, 20);
 
   const dataDir = makePrivateDir(t, 'fw-ipc-prop-gate-');
   const inboxDir = makePrivateDir(t, 'fw-ipc-inbox-');
@@ -224,7 +224,7 @@ test('assertWritableOwnedDirectory rejects 0o750, 0o755, and 0o707 directory mod
     });
     assert.throws(
       () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dir } }),
-      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_PERMISSIONS_UNSAFE',
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
     );
   }
 });

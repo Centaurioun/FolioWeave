@@ -70,6 +70,8 @@ export const PROPOSAL_WRITE_TOOLS: ReadonlySet<string> = new Set([
   'propose_image_plan',
   // src/server/mcp/inbox.ts (1)
   'propose_inbox_import',
+  // src/server/mcp/neon106/native-stage-tools.ts (1)
+  'advance_native_stage',
 ]);
 export const ReadRequestSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('system_status') }).strict(),

@@ -96,7 +96,7 @@ test('oversized and invalid repository output records fail closed with structure
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   const badList = await client.callTool({ name: 'list_projects', arguments: {} });
   assert.equal(badList.isError, true);
-  assert.deepEqual(JSON.parse((badList.content as Array<{ text: string }>)[0].text), { error: 'INVALID_PROJECTION' });
+  assert.equal((badList.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
 
   // Byte cap enforcement on list_projects (> 32,768 bytes with <= 100 projects)
   repo.listProjects = (() =>
@@ -110,9 +110,7 @@ test('oversized and invalid repository output records fail closed with structure
   ) as typeof repo.listProjects;
   const oversizedList = await client.callTool({ name: 'list_projects', arguments: {} });
   assert.equal(oversizedList.isError, true);
-  const oversizedListPayload = JSON.parse((oversizedList.content as Array<{ text: string }>)[0].text) as { error: string; maxBytes: number };
-  assert.equal(oversizedListPayload.error, 'RESULT_TOO_LARGE');
-  assert.equal(oversizedListPayload.maxBytes, 32_768);
+  assert.equal((oversizedList.content as Array<{ text: string }>)[0].text, 'RESULT_TOO_LARGE');
 
   repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
@@ -121,9 +119,9 @@ test('oversized and invalid repository output records fail closed with structure
   repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
   const badOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
   assert.equal(badOverview.isError, true);
-  assert.deepEqual(JSON.parse((badOverview.content as Array<{ text: string }>)[0].text), { error: 'INVALID_PROJECTION' });
+  assert.equal((badOverview.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
 
-  // Byte cap enforcement on get_project_overview (> 32,768 bytes within array limits)
+  // Byte cap enforcement on get_project_overview (> maxOverviewBytes within array limits)
   const validLongPlan = {
     ...base.issuePlans[0]!,
     issueTitle: 'I'.repeat(500),
@@ -136,9 +134,7 @@ test('oversized and invalid repository output records fail closed with structure
   })) as typeof repo.getProjectOverview;
   const oversizedOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
   assert.equal(oversizedOverview.isError, true);
-  const oversizedOverviewPayload = JSON.parse((oversizedOverview.content as Array<{ text: string }>)[0].text) as { error: string; maxBytes: number };
-  assert.equal(oversizedOverviewPayload.error, 'RESULT_TOO_LARGE');
-  assert.equal(oversizedOverviewPayload.maxBytes, 32_768);
+  assert.equal((oversizedOverview.content as Array<{ text: string }>)[0].text, 'RESULT_TOO_LARGE');
 
   repo.listProjects = original;
   repo.getProjectOverview = originalOverview;

@@ -157,6 +157,23 @@ function selectSessionGrant(descriptor: HostMcpSessionDescriptor, wantsProposals
   });
 }
 
+export function isExplicitAutoLocalMode(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+): boolean {
+  const pairingSecret = typeof env.FOLIOWEAVE_LOCAL_PAIRING_SECRET === 'string'
+    ? env.FOLIOWEAVE_LOCAL_PAIRING_SECRET.trim()
+    : '';
+  if (pairingSecret.length > 0) return false;
+  const rawMode = typeof env.FOLIOWEAVE_LOCAL_MODE === 'string' ? env.FOLIOWEAVE_LOCAL_MODE.trim().toLowerCase() : '';
+  return rawMode === 'auto';
+}
+
+function wantsProposalSession(env: NodeJS.ProcessEnv | Record<string, string | undefined>): boolean {
+  if (env.FOLIOWEAVE_AGENT_PROPOSALS === '1') return true;
+  if (env.FOLIOWEAVE_AGENT_PROPOSALS !== undefined) return false;
+  return isExplicitAutoLocalMode(env);
+}
+
 export function loadHostMcpClientConfig(options: {
   canonicalDataDir: string;
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
@@ -169,5 +186,5 @@ export function loadHostMcpClientConfig(options: {
   const sessionPath = path.join(options.canonicalDataDir, MCP_SESSION_FILE_NAME);
   const descriptor = readHostSessionDescriptor(sessionPath);
   assertSocketReady(descriptor.socketPath, env.FOLIOWEAVE_MCP_SOCKET_PATH);
-  return selectSessionGrant(descriptor, env.FOLIOWEAVE_AGENT_PROPOSALS === '1');
+  return selectSessionGrant(descriptor, wantsProposalSession(env));
 }

@@ -3,10 +3,17 @@ import { z } from 'zod';
 import { UploadedFileProofKindSchema } from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { READ_MAX_BYTES } from './read-contract.ts';
+import { stripControlAndBidiChars } from './untrusted-label.ts';
 
 const ProjectId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
 export const MCP_MAX_RESPONSE_BYTES = READ_MAX_BYTES;
-export const MCP_OUTPUT_LIMITS = Object.freeze({ projects: 100, filesPerProject: 75, plansPerProject: 30 });
+export const MCP_OUTPUT_LIMITS = Object.freeze({
+  projects: 100,
+  filesPerProject: 200,
+  plansPerProject: 100,
+  maxListBytes: READ_MAX_BYTES,
+  maxOverviewBytes: READ_MAX_BYTES * 3,
+});
 const BoundedId = z.string().min(1).max(128);
 const ShortText = z.string().min(1).max(256);
 const LongText = z.string().min(1).max(512);
@@ -21,20 +28,14 @@ const OverviewOutput = z.object({
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
 
-function boundedValidatedReply<T>(schema: z.ZodType<T>, value: unknown) {
+export function boundedProjectionReply(schema: z.ZodTypeAny, value: unknown, maxBytes: number) {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
-    return {
-      isError: true as const,
-      content: [{ type: 'text' as const, text: JSON.stringify({ error: 'INVALID_PROJECTION' }) }],
-    };
+    return { isError: true, content: [{ type: 'text' as const, text: 'INVALID_PROJECTION' }] };
   }
   const text = JSON.stringify(parsed.data);
-  if (Buffer.byteLength(text, 'utf8') > MCP_MAX_RESPONSE_BYTES) {
-    return {
-      isError: true as const,
-      content: [{ type: 'text' as const, text: JSON.stringify({ error: 'RESULT_TOO_LARGE', maxBytes: MCP_MAX_RESPONSE_BYTES }) }],
-    };
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { isError: true, content: [{ type: 'text' as const, text: 'RESULT_TOO_LARGE' }] };
   }
   return { content: [{ type: 'text' as const, text }] };
 }
@@ -54,9 +55,13 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
     const records = current.listProjects();
     if (records.length > MCP_OUTPUT_LIMITS.projects) return { isError: true, content: [{ type: 'text', text: `Project result exceeds limit (${MCP_OUTPUT_LIMITS.projects})` }] };
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
-      projectId, name, publicationTitle, createdAt, isSampleData,
+      projectId,
+      name: stripControlAndBidiChars(name),
+      publicationTitle: stripControlAndBidiChars(publicationTitle),
+      createdAt,
+      isSampleData,
     }));
-    return boundedValidatedReply(ProjectListOutput, projects);
+    return boundedProjectionReply(ProjectListOutput, projects, MCP_OUTPUT_LIMITS.maxListBytes);
   });
 
   server.registerTool('get_project_overview', {
@@ -73,16 +78,30 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
       return { isError: true, content: [{ type: 'text', text: `Project overview exceeds result limits (files ${MCP_OUTPUT_LIMITS.filesPerProject}, plans ${MCP_OUTPUT_LIMITS.plansPerProject})` }] };
     }
     const result = {
-      project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({ projectId, name, publicationTitle, createdAt, isSampleData }))(overview.project),
+      project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
+        projectId,
+        name: stripControlAndBidiChars(name),
+        publicationTitle: stripControlAndBidiChars(publicationTitle),
+        createdAt,
+        isSampleData,
+      }))(overview.project),
       files: overview.files.map(({ fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData }) => ({
         fileId, projectId: owner, kind, sizeBytes, sha256, status, proofKind, isSampleData,
       })),
       issuePlans: overview.issuePlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
-        planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData,
+        planId,
+        projectId: owner,
+        issueTitle: stripControlAndBidiChars(issueTitle),
+        issueNumber: stripControlAndBidiChars(issueNumber),
+        version,
+        status,
+        targetPageBudget,
+        nativeLayoutVerified,
+        isSampleData,
       })),
       counts: overview.counts,
     };
-    return boundedValidatedReply(OverviewOutput, result);
+    return boundedProjectionReply(OverviewOutput, result, MCP_OUTPUT_LIMITS.maxOverviewBytes);
   });
   return server;
 }

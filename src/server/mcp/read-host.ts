@@ -56,9 +56,11 @@ export interface ContainedMcpHostSessionOptions {
   credential: string;
   binding: ReadBinding;
   repository: ProjectRepository;
+  readRepository?: () => Promise<ProjectRepository>;
   dataRoot: string;
   agentProposalsEnabled: boolean | (() => boolean);
   inboxDir?: string;
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
   transport: Transport;
 }
 
@@ -97,7 +99,7 @@ export async function createContainedMcpHostSession(
     if (!live || !isDeepStrictEqual(live.binding, options.binding)) {
       throw new Error('UNAUTHENTICATED');
     }
-    return options.repository;
+    return options.readRepository ? await options.readRepository() : options.repository;
   };
 
   const server = initialScopes.has('core_read')
@@ -161,7 +163,7 @@ export async function createContainedMcpHostSession(
   runSuite('editorial_diagnostics_read', () => registerEditorialDiagnostics(gatedServer, readRepo));
 
   const submit = proposalsActive
-    ? runSuite('agent_proposals_read', () => registerAgentProposals(gatedServer, options.dataRoot, readRepo))
+    ? runSuite('agent_proposals_read', () => registerAgentProposals(gatedServer, options.dataRoot, readRepo, options.env))
     : undefined;
   if (submit) {
     runSuite('style_history_read', () => registerStyleHistory(gatedServer, readRepo, options.dataRoot));

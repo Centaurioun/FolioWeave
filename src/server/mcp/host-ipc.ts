@@ -25,8 +25,10 @@ const DEFAULT_HOST_SESSION_TTL_MS = 86_400_000;
 export interface StartHostMcpIpcOptions {
   dataRoot: string;
   repository: ProjectRepository;
+  readRepository?: () => Promise<ProjectRepository>;
   agentProposalsEnabled: boolean | (() => boolean);
   inboxDir?: string;
+  env?: NodeJS.ProcessEnv | Record<string, string | undefined>;
   socketPath?: string;
   runtimeVersion?: string;
   ttlMs?: number;
@@ -230,8 +232,8 @@ export async function startHostMcpIpc(options: StartHostMcpIpcOptions): Promise<
     createSession: ({ authority: sessionAuthority, credential, binding: sessionBinding, transport }) =>
       createContainedMcpHostSession({
         authority: sessionAuthority, credential, binding: sessionBinding,
-        repository: options.repository, dataRoot: canonicalDataRoot,
-        agentProposalsEnabled: isProposalsEnabled, inboxDir: options.inboxDir, transport,
+        repository: options.repository, readRepository: options.readRepository, dataRoot: canonicalDataRoot,
+        agentProposalsEnabled: isProposalsEnabled, inboxDir: options.inboxDir, env: options.env, transport,
       }),
   });
 

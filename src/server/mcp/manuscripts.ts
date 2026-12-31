@@ -9,6 +9,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { ProjectRepository } from '../repository.ts';
 import { inspectProjectManuscript } from '../manuscript-readiness.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 const identifier = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -69,7 +70,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
   }, async options => {
     try {
       const rows = (await read()).listProjects().map(p => ({
-        projectId: identifier.parse(p.projectId), untrustedLabel: p.name.slice(0, 80), sample: p.isSampleData,
+        projectId: identifier.parse(p.projectId), untrustedLabel: sanitizeUntrustedLabel(p.name, 80), sample: p.isSampleData,
       }));
       const result = slicePage(rows, 'projects', options);
       return result ? reply(result) : reply('RESTART_PAGINATION', true);
@@ -86,7 +87,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
       if (!project) return reply('PROJECT_NOT_FOUND', true);
       const rows = project.files.filter(f => f.kind === 'docx').map(f => ({
         fileId: identifier.parse(f.fileId), sourceSha256: digest.parse(f.sha256), importStatus: f.status,
-        untrustedLabel: f.sanitizedName.slice(0, 80), sample: f.isSampleData,
+        untrustedLabel: sanitizeUntrustedLabel(f.sanitizedName, 80), sample: f.isSampleData,
       }));
       const result = slicePage(rows, options.projectId, options);
       return result ? reply(result) : reply('RESTART_PAGINATION', true);
@@ -121,7 +122,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
         planId: SafeIssuePlanIdSchema.parse(plan.planId), version: plan.version, status: plan.status,
         parentPlanId: plan.derivedFrom?.planId, parentVersion: plan.derivedFrom?.version,
         draftPurpose: plan.derivedFrom?.purpose, replacements: plan.derivedFrom?.changes.length,
-        untrustedTitle: plan.issueTitle.slice(0, 80), articleCount: plan.articles.length,
+        untrustedTitle: sanitizeUntrustedLabel(plan.issueTitle, 80), articleCount: plan.articles.length,
         targetPageBudget: plan.targetPageBudget, sample: plan.isSampleData,
       }));
       const result = slicePage(rows, 'plans:' + options.projectId, options);
@@ -171,7 +172,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
         const counts = report?.fileId === file.fileId && report.sha256 === file.sha256 ? report.counts : undefined;
         return {
           fileId: identifier.parse(file.fileId), sourceSha256: digest.parse(file.sha256),
-          untrustedLabel: file.sanitizedName.slice(0, 64), status: file.status, sample: file.isSampleData,
+          untrustedLabel: sanitizeUntrustedLabel(file.sanitizedName, 64), status: file.status, sample: file.isSampleData,
           proofKind: file.proofKind, structure: counts ? {
             pages: counts.pages, spreads: counts.spreads, activeStories: counts.storiesActive,
             orphanStories: counts.storiesOrphan, textFrames: counts.textFrames, imageFrames: counts.imageFrames,

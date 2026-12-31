@@ -11,6 +11,7 @@ const expectedReadOnlyTools = [
   'get_issue_content_ledger',
   'get_issue_progress',
   'get_manuscript_findings',
+  'get_native_bridge_status',
   'get_native_proof_summary',
   'get_native_run_status',
   'get_page_preview',
@@ -26,9 +27,13 @@ const expectedReadOnlyTools = [
   'inspect_layout_targets',
   'inspect_manuscript',
   'inspect_manuscript_styles',
+  'inspect_native_image_qc',
+  'inspect_native_stages',
+  'inspect_native_toc_and_folios',
   'inspect_production_readiness',
   'inspect_profile_matches',
   'inspect_template_remainders',
+  'inspect_three_way_revision',
   'inspect_word_objects',
   'list_image_replacement_options',
   'list_issue_outputs',
@@ -304,8 +309,8 @@ test('preflightMcpDataDir rejects group/world readable or writable modes (0o750,
     });
     assert.throws(
       () => preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: dir } }),
-      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_PERMISSIONS_UNSAFE',
-      `Expected DATA_DIR_PERMISSIONS_UNSAFE for mode 0o${mode.toString(8)}`,
+      (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
+      `Expected DATA_DIR_NOT_PRIVATE for mode 0o${mode.toString(8)}`,
     );
   }
 });
@@ -373,6 +378,7 @@ test('startStdioMcpServer never binds transport on preflight failure and serves 
     message: 'Symlink blocked',
     envVar: 'FOLIOWEAVE_DATA_DIR',
     source: 'env',
+    recoveryHint: 'Use a real directory path without symbolic links for FOLIOWEAVE_DATA_DIR.',
   });
 });
 
@@ -628,7 +634,7 @@ test('FW-STITCH-REF-004-R2 (a): fresh/uninitialized workspace startup fails clos
 
   await assert.rejects(
     () => startStdioMcpServer({ env: { FOLIOWEAVE_DATA_DIR: loosePermDir } }),
-    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_PERMISSIONS_UNSAFE',
+    (error: unknown) => error instanceof McpPreflightError && error.code === 'DATA_DIR_NOT_PRIVATE',
   );
   assert.equal(lstatSync(looseProjectsRoot).mode & 0o777, 0o755, 'MCP preflight must not chmod/repair directory permissions');
 });
