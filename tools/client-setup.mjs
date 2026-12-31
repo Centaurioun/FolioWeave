@@ -54,18 +54,20 @@ export function isSafeDirectoryStat(stat, privateOnly) {
   return (stat.mode & disallowedMask) === 0;
 }
 
+function isPermittedDirectoryAlias(dirPath, canonical) {
+  if (dirPath === canonical) return true;
+  if (process.platform !== 'darwin') return false;
+  return dirPath.startsWith('/tmp/') || dirPath.startsWith('/var/');
+}
+
 export async function verifySafeDirectory(input, privateOnly) {
   const dirPath = resolve(input);
   const stat = await lstat(dirPath);
-  if (stat.isSymbolicLink() || dirPath === sep || CONTROL_CHAR_PATTERN.test(dirPath)) {
-    throw new Error(DIR_PERMISSION_ERROR);
-  }
+  if (stat.isSymbolicLink() || dirPath === sep) throw new Error(DIR_PERMISSION_ERROR);
+  if (CONTROL_CHAR_PATTERN.test(dirPath)) throw new Error(DIR_PERMISSION_ERROR);
   const canonical = await realpath(dirPath);
-  const isDarwinSystemAlias = process.platform === 'darwin'
-    && (dirPath.startsWith('/tmp/') || dirPath.startsWith('/var/'));
-  if ((dirPath !== canonical && !isDarwinSystemAlias) || !isSafeDirectoryStat(stat, privateOnly)) {
-    throw new Error(DIR_PERMISSION_ERROR);
-  }
+  if (!isPermittedDirectoryAlias(dirPath, canonical)) throw new Error(DIR_PERMISSION_ERROR);
+  if (!isSafeDirectoryStat(stat, privateOnly)) throw new Error(DIR_PERMISSION_ERROR);
   const requiredMode = privateOnly
     ? constants.R_OK | constants.X_OK | constants.W_OK
     : constants.R_OK | constants.X_OK;
@@ -419,23 +421,25 @@ function applyTomlKeyValue(state, trimmedLine) {
   if (kv[1] === 'args' && Array.isArray(val)) state.args = val;
 }
 
+function processCodexTomlLine(state, rawLine) {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('#')) return;
+  const nextSection = parseTomlHeaderState(trimmed);
+  if (nextSection !== null) {
+    state.section = nextSection;
+    if (nextSection === 'root') state.configured = true;
+    return;
+  }
+  if (state.section !== 'none') applyTomlKeyValue(state, trimmed);
+}
+
 /**
  * @param {string} rawToml
  * @returns {{ configured: boolean; command?: string; args: string[]; env: Record<string, string> }}
  */
 export function extractCodexFolioweaveSection(rawToml) {
   const state = { section: 'none', configured: false, command: undefined, args: [], env: {} };
-  for (const line of rawToml.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const nextSection = parseTomlHeaderState(trimmed);
-    if (nextSection !== null) {
-      state.section = nextSection;
-      if (nextSection === 'root') state.configured = true;
-      continue;
-    }
-    if (state.section !== 'none') applyTomlKeyValue(state, trimmed);
-  }
+  for (const line of rawToml.split(/\r?\n/)) processCodexTomlLine(state, line);
   return { configured: state.configured, command: state.command, args: state.args, env: state.env };
 }
 
@@ -526,21 +530,28 @@ export async function installSkillsToClientDirs(options) {
   return { installed, targets };
 }
 
-export async function removeFolioWeaveMcpEntry(client, cfgPath, dryRun) {
-  if (!existsSync(cfgPath)) return false;
-  const raw = await readFile(cfgPath, 'utf8');
-  if (client === 'codex') {
-    const cleaned = removeCodexFolioweaveSections(raw);
-    const next = cleaned ? `${cleaned}\n` : '';
-    if (next === raw) return false;
-    if (!dryRun) await atomicWriteFileWithBackup(cfgPath, next, 0o600);
-    return true;
-  }
+async function removeCodexMcpEntry(cfgPath, raw, dryRun) {
+  const cleaned = removeCodexFolioweaveSections(raw);
+  const next = cleaned ? `${cleaned}\n` : '';
+  if (next === raw) return false;
+  if (!dryRun) await atomicWriteFileWithBackup(cfgPath, next, 0o600);
+  return true;
+}
+
+async function removeJsonMcpEntry(cfgPath, raw, dryRun) {
   const parsed = JSON.parse(raw);
   if (!parsed?.mcpServers || !Object.hasOwn(parsed.mcpServers, 'folioweave')) return false;
   delete parsed.mcpServers.folioweave;
   if (!dryRun) await atomicWriteFileWithBackup(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
   return true;
+}
+
+export async function removeFolioWeaveMcpEntry(client, cfgPath, dryRun) {
+  if (!existsSync(cfgPath)) return false;
+  const raw = await readFile(cfgPath, 'utf8');
+  return client === 'codex'
+    ? removeCodexMcpEntry(cfgPath, raw, dryRun)
+    : removeJsonMcpEntry(cfgPath, raw, dryRun);
 }
 
 export async function removeManagedSkillDirs(roots, dryRun) {
@@ -568,21 +579,26 @@ function assignPositionalArg(state, arg) {
   throw new Error(USAGE_ERROR);
 }
 
+function consumeCliToken(state, argv, index) {
+  const arg = argv[index];
+  if (arg === '--node') {
+    const nextVal = argv[index + 1];
+    if (!nextVal) throw new Error(USAGE_ERROR);
+    state.preferredNode = nextVal;
+    return index + 1;
+  }
+  if (arg === '--wrapper') {
+    state.useWrapper = true;
+    return index;
+  }
+  if (arg.startsWith('-')) throw new Error(USAGE_ERROR);
+  assignPositionalArg(state, arg);
+  return index;
+}
+
 function parseCliArgs(argv) {
   const state = { client: undefined, mode: undefined, preferredNode: undefined, useWrapper: false };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--node') {
-      state.preferredNode = argv[++i];
-      if (!state.preferredNode) throw new Error(USAGE_ERROR);
-    } else if (arg === '--wrapper') {
-      state.useWrapper = true;
-    } else if (arg.startsWith('-')) {
-      throw new Error(USAGE_ERROR);
-    } else {
-      assignPositionalArg(state, arg);
-    }
-  }
+  for (let i = 0; i < argv.length; i += 1) i = consumeCliToken(state, argv, i);
   const mode = state.mode ?? 'read-only';
   if (!['claude', 'codex', 'cli'].includes(state.client)) throw new Error(USAGE_ERROR);
   if (!['auto', 'read-only', 'proposals'].includes(mode)) throw new Error(USAGE_ERROR);
