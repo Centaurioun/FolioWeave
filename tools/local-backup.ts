@@ -2,7 +2,7 @@ import { recoverLatest } from '../src/server/recovery-vault.ts';
 import { createRecoveryPoint } from '../src/server/verified-backup-cycle.ts';
 import { createApplicationBackup, createLocalBackup, restoreApplicationBackup, restoreLocalBackup } from '../src/server/local-backup.ts';
 
-const USAGE = 'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | recover-latest <private-vault> <separate-private-parent>';
+const USAGE = 'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | recover-latest <private-vault> <separate-private-parent> [nextCursor]';
 
 const VALID_OPERATIONS = new Set([
   'create',
@@ -31,15 +31,16 @@ async function main(): Promise<void> {
     }
     positional.push(arg);
   }
-  if (positional.length !== 2) {
+  const maxPositional = operation === 'recover-latest' ? 3 : 2;
+  if (positional.length < 2 || positional.length > maxPositional) {
     throw new Error(USAGE);
   }
   if (excludeOrphanArtifacts && operation !== 'create-application') {
     throw new Error(`--exclude-orphan-artifacts is only supported for create-application. ${USAGE}`);
   }
-  const [source, destination] = positional as [string, string];
+  const [source, destination, nextCursor] = positional as [string, string, string | undefined];
   if (operation === 'recover-latest') {
-    const result = await recoverLatest(source, destination);
+    const result = await recoverLatest(source, destination, nextCursor);
     process.stdout.write(JSON.stringify(result) + '\n');
     if (!result.verified) process.exitCode = 2;
     return;
