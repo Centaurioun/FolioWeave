@@ -362,8 +362,44 @@ function matchExpectedParagraphs(input: {
   };
 }
 
+function maskClaimedSpans(text: string, spans: readonly TextSpan[]): string {
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const span of spans) {
+    chunks.push(text.slice(cursor, span.start), '\u0000'.repeat(span.end - span.start));
+    cursor = span.end;
+  }
+  chunks.push(text.slice(cursor));
+  return chunks.join('');
+}
+
+function matchSupplementalStreams(
+  pageStreams: readonly NormalizedPageStream[],
+  bodyMasked: string,
+  streams: readonly (readonly string[])[],
+): MatchedParagraphSpan[] {
+  const claimed: MatchedParagraphSpan[] = [];
+  let available = bodyMasked;
+  for (const paragraphs of streams) {
+    const normalizedExpected = paragraphs.map(normalizePdfExtractionText);
+    const result = matchExpectedParagraphs({
+      combinedText: available, pageStreams, normalizedExpected, pageCount: pageStreams.length,
+    });
+    if (result.missingParagraphIndices.length || result.reorderedParagraphIndices.length || result.ambiguousMatches.length) {
+      throw new PdfProofExportError('PDF_TEXT_COVERAGE_FAILED', 'A supplemental Word text stream could not be matched uniquely in the rendered PDF.');
+    }
+    claimed.push(...result.matchedSpans);
+    available = maskClaimedSpans(available, result.matchedSpans);
+  }
+  if (streams.flat().map(normalizePdfExtractionText).some(paragraph => available.includes(paragraph))) {
+    throw new PdfProofExportError('PDF_TEXT_COVERAGE_FAILED', 'The rendered PDF contains an extra occurrence of supplemental Word text.');
+  }
+  return claimed;
+}
+
 export function verifyOrderedPdfTextCoverage(
   input: VerifyOrderedPdfTextCoverageInput,
+  supplementalStreams: readonly (readonly string[])[] = [],
 ): PdfTextCoverageResult {
   const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
   const { pageStreams, combinedText } = buildNormalizedPageStreams(input.pagesText);
@@ -378,7 +414,11 @@ export function verifyOrderedPdfTextCoverage(
     pageCount: input.pagesText.length,
   });
 
-  const uncoveredRanges = collectUncoveredRanges(combinedText, matchResult.matchedSpans);
+  const supplementalSpans = supplementalStreams.length === 0 ? [] : matchSupplementalStreams(
+    pageStreams, maskClaimedSpans(combinedText, matchResult.matchedSpans), supplementalStreams,
+  );
+  const occupied = [...matchResult.matchedSpans, ...supplementalSpans].sort((a, b) => a.start - b.start);
+  const uncoveredRanges = collectUncoveredRanges(combinedText, occupied);
   const duplicatedParagraphIndices = findDuplicatedParagraphIndices({
     combinedText,
     normalizedExpected,

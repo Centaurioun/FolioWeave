@@ -14,14 +14,6 @@ import { hasAuthenticatedPopplerBrand, inspectExportedPdfFile } from './pdf-insp
 import { buildNativePdfProofReceipt, extractAndGuardPreflightSummary } from './pdf-provenance.ts';
 import { normalizeRenderedFootnoteLabels, verifyOrderedPdfTextCoverage } from './pdf-text-coverage.ts';
 
-function verifySupplementalPdfText(pagesText: readonly string[], request: NativePdfProofRequest) {
-  const streams = [...(request.expectedTextBoxParagraphGroups ?? [])];
-  if (request.expectedFootnoteParagraphs?.length) streams.push(request.expectedFootnoteParagraphs);
-  for (const expectedTextParagraphs of streams) {
-    verifyOrderedPdfTextCoverage({ pagesText, expectedTextParagraphs, rejectUnexpectedText: false });
-  }
-}
-
 interface EvaluatedPdfInspection {
   readonly pdfInspection: PdfInspectionSummary;
   readonly extractorTrust: PdfExtractorTrust;
@@ -118,14 +110,15 @@ async function inspectAndEvaluateExportedPdf(
   let coverageResult: PdfTextCoverageResult | undefined;
   let orderedCoveragePassed = false;
   if (request.expectedTextParagraphs !== undefined) {
+    const supplementalStreams = [...(request.expectedTextBoxParagraphGroups ?? [])];
+    if (request.expectedFootnoteParagraphs?.length) supplementalStreams.push(request.expectedFootnoteParagraphs);
     coverageResult = verifyOrderedPdfTextCoverage({
       pagesText: request.inlineFootnoteAnchors?.length
         ? normalizeRenderedFootnoteLabels(inspected.pagesText, request.inlineFootnoteAnchors)
         : inspected.pagesText,
       expectedTextParagraphs: request.expectedTextParagraphs,
       rejectUnexpectedText: request.rejectUnexpectedText,
-    });
-    verifySupplementalPdfText(inspected.pagesText, request);
+    }, supplementalStreams);
     orderedCoveragePassed = true;
     if (extractorTrust === 'full-capability-poppler') {
       pdfTextStatus = 'PDF_TEXT_VERIFIED';

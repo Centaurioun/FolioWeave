@@ -3,6 +3,7 @@ import type { ContentLedgerBlock, ContentLedgerNote, ContentLedgerRun } from '..
 import type { ComposeMultiArticleBlockInput } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import { IssueError } from './issue.ts';
+import { projectNativeWordTextBoxes } from './native-word-text-boxes.ts';
 
 const representedCoverage = new Set(['table', 'footnote', 'note_definition', 'note_marker']);
 const representedFindings = new Set([
@@ -22,10 +23,30 @@ function hasUnmappedFormatting(run: ContentLedgerRun) {
     Object.keys(run.formattingHints ?? {}).length);
 }
 
-function assertSupportedStructure(artifact: CompiledArticleArtifact) {
-  if (artifact.coverage.findings.some(finding => !representedCoverage.has(finding.kind))) reviewRequired();
-  if (artifact.lossReport.findings.some(finding =>
-    finding.disposition === 'unsupported' || !representedFindings.has(finding.construct))) reviewRequired();
+type BoxProjection = Awaited<ReturnType<typeof projectNativeWordTextBoxes>>;
+const boxFindingCodes = new Set(['w:txbxContent', 'embedded-image-reference', 'w:pict', 'mc:AlternateContent']);
+
+function isAccountedBoxFinding(
+  artifact: CompiledArticleArtifact,
+  finding: CompiledArticleArtifact['lossReport']['findings'][number],
+  boxes: BoxProjection,
+) {
+  if (!boxFindingCodes.has(finding.construct)) return false;
+  return artifact.compilation.ir.blocks.some(block => block.sourcePath === finding.sourcePath &&
+    block.kind === 'paragraph' && boxes.boxesByPosition.has(block.sourceOrder + 1));
+}
+
+function assertSupportedStructure(artifact: CompiledArticleArtifact, boxes: BoxProjection | null) {
+  for (const finding of artifact.coverage.findings) {
+    if (representedCoverage.has(finding.kind)) continue;
+    if (finding.part !== 'body' || !boxes || boxes.counts.get(finding.kind) !== finding.count ||
+        finding.positions.some(position => !boxes.boxesByPosition.has(position))) reviewRequired();
+  }
+  if (boxes && artifact.compilation.ir.mediaLibrary.assets.length) reviewRequired();
+  for (const finding of artifact.lossReport.findings) {
+    if (boxes && isAccountedBoxFinding(artifact, finding, boxes)) continue;
+    if (finding.disposition === 'unsupported' || !representedFindings.has(finding.construct)) reviewRequired();
+  }
 }
 
 type SourceBlock = CompiledArticleArtifact['compilation']['ir']['blocks'][number];
@@ -94,21 +115,32 @@ export async function projectNativeWordStructures(
   bytes: Buffer,
   artifact: CompiledArticleArtifact,
 ): Promise<ComposeMultiArticleBlockInput[]> {
-  assertSupportedStructure(artifact);
+  const needsBoxes = artifact.coverage.findings.some(finding => finding.kind === 'text_box');
+  const boxes = needsBoxes ? await projectNativeWordTextBoxes(bytes) : null;
+  assertSupportedStructure(artifact, boxes);
   const { ir } = artifact.compilation;
   const ledger = await buildDocxContentLedger(bytes);
   if (ledger.fingerprints.sourceBytesSha256 !== ir.fingerprints.sourceBytesSha256) reviewRequired();
   const notes = new Map(ledger.notes.map(note => [note.id, note]));
   if (notes.size !== ledger.notes.length) reviewRequired();
   const referenced = new Set<string>();
+  const assignedBoxPositions = new Set<number>();
   const ledgerBlocks = new Map(ledger.blocks.map(block => [block.sourcePath, block]));
   const blocks = ir.blocks.map<ComposeMultiArticleBlockInput>(block => {
     const source = ledgerBlocks.get(block.sourcePath);
     if (!source || source.kind !== block.kind) return reviewRequired();
     if (block.kind === 'table') return projectTable(block, source);
-    if (block.kind === 'paragraph') return projectParagraph(block, source, notes, referenced);
+    if (block.kind === 'paragraph') {
+      const paragraph = projectParagraph(block, source, notes, referenced);
+      const textBoxes = boxes?.boxesByPosition.get(block.sourceOrder + 1);
+      if (textBoxes?.some(box => box.anchorUtf16 > block.text.length)) return reviewRequired();
+      if (!textBoxes) return paragraph;
+      if (assignedBoxPositions.has(block.sourceOrder + 1)) return reviewRequired();
+      assignedBoxPositions.add(block.sourceOrder + 1);
+      return { ...paragraph, textBoxes };
+    }
     return reviewRequired();
   });
-  if (referenced.size !== notes.size) reviewRequired();
+  if (referenced.size !== notes.size || assignedBoxPositions.size !== (boxes?.boxesByPosition.size ?? 0)) reviewRequired();
   return blocks;
 }

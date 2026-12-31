@@ -69,3 +69,41 @@ test('Word text boxes retain source anchors and distinct drawing alternatives', 
   assert.equal(rows[1]?.anchor, null);
   assert.ok(!JSON.stringify(rows).includes('Kutu metni'));
 });
+
+test('a plain Word inline box reaches native projection with its exact text and source offset', async () => {
+  const zip = new JSZip();
+  const wp = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+  const wps = 'http://schemas.microsoft.com/office/word/2010/wordprocessingShape';
+  const box = '<w:drawing><wp:inline><wp:extent cx="1270000" cy="381000"/>' +
+    '<wps:wsp><wps:spPr><a:prstGeom prst="rect"/><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill>' +
+    '<a:ln w="9525"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr>' +
+    '<wps:txbx><w:txbxContent>' + paragraph('Kutu') + '</w:txbxContent></wps:txbx>' +
+    '<wps:bodyPr rot="0" lIns="91440" rIns="91440" tIns="45720" bIns="45720"/></wps:wsp></wp:inline></w:drawing>';
+  const document = '<w:document xmlns:w="' + namespace + '" xmlns:wp="' + wp + '" xmlns:wps="' + wps +
+    '" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">' +
+    '<w:body><w:p><w:r><w:t>Önce</w:t>' + box + '<w:t>sonra</w:t></w:r></w:p></w:body></w:document>';
+  zip.file('word/document.xml', document);
+  async function project() {
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    const article = await parseDocxBuffer(bytes, { articleId: 'a', sourceFileId: 'f', fileName: 'source.docx' });
+    return projectNativeWordStructures(bytes, await compileArticleForComposition({ article, sourceDocxBytes: bytes }));
+  }
+  const [block] = await project();
+  assert.equal(block?.text, 'Öncesonra');
+  assert.deepEqual(block?.textBoxes, [{
+    anchorUtf16: 4, widthPt: 100, heightPt: 30, paragraphs: ['Kutu'],
+    decoration: { insetPt: [3.6, 7.2, 3.6, 7.2], fillRgb: 'FFFFFF', strokeRgb: '000000', strokeWidthPt: 0.75 },
+  }]);
+
+  zip.file('word/document.xml', document.replace('<w:t>Kutu</w:t>', '<w:rPr><w:b/></w:rPr><w:t>Kutu</w:t>'));
+  await assert.rejects(project, /NATIVE_WORD_TEXT_BOX_CONTENT_UNSUPPORTED/);
+});
+
+test('PDF assigns separate spans to body and supplemental Word text', () => {
+  const expectedTextParagraphs = ['Kutu başlığı', 'Makale metni'];
+  const streams = [['Kutu']];
+  const verify = (text: string) => verifyOrderedPdfTextCoverage({ pagesText: [text], expectedTextParagraphs }, streams);
+  assert.equal(verify('Kutu başlığı\nKutu\nMakale metni').matchedParagraphCount, 2);
+  assert.throws(() => verify('Kutu başlığı\nMakale metni'), /PDF_TEXT_COVERAGE_FAILED/);
+  assert.throws(() => verify('Kutu başlığı\nKutu\nKutu\nMakale metni'), /PDF_TEXT_COVERAGE_FAILED/);
+});

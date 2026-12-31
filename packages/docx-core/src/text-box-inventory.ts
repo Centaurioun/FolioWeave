@@ -79,6 +79,54 @@ function readBoxSourceGeometry(shape: OrderedXmlNode | undefined) {
   };
 }
 
+const BODY_PROPERTIES = new Set(['rot', 'vert', 'wrap', 'lIns', 'tIns', 'rIns', 'bIns', 'anchor', 'anchorCtr', 'upright']);
+const SHAPE_CHILDREN = new Set(['wps:cNvSpPr', 'wps:spPr', 'wps:txbx', 'wps:bodyPr']);
+const SHAPE_PAINT_CHILDREN = new Set(['a:xfrm', 'a:prstGeom', 'a:solidFill', 'a:ln']);
+
+function supportedBoxBody(body: OrderedXmlNode | undefined) {
+  if (!body || getChildren(body).length) return false;
+  if (Object.keys(body[':@'] ?? {}).some(key => !BODY_PROPERTIES.has(key.slice(2)))) return false;
+  return (getAttr(body, 'vert') ?? 'horz') === 'horz' && (getAttr(body, 'anchor') ?? 't') === 't' &&
+    (getAttr(body, 'wrap') ?? 'square') === 'square' && (getAttr(body, 'anchorCtr') ?? '0') === '0';
+}
+
+function supportedBoxLine(line: OrderedXmlNode) {
+  return Object.keys(line[':@'] ?? {}).every(key => key === '@_w') &&
+    getChildren(line).every(child => getTagName(child) === 'a:solidFill');
+}
+
+function supportedBoxTransform(transform: OrderedXmlNode, anchor: OrderedXmlNode) {
+  if (Object.keys(transform[':@'] ?? {}).length) return false;
+  const size = getChildren(anchor).find(child => getTagName(child) === 'wp:extent');
+  if (!size) return false;
+  return getChildren(transform).every(child => {
+    const tag = getTagName(child);
+    if (tag === 'a:off') return getAttr(child, 'x') === '0' && getAttr(child, 'y') === '0';
+    if (tag === 'a:ext') return getAttr(child, 'cx') === getAttr(size, 'cx') && getAttr(child, 'cy') === getAttr(size, 'cy');
+    return false;
+  });
+}
+
+function supportedBoxPaint(props: OrderedXmlNode | undefined, anchor: OrderedXmlNode) {
+  if (!props) return false;
+  return getChildren(props).every(child => {
+    const tag = getTagName(child);
+    if (!tag || !SHAPE_PAINT_CHILDREN.has(tag)) return false;
+    if (tag === 'a:xfrm') return supportedBoxTransform(child, anchor);
+    if (tag === 'a:ln') return supportedBoxLine(child);
+    return true;
+  });
+}
+
+function supportedNativeLayout(shape: OrderedXmlNode | null, anchor: OrderedXmlNode | null): boolean {
+  if (!shape || !anchor) return false;
+  const fields = getChildren(shape);
+  if (fields.some(child => !SHAPE_CHILDREN.has(getTagName(child) ?? ''))) return false;
+  const body = fields.find(child => getTagName(child) === 'wps:bodyPr');
+  const paint = fields.find(child => getTagName(child) === 'wps:spPr');
+  return supportedBoxBody(body) && supportedBoxPaint(paint, anchor);
+}
+
 type Variant = 'choice' | 'fallback' | 'direct';
 type BoxScope = {
   part: string;
@@ -89,6 +137,35 @@ type BoxScope = {
   variant: Variant;
   anchor: OrderedXmlNode | null;
 };
+function plainBoxRun(node: OrderedXmlNode): boolean {
+  switch (getTagName(node)) {
+    case 'w:t': return getChildren(node).every(child => '#text' in child);
+    case 'w:tab':
+    case 'w:br':
+    case 'w:cr': return Object.keys(node[':@'] ?? {}).length === 0;
+    case 'w:rPr': return getChildren(node).every(child => ['w:noProof', 'w:lang'].includes(getTagName(child) ?? ''));
+    default: return false;
+  }
+}
+
+function plainBoxParagraph(node: OrderedXmlNode): boolean {
+  return getChildren(node).every(child => {
+    if ('#text' in child) return !String(child['#text']).trim();
+    switch (getTagName(child)) {
+      case 'w:r': return getChildren(child).every(plainBoxRun);
+      case 'w:pPr': return getChildren(child).length === 0;
+      case 'w:proofErr': return true;
+      default: return false;
+    }
+  });
+}
+
+function getPlainBoxText(node: OrderedXmlNode): string[] | null {
+  const children = getChildren(node).filter(child => !('#text' in child) || String(child['#text']).trim());
+  if (!children.length || children.some(child => getTagName(child) !== 'w:p' || !plainBoxParagraph(child))) return null;
+  return children.map(paragraph => collectAcceptedText(getChildren(paragraph)));
+}
+
 type InventoryRow = ReturnType<typeof describeBox>;
 
 function describeBox(node: OrderedXmlNode, scope: BoxScope, ordinal: number) {
@@ -105,6 +182,7 @@ function describeBox(node: OrderedXmlNode, scope: BoxScope, ordinal: number) {
     wrapMode: scope.anchor && getChildren(scope.anchor).some(child => getTagName(child) === 'wp:wrapNone')
       ? 'none' as const : null,
     geometry: readBoxSourceGeometry(scope.shape ?? undefined),
+    nativeLayoutRepresentable: supportedNativeLayout(scope.shape, scope.anchor),
     paragraphCount: paragraphs.length,
     contentSha256: digest(JSON.stringify(texts)),
     structureSha256: digest(JSON.stringify(node)),
@@ -123,15 +201,22 @@ function descendScope(node: OrderedXmlNode, scope: BoxScope, state: InventorySta
   }
 }
 
-type InventoryState = { rows: InventoryRow[]; alternatives: number; omitted: number };
+type InventoryState = {
+  rows: InventoryRow[];
+  plainParagraphs: Array<readonly string[] | null>;
+  alternatives: number;
+  omitted: number;
+};
 
 function scanBoxes(root: OrderedXmlNode, scope: BoxScope, state: InventoryState): void {
   const stack = [{ node: root, scope }];
   while (stack.length) {
     const frame = stack.pop()!;
     if (getTagName(frame.node) === 'w:txbxContent') {
-      if (state.rows.length < MAX_BOXES) state.rows.push(describeBox(frame.node, frame.scope, state.rows.length + 1));
-      else state.omitted += 1;
+      if (state.rows.length < MAX_BOXES) {
+        state.rows.push(describeBox(frame.node, frame.scope, state.rows.length + 1));
+        state.plainParagraphs.push(getPlainBoxText(frame.node));
+      } else state.omitted += 1;
     }
     const childScope = descendScope(frame.node, frame.scope, state);
     const children = getChildren(frame.node);
@@ -209,13 +294,18 @@ function scanAuxiliaryBoxes(part: string, xml: string, scope: BoxScope, state: I
   for (const node of parseSafeDocxXml<OrderedXmlNode[]>(xml, part)) scanBoxes(node, scope, state);
 }
 
-export function inventoryWordTextBoxes(parts: ReadonlyMap<string, string>) {
-  const state: InventoryState = { rows: [], alternatives: 0, omitted: 0 };
+export function readWordTextBoxSources(parts: ReadonlyMap<string, string>) {
+  const state: InventoryState = { rows: [], plainParagraphs: [], alternatives: 0, omitted: 0 };
   for (const [part, xml] of parts) {
     if (!/txbxContent/.test(xml)) continue;
     const scope: BoxScope = { part, bodyPosition: null, bodyAnchorUtf16: null, alternative: null, variant: 'direct', anchor: null, shape: null };
     if (part === MAIN) scanMainBody(parts, state, scope);
     else scanAuxiliaryBoxes(part, xml, scope, state);
   }
-  return { rows: state.rows, omitted: state.omitted };
+  return { rows: state.rows, plainParagraphs: state.plainParagraphs, omitted: state.omitted };
+}
+
+export function inventoryWordTextBoxes(parts: ReadonlyMap<string, string>) {
+  const { rows, omitted } = readWordTextBoxSources(parts);
+  return { rows, omitted };
 }
