@@ -2169,242 +2169,219 @@ test('13. recommendArchetypes approvedOnly excludes unapproved/rejected candidat
   }
 });
 
-test('14. Transactional Design DNA mutations roll back in-memory state on read-only repositories, invalidated writer leases, and injected manifest-write faults', async () => {
+type CommittedDesignDnaSnapshot = {
+  summary: NonNullable<ReturnType<ProjectRepository['getDesignDnaSummary']>>;
+  profile: NonNullable<NonNullable<ReturnType<ProjectRepository['getWorkspaceSnapshot']>>['designProfile']>;
+};
+
+interface TransactionalDesignDnaFixture {
+  tmpDir: string;
+  repo: ProjectRepository;
+  projectId: string;
+  articleId: string | undefined;
+  committed: CommittedDesignDnaSnapshot;
+  targetRuleId: string;
+  targetRuleStatus: string;
+  targetArchId: string;
+  targetArchStatus: string;
+  setFailManifestWrite: (enabled: boolean) => void;
+}
+
+function readCommittedDesignDnaSnapshot(
+  targetRepo: ProjectRepository,
+  projectId: string,
+  contextLabel = 'committed snapshot',
+): CommittedDesignDnaSnapshot {
+  const summary = targetRepo.getDesignDnaSummary(projectId);
+  const snapshot = targetRepo.getWorkspaceSnapshot(projectId);
+  assert.ok(summary, `${contextLabel}: summary must still exist`);
+  assert.ok(snapshot, `${contextLabel}: workspace snapshot must still exist`);
+  assert.ok(snapshot.designProfile, `${contextLabel}: designProfile must still exist`);
+  return { summary, profile: snapshot.designProfile };
+}
+
+async function setupTransactionalDesignDnaFixture(): Promise<TransactionalDesignDnaFixture> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-tx-unit-'));
+  let failManifestWrite = false;
+  const repo = await createLeasedTestProjectRepository(tmpDir, {
+    fault: (stage) => {
+      if (failManifestWrite && stage === 'manifest-write') {
+        throw new Error('INJECTED_MANIFEST_WRITE_FAULT');
+      }
+    },
+  });
+  await repo.ensureInitialized();
+
+  const project = repo.createProject({
+    name: 'Transactional Rollback Dergi',
+    publicationTitle: 'Transactional Rollback Dergi',
+  });
+  const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+  await repo.ingestBuffer(project.projectId, 'issue-tx.idml', idmlBuf, false);
+  const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+  const ingestedDocx = await repo.ingestBuffer(project.projectId, 'article-tx.docx', docxBuf, false);
+  const articleId = ingestedDocx.article ? ingestedDocx.article.articleId : undefined;
+
+  const initialSummary = repo.getDesignDnaSummary(project.projectId);
+  assert.ok(initialSummary);
+  assert.equal(initialSummary.stateVersion, 1);
+  const initialArch = initialSummary.archetypes[0];
+  assert.ok(initialArch);
+  // Approve the archetype so recordDesignDnaOverride passes domain preconditions and reaches transactional persistence
+  repo.reviewDesignDnaArchetype(project.projectId, initialArch.archetypeId, {
+    decision: 'approved',
+    actorId: 'editor-setup',
+    reason: 'Override testi için arketip onayı',
+    expectedEraId: initialSummary.activeEraId,
+    expectedStateVersion: initialSummary.stateVersion,
+  });
+
+  const committed = readCommittedDesignDnaSnapshot(repo, project.projectId);
+  assert.equal(committed.summary.stateVersion, 2);
+  const targetRule = committed.summary.rules[0];
+  const targetArch = committed.summary.archetypes.find((a) => a.archetypeId === initialArch.archetypeId);
+  assert.ok(targetRule);
+  assert.ok(targetArch);
+  assert.equal(targetArch.status, 'approved');
+
+  return {
+    tmpDir,
+    repo,
+    projectId: project.projectId,
+    articleId,
+    committed,
+    targetRuleId: targetRule.ruleId,
+    targetRuleStatus: targetRule.status,
+    targetArchId: targetArch.archetypeId,
+    targetArchStatus: targetArch.status,
+    setFailManifestWrite: (enabled: boolean) => {
+      failManifestWrite = enabled;
+    },
+  };
+}
+
+function assertDesignDnaStateUnchanged(
+  targetRepo: ProjectRepository,
+  fixture: TransactionalDesignDnaFixture,
+  expected: CommittedDesignDnaSnapshot,
+  contextLabel: string,
+): void {
+  const current = readCommittedDesignDnaSnapshot(targetRepo, fixture.projectId, contextLabel);
+  assert.equal(current.summary.stateVersion, expected.summary.stateVersion, `${contextLabel}: stateVersion must remain unchanged`);
+  assert.equal(current.summary.activeEraId, expected.summary.activeEraId, `${contextLabel}: activeEraId must remain unchanged`);
+  const currentRule = current.summary.rules.find((r) => r.ruleId === fixture.targetRuleId);
+  const currentArch = current.summary.archetypes.find((a) => a.archetypeId === fixture.targetArchId);
+  assert.ok(currentRule, `${contextLabel}: target rule must still exist`);
+  assert.ok(currentArch, `${contextLabel}: target archetype must still exist`);
+  assert.equal(currentRule.status, fixture.targetRuleStatus, `${contextLabel}: rule status must remain unchanged`);
+  assert.equal(currentArch.status, fixture.targetArchStatus, `${contextLabel}: archetype status must remain unchanged`);
+  assert.equal(
+    current.summary.overrideTraces.length,
+    expected.summary.overrideTraces.length,
+    `${contextLabel}: overrideTraces.length must remain unchanged`,
+  );
+  assert.deepEqual(current.profile, expected.profile, `${contextLabel}: designProfile must remain unchanged`);
+}
+
+function assertAllDesignDnaMutationsBlocked(params: {
+  targetRepo: ProjectRepository;
+  fixture: TransactionalDesignDnaFixture;
+  expected: CommittedDesignDnaSnapshot;
+  errorPattern: RegExp;
+  scenarioLabel: string;
+}): void {
+  const { targetRepo, fixture, expected, errorPattern, scenarioLabel } = params;
+  const { projectId, articleId, targetRuleId, targetArchId } = fixture;
+  const actorId = `editor-${scenarioLabel}`;
+  const reason = `Engellenen yazma testi (${scenarioLabel})`;
+
+  assert.throws(
+    () => targetRepo.extractDesignDna(projectId, { eraId: `era-${scenarioLabel}`, eraLabel: `Blocked ${scenarioLabel}` }),
+    errorPattern,
+  );
+  assertDesignDnaStateUnchanged(targetRepo, fixture, expected, `${scenarioLabel} extractDesignDna`);
+
+  assert.throws(
+    () =>
+      targetRepo.reviewDesignDnaRule(projectId, targetRuleId, {
+        decision: 'approved',
+        actorId,
+        reason,
+        expectedEraId: expected.summary.activeEraId,
+        expectedStateVersion: expected.summary.stateVersion,
+      }),
+    errorPattern,
+  );
+  assertDesignDnaStateUnchanged(targetRepo, fixture, expected, `${scenarioLabel} reviewDesignDnaRule`);
+
+  assert.throws(
+    () =>
+      targetRepo.reviewDesignDnaArchetype(projectId, targetArchId, {
+        decision: 'rejected',
+        actorId,
+        reason,
+        expectedEraId: expected.summary.activeEraId,
+        expectedStateVersion: expected.summary.stateVersion,
+      }),
+    errorPattern,
+  );
+  assertDesignDnaStateUnchanged(targetRepo, fixture, expected, `${scenarioLabel} reviewDesignDnaArchetype`);
+
+  assert.throws(
+    () =>
+      targetRepo.recordDesignDnaOverride(projectId, {
+        articleId,
+        targetDesignEraId: expected.summary.activeEraId,
+        selectedDesignEraId: expected.summary.activeEraId,
+        selectedArchetypeId: targetArchId,
+        actorId,
+        reason,
+        expectedStateVersion: expected.summary.stateVersion,
+      }),
+    errorPattern,
+  );
+  assertDesignDnaStateUnchanged(targetRepo, fixture, expected, `${scenarioLabel} recordDesignDnaOverride`);
+}
+
+test('14. Transactional Design DNA mutations roll back in-memory state on read-only repositories, invalidated writer leases, and injected manifest-write faults', async () => {
+  const fixture = await setupTransactionalDesignDnaFixture();
   try {
-    let failManifestWrite = false;
-    const repo = await createLeasedTestProjectRepository(tmpDir, {
-      fault: (stage) => {
-        if (failManifestWrite && stage === 'manifest-write') {
-          throw new Error('INJECTED_MANIFEST_WRITE_FAULT');
-        }
-      },
-    });
-    await repo.ensureInitialized();
-
-    const project = repo.createProject({
-      name: 'Transactional Rollback Dergi',
-      publicationTitle: 'Transactional Rollback Dergi',
-    });
-    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
-    await repo.ingestBuffer(project.projectId, 'issue-tx.idml', idmlBuf, false);
-    const docxBuf = await buildSyntheticDocxBuffer('simple-article');
-    const ingestedDocx = await repo.ingestBuffer(project.projectId, 'article-tx.docx', docxBuf, false);
-    const articleId = ingestedDocx.article?.articleId;
-
-    const initialSummary = repo.getDesignDnaSummary(project.projectId);
-    assert.ok(initialSummary);
-    assert.equal(initialSummary.stateVersion, 1);
-    const initialArch = initialSummary.archetypes[0];
-    assert.ok(initialArch);
-    // Approve the archetype so recordDesignDnaOverride passes domain preconditions and reaches transactional persistence
-    repo.reviewDesignDnaArchetype(project.projectId, initialArch.archetypeId, {
-      decision: 'approved',
-      actorId: 'editor-setup',
-      reason: 'Override testi için arketip onayı',
-      expectedEraId: initialSummary.activeEraId,
-      expectedStateVersion: initialSummary.stateVersion,
-    });
-
-    const committedSummary = repo.getDesignDnaSummary(project.projectId);
-    const committedProfile = repo.getWorkspaceSnapshot(project.projectId)?.designProfile;
-    assert.ok(committedSummary);
-    assert.ok(committedProfile);
-    assert.equal(committedSummary.stateVersion, 2);
-    const targetRule = committedSummary.rules[0];
-    const targetArch = committedSummary.archetypes.find((a) => a.archetypeId === initialArch.archetypeId);
-    assert.ok(targetRule);
-    assert.ok(targetArch);
-    assert.equal(targetArch.status, 'approved');
-
-    const assertStateUnchanged = (
-      targetRepo: ProjectRepository,
-      expectedSummary: typeof committedSummary,
-      expectedProfile: typeof committedProfile,
-      contextLabel: string,
-    ) => {
-      const currentSummary = targetRepo.getDesignDnaSummary(project.projectId);
-      const currentProfile = targetRepo.getWorkspaceSnapshot(project.projectId)?.designProfile;
-      assert.ok(currentSummary, `${contextLabel}: summary must still exist`);
-      assert.ok(currentProfile, `${contextLabel}: designProfile must still exist`);
-      assert.equal(currentSummary.stateVersion, expectedSummary.stateVersion, `${contextLabel}: stateVersion must remain unchanged`);
-      assert.equal(currentSummary.activeEraId, expectedSummary.activeEraId, `${contextLabel}: activeEraId must remain unchanged`);
-      assert.equal(
-        currentSummary.rules.find((r) => r.ruleId === targetRule.ruleId)?.status,
-        targetRule.status,
-        `${contextLabel}: rule status must remain unchanged`,
-      );
-      assert.equal(
-        currentSummary.archetypes.find((a) => a.archetypeId === targetArch.archetypeId)?.status,
-        targetArch.status,
-        `${contextLabel}: archetype status must remain unchanged`,
-      );
-      assert.equal(
-        currentSummary.overrideTraces.length,
-        expectedSummary.overrideTraces.length,
-        `${contextLabel}: overrideTraces.length must remain unchanged`,
-      );
-      assert.deepEqual(currentProfile, expectedProfile, `${contextLabel}: designProfile must remain unchanged`);
-    };
-
     // A. Injected manifest-write fault rolls back all 4 Design DNA mutations atomically
-    failManifestWrite = true;
-    assert.throws(
-      () => repo.extractDesignDna(project.projectId, { eraId: 'era-fault-rollback', eraLabel: 'Fault Era' }),
-      /INJECTED_MANIFEST_WRITE_FAULT/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'manifest-write fault on extractDesignDna');
-
-    assert.throws(
-      () =>
-        repo.reviewDesignDnaRule(project.projectId, targetRule.ruleId, {
-          decision: 'approved',
-          actorId: 'editor-fault',
-          reason: 'Disk yazma hatası testi',
-          expectedEraId: committedSummary.activeEraId,
-          expectedStateVersion: committedSummary.stateVersion,
-        }),
-      /INJECTED_MANIFEST_WRITE_FAULT/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'manifest-write fault on reviewDesignDnaRule');
-
-    assert.throws(
-      () =>
-        repo.reviewDesignDnaArchetype(project.projectId, targetArch.archetypeId, {
-          decision: 'rejected',
-          actorId: 'editor-fault',
-          reason: 'Disk yazma hatası testi',
-          expectedEraId: committedSummary.activeEraId,
-          expectedStateVersion: committedSummary.stateVersion,
-        }),
-      /INJECTED_MANIFEST_WRITE_FAULT/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'manifest-write fault on reviewDesignDnaArchetype');
-
-    assert.throws(
-      () =>
-        repo.recordDesignDnaOverride(project.projectId, {
-          articleId,
-          targetDesignEraId: committedSummary.activeEraId,
-          selectedDesignEraId: committedSummary.activeEraId,
-          selectedArchetypeId: targetArch.archetypeId,
-          actorId: 'editor-fault',
-          reason: 'Disk yazma hatası testi',
-          expectedStateVersion: committedSummary.stateVersion,
-        }),
-      /INJECTED_MANIFEST_WRITE_FAULT/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'manifest-write fault on recordDesignDnaOverride');
-    failManifestWrite = false;
+    fixture.setFailManifestWrite(true);
+    assertAllDesignDnaMutationsBlocked({
+      targetRepo: fixture.repo,
+      fixture,
+      expected: fixture.committed,
+      errorPattern: /INJECTED_MANIFEST_WRITE_FAULT/,
+      scenarioLabel: 'manifest-write-fault',
+    });
+    fixture.setFailManifestWrite(false);
 
     // B. Read-only repository rejects all 4 Design DNA mutations without dirtying memory
-    const readOnlyRepo = new ProjectRepository(path.join(tmpDir, 'projects-v1'), undefined, {
+    const readOnlyRepo = new ProjectRepository(path.join(fixture.tmpDir, 'projects-v1'), undefined, {
       accessMode: 'read-only',
     });
     await readOnlyRepo.ensureInitialized();
-    const roSummary = readOnlyRepo.getDesignDnaSummary(project.projectId);
-    const roProfile = readOnlyRepo.getWorkspaceSnapshot(project.projectId)?.designProfile;
-    assert.ok(roSummary);
-    assert.ok(roProfile);
-
-    assert.throws(
-      () => readOnlyRepo.extractDesignDna(project.projectId, { eraId: 'era-readonly', eraLabel: 'ReadOnly Era' }),
-      /^Error: REPOSITORY_READ_ONLY|REPOSITORY_READ_ONLY/,
-    );
-    assertStateUnchanged(readOnlyRepo, roSummary, roProfile, 'read-only extractDesignDna');
-
-    assert.throws(
-      () =>
-        readOnlyRepo.reviewDesignDnaRule(project.projectId, targetRule.ruleId, {
-          decision: 'approved',
-          actorId: 'editor-ro',
-          reason: 'Salt okunur kural testi',
-          expectedEraId: roSummary.activeEraId,
-          expectedStateVersion: roSummary.stateVersion,
-        }),
-      /REPOSITORY_READ_ONLY/,
-    );
-    assertStateUnchanged(readOnlyRepo, roSummary, roProfile, 'read-only reviewDesignDnaRule');
-
-    assert.throws(
-      () =>
-        readOnlyRepo.reviewDesignDnaArchetype(project.projectId, targetArch.archetypeId, {
-          decision: 'rejected',
-          actorId: 'editor-ro',
-          reason: 'Salt okunur arketip testi',
-          expectedEraId: roSummary.activeEraId,
-          expectedStateVersion: roSummary.stateVersion,
-        }),
-      /REPOSITORY_READ_ONLY/,
-    );
-    assertStateUnchanged(readOnlyRepo, roSummary, roProfile, 'read-only reviewDesignDnaArchetype');
-
-    assert.throws(
-      () =>
-        readOnlyRepo.recordDesignDnaOverride(project.projectId, {
-          articleId,
-          targetDesignEraId: roSummary.activeEraId,
-          selectedDesignEraId: roSummary.activeEraId,
-          selectedArchetypeId: targetArch.archetypeId,
-          actorId: 'editor-ro',
-          reason: 'Salt okunur override testi',
-          expectedStateVersion: roSummary.stateVersion,
-        }),
-      /REPOSITORY_READ_ONLY/,
-    );
-    assertStateUnchanged(readOnlyRepo, roSummary, roProfile, 'read-only recordDesignDnaOverride');
+    const roExpected = readCommittedDesignDnaSnapshot(readOnlyRepo, fixture.projectId, 'read-only initial');
+    assertAllDesignDnaMutationsBlocked({
+      targetRepo: readOnlyRepo,
+      fixture,
+      expected: roExpected,
+      errorPattern: /REPOSITORY_READ_ONLY/,
+      scenarioLabel: 'read-only',
+    });
 
     // C. Released / invalidated writer lease rejects all 4 Design DNA mutations without dirtying memory
-    await releaseLeasedTestProjectRepository(repo);
-
-    assert.throws(
-      () => repo.extractDesignDna(project.projectId, { eraId: 'era-released', eraLabel: 'Released Era' }),
-      /PROJECT_WRITER_/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'released lease extractDesignDna');
-
-    assert.throws(
-      () =>
-        repo.reviewDesignDnaRule(project.projectId, targetRule.ruleId, {
-          decision: 'approved',
-          actorId: 'editor-released',
-          reason: 'Serbest kira testi',
-          expectedEraId: committedSummary.activeEraId,
-          expectedStateVersion: committedSummary.stateVersion,
-        }),
-      /PROJECT_WRITER_/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'released lease reviewDesignDnaRule');
-
-    assert.throws(
-      () =>
-        repo.reviewDesignDnaArchetype(project.projectId, targetArch.archetypeId, {
-          decision: 'rejected',
-          actorId: 'editor-released',
-          reason: 'Serbest kira testi',
-          expectedEraId: committedSummary.activeEraId,
-          expectedStateVersion: committedSummary.stateVersion,
-        }),
-      /PROJECT_WRITER_/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'released lease reviewDesignDnaArchetype');
-
-    assert.throws(
-      () =>
-        repo.recordDesignDnaOverride(project.projectId, {
-          articleId,
-          targetDesignEraId: committedSummary.activeEraId,
-          selectedDesignEraId: committedSummary.activeEraId,
-          selectedArchetypeId: targetArch.archetypeId,
-          actorId: 'editor-released',
-          reason: 'Serbest kira testi',
-          expectedStateVersion: committedSummary.stateVersion,
-        }),
-      /PROJECT_WRITER_/,
-    );
-    assertStateUnchanged(repo, committedSummary, committedProfile, 'released lease recordDesignDnaOverride');
+    await releaseLeasedTestProjectRepository(fixture.repo);
+    assertAllDesignDnaMutationsBlocked({
+      targetRepo: fixture.repo,
+      fixture,
+      expected: fixture.committed,
+      errorPattern: /PROJECT_WRITER_/,
+      scenarioLabel: 'released-lease',
+    });
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(fixture.tmpDir, { recursive: true, force: true });
   }
 });
 

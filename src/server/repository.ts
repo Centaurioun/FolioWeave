@@ -962,13 +962,17 @@ export class ProjectRepository {
     };
   }
 
-  private persist(): void {
+  private assertWritableOrRestore(): void {
     try {
       this.assertWritable();
     } catch (error) {
       this.restoreCommittedWorkspace();
       throw error;
     }
+  }
+
+  private persist(): void {
+    this.assertWritableOrRestore();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
       this.restoreCommittedWorkspace();
