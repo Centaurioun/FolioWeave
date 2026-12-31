@@ -48,10 +48,23 @@ export type { SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 export { decodeXmlEntities } from './xml-entities.ts';
 export { buildDocxContentLedger } from './content-ledger.ts';
 export {
+  reconcileDocxCompilation,
+  projectAgentSafeReconciliationSummary,
+} from './reconciliation.ts';
+export type {
+  CompiledParagraphLike,
+  ManuscriptReconciliationReport,
+  ReconcileDocxInput,
+  ReconciledBlockEntry,
+  ReconciliationReviewCategory,
+} from './reconciliation.ts';
+export {
   formatDocxSourceBlockId,
   hasLedgerBlockContent,
   hasParagraphContent,
   inferDocxParagraphRoleAndHeading,
+  isMetadataOnlySpacerBlock,
+  isMetadataOnlySpacerConstruct,
   projectDocxLedgerParagraphs,
 } from './paragraph-projection.ts';
 export type {
@@ -160,6 +173,20 @@ export interface DocxParseOptions {
   maxCompressionRatio?: number;
 }
 
+const METADATA_ONLY_PARSER_FLAGS = new Set([
+  'pPrChange',
+  'pPr:rPrChange',
+  'rPrChange',
+  'listNumbering(w:numPr)',
+  'textFrameProperties(w:framePr)',
+  'strikethrough',
+  'runShadingOrHighlight',
+]);
+
+function isMetadataOnlyParserFlag(flag: string): boolean {
+  return METADATA_ONLY_PARSER_FLAGS.has(flag) || flag.startsWith('vertAlign:');
+}
+
 export async function parseDocxBuffer(
   buffer: Buffer,
   options: DocxParseOptions
@@ -219,13 +246,16 @@ export async function parseDocxBuffer(
 
       // Preserve exact source text without trimming leading/trailing spaces!
       const rawText = acc.text.replace(/\r\n/g, '\n');
+      const nonMetadataUnsupportedCount = [...acc.unsupportedFlags].filter(
+        (flag) => !isMetadataOnlyParserFlag(flag),
+      ).length;
       const hasAnyContent = hasParagraphContent({
         text: rawText,
         revisionCount: acc.revisions.length,
         hasMedia: acc.hasDrawingOrImage,
         hasMath: acc.hasMath,
         hasNoteReferences: acc.hasFootnoteRefs || acc.hasEndnoteRefs,
-        unsupportedConstructCount: acc.unsupportedFlags.size,
+        unsupportedConstructCount: nonMetadataUnsupportedCount,
       });
 
       if (!hasAnyContent) {
@@ -328,3 +358,5 @@ export function buildArticleEditorialLedger(article: StructuredArticle): {
     classificationReviewRequired: article.classificationReviewRequired,
   };
 }
+
+export { embeddedObjectLabel, unsupportedBlockLabel } from './r07/unsupported-accounting.ts';

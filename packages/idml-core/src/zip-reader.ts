@@ -1,7 +1,7 @@
 import zlib from 'node:zlib';
 
 export interface ZipSecurityLimits {
-  archiveLabel: 'IDML' | 'DOCX';
+  archiveLabel: 'IDML' | 'DOCX' | 'DELIVERY';
   maxCompressedBytes: number;
   maxUncompressedBytes: number;
   maxSingleEntryUncompressedBytes: number;
