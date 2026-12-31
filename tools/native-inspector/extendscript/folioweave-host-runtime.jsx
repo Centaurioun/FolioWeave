@@ -1977,9 +1977,16 @@
     return { frames: frames, frameByStory: frameByStory, oversetFrameIds: oversetFrameIds, frameRecords: frameRecords };
   }
 
+  function isStoryInInventoryRange(index, offset) {
+    if (typeof offset !== "number") return true;
+    if (index < offset) return false;
+    return index < offset + 8;
+  }
+
   function collectComposedStories(doc, frameByStory, includeStoryContents, budget, offset) {
     var stories = readCollection(doc.stories, "story", budget);
     var storyRecords = [], oversetStoryIds = [], totalStoryChars = 0;
+    var textLimit = typeof offset === "number" ? MAX_STORY_CHARS : MAX_STORY_CHARS * 32;
     for (var si = 0; si < stories.length; si++) {
       var story = stories[si], sId = numericId(story && story.id);
       if (sId === null) throw new Error("story-id-unavailable");
@@ -1990,7 +1997,7 @@
       }
       var sOverset = typeof story.overflows === "boolean" ? story.overflows : null;
       if (sOverset === true) oversetStoryIds.push(sId);
-      if (typeof offset === "number" && (si < offset || si >= offset + 8)) {
+      if (!isStoryInInventoryRange(si, offset)) {
         storyRecords.push(null);
         continue;
       }
@@ -2017,7 +2024,8 @@
         var rawStoryText = "";
         try { rawStoryText = isNothing(story.contents) ? "" : String(story.contents); } catch (_eSct) { throw new Error("story-content-unreadable"); }
         totalStoryChars += rawStoryText.length;
-        if (rawStoryText.length > MAX_STORY_CHARS || totalStoryChars > MAX_STORY_CHARS * (typeof offset === "number" ? 1 : 32)) throw new Error("story-contents-exceeds-size-limit");
+        if (rawStoryText.length > MAX_STORY_CHARS) throw new Error("story-contents-exceeds-size-limit");
+        if (totalStoryChars > textLimit) throw new Error("story-contents-exceeds-size-limit");
         storyContentsOut = rawStoryText;
       }
       storyRecords.push({
