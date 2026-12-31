@@ -64,25 +64,17 @@ export function computeCompositionRequestDigest(request: IssueCompositionRequest
   return sha256Hex(canonicalizeIssueCompositionProposal(proposal));
 }
 
-export function assertEditorTransferScope(request: IssueCompositionRequest, editorTransfers?: WordTransferSet): void {
-  if (!editorTransfers) return;
-  const mismatch =
-    request.producer !== 'existing-story-v1' ||
-    request.articles.length !== editorTransfers.size ||
-    request.articles.some((article) => !editorTransfers.has(article.articleId));
-  if (mismatch) {
-    throw new Error('WORD_TRANSFER_SCOPE_MISMATCH');
-  }
+function allEqual(pairs: ReadonlyArray<readonly [unknown, unknown]>): boolean {
+  return pairs.every(([left, right]) => left === right);
 }
 
-function hasJobCoreIdentity(job: NativeJobRecord, request: IssueCompositionRequest, sourceArtifactId: string): boolean {
-  return (
-    job.projectId === request.projectId &&
-    job.mode === 'compose-idml' &&
-    job.documentId === request.idmlSourceFileId &&
-    job.sourceArtifactId === sourceArtifactId &&
-    job.sourceSha256 === request.idmlSourceSha256
-  );
+export function assertEditorTransferScope(request: IssueCompositionRequest, editorTransfers?: WordTransferSet): void {
+  if (!editorTransfers) return;
+  const scopeMatches =
+    request.producer === 'existing-story-v1' &&
+    request.articles.length === editorTransfers.size &&
+    request.articles.every((article) => editorTransfers.has(article.articleId));
+  if (!scopeMatches) throw new Error('WORD_TRANSFER_SCOPE_MISMATCH');
 }
 
 export function assertJobIdentityMatches(
@@ -91,13 +83,19 @@ export function assertJobIdentityMatches(
   sourceArtifactId: string,
   compositionMetadata: CompositionJobMetadata,
 ): void {
-  if (!hasJobCoreIdentity(job, request, sourceArtifactId)) throw new Error('COMPOSITION_JOB_IDENTITY_MISMATCH');
-  if (job.issuePlanId !== request.planId || job.issuePlanVersion !== request.planVersion) {
-    throw new Error('COMPOSITION_JOB_IDENTITY_MISMATCH');
-  }
-  if (job.compositionMetadata && JSON.stringify(job.compositionMetadata) !== JSON.stringify(compositionMetadata)) {
-    throw new Error('COMPOSITION_JOB_IDENTITY_MISMATCH');
-  }
+  const identityOk = allEqual([
+    [job.projectId, request.projectId],
+    [job.mode, 'compose-idml'],
+    [job.documentId, request.idmlSourceFileId],
+    [job.sourceArtifactId, sourceArtifactId],
+    [job.sourceSha256, request.idmlSourceSha256],
+    [job.issuePlanId, request.planId],
+    [job.issuePlanVersion, request.planVersion],
+  ]);
+  const metadataMismatch =
+    Boolean(job.compositionMetadata) &&
+    JSON.stringify(job.compositionMetadata) !== JSON.stringify(compositionMetadata);
+  if (!identityOk || metadataMismatch) throw new Error('COMPOSITION_JOB_IDENTITY_MISMATCH');
 }
 
 function assertProducerBindingMatches(request: IssueCompositionRequest, output: IssueCompositionOutput): void {
@@ -112,15 +110,17 @@ function assertProducerBindingMatches(request: IssueCompositionRequest, output: 
   }
 }
 
-function isQcReportConsistent(
-  request: IssueCompositionRequest,
-  output: IssueCompositionOutput,
-): boolean {
+function isQcReportConsistent(request: IssueCompositionRequest, output: IssueCompositionOutput): boolean {
   const qc = output.structuralValidationReport;
-  if (output.classification !== 'structurally-composed' || !qc || qc.status !== 'passed') return false;
-  if (qc.sourceSha256 !== request.idmlSourceSha256) return false;
-  if (qc.outputSha256 !== sha256Hex(output.bytes)) return false;
-  if (qc.sourceBytesPreserved !== true || qc.nativeLayoutVerified !== false) return false;
+  if (output.classification !== 'structurally-composed' || !qc) return false;
+  const fieldsOk = allEqual([
+    [qc.status, 'passed'],
+    [qc.sourceSha256, request.idmlSourceSha256],
+    [qc.outputSha256, sha256Hex(output.bytes)],
+    [qc.sourceBytesPreserved, true],
+    [qc.nativeLayoutVerified, false],
+  ]);
+  if (!fieldsOk) return false;
   if (qc.unchangedEntryCount < 0 || !Number.isInteger(qc.unchangedEntryCount)) return false;
   const expectedStories = request.articles.map((a) => a.targetStoryId);
   return JSON.stringify(qc.verifiedStories) === JSON.stringify(expectedStories);
@@ -128,62 +128,63 @@ function isQcReportConsistent(
 
 export function assertCompositionOutputValid(request: IssueCompositionRequest, output: IssueCompositionOutput): void {
   assertProducerBindingMatches(request, output);
-  if (output.bytes.length === 0) throw new Error('COMPOSITION_OUTPUT_PROOF_CLASSIFICATION_INVALID');
-  if (output.nativeLayoutVerified !== false || output.overset !== 'not-measured') {
-    throw new Error('COMPOSITION_OUTPUT_PROOF_CLASSIFICATION_INVALID');
-  }
+  const proofInvalid = output.bytes.length === 0 || output.nativeLayoutVerified !== false || output.overset !== 'not-measured';
+  if (proofInvalid) throw new Error('COMPOSITION_OUTPUT_PROOF_CLASSIFICATION_INVALID');
   if (!isQcReportConsistent(request, output)) {
     throw new Error(`COMPOSITION_QC_NOT_COMPLETE:${output.classification}`);
   }
 }
 
-function isSourceIdmlConsistent(
-  request: IssueCompositionRequest,
-  projectId: string,
-  sourceIdml: UploadedFileRecord,
-  sourceIdmlBytes: Buffer,
-): boolean {
-  if (sourceIdml.projectId !== projectId || sourceIdml.fileId !== request.idmlSourceFileId) return false;
-  if (sourceIdml.kind !== 'idml' || sourceIdml.isSampleData || sourceIdml.status !== 'parsed') return false;
-  if (sourceIdml.sha256 !== request.idmlSourceSha256 || sourceIdmlBytes.byteLength !== sourceIdml.sizeBytes) return false;
-  return sha256Hex(sourceIdmlBytes) === sourceIdml.sha256;
+function isSourceIdmlConsistent(params: {
+  request: IssueCompositionRequest;
+  projectId: string;
+  sourceIdml: UploadedFileRecord;
+  sourceIdmlBytes: Buffer;
+}): boolean {
+  const { request, projectId, sourceIdml, sourceIdmlBytes } = params;
+  const fieldsOk = allEqual([
+    [sourceIdml.projectId, projectId],
+    [sourceIdml.fileId, request.idmlSourceFileId],
+    [sourceIdml.kind, 'idml'],
+    [sourceIdml.isSampleData, false],
+    [sourceIdml.status, 'parsed'],
+    [sourceIdml.sha256, request.idmlSourceSha256],
+    [sourceIdmlBytes.byteLength, sourceIdml.sizeBytes],
+  ]);
+  return fieldsOk && sha256Hex(sourceIdmlBytes) === sourceIdml.sha256;
 }
 
-function isPlanIdentityConsistent(
-  request: IssueCompositionRequest,
-  projectId: string,
-  sourceIdml: UploadedFileRecord,
-  plan: VersionedIssuePlan,
-): boolean {
-  if (plan.projectId !== projectId || plan.planId !== request.planId) return false;
-  if (plan.version !== request.planVersion || plan.isSampleData) return false;
+function isPlanIdentityConsistent(params: {
+  request: IssueCompositionRequest;
+  projectId: string;
+  sourceIdml: UploadedFileRecord;
+  plan: VersionedIssuePlan;
+}): boolean {
+  const { request, projectId, sourceIdml, plan } = params;
+  const fieldsOk = allEqual([
+    [plan.projectId, projectId],
+    [plan.planId, request.planId],
+    [plan.version, request.planVersion],
+    [plan.isSampleData, false],
+  ]);
+  if (!fieldsOk) return false;
   if (!plan.publicationTemplate) return true;
-  return plan.publicationTemplate.layoutFileId === sourceIdml.fileId && plan.publicationTemplate.layoutSha256 === sourceIdml.sha256;
+  return allEqual([
+    [plan.publicationTemplate.layoutFileId, sourceIdml.fileId],
+    [plan.publicationTemplate.layoutSha256, sourceIdml.sha256],
+  ]);
 }
 
 export function assertSourceAndPlanIdentity(request: IssueCompositionRequest, context: ResolvedIssueComposition): void {
   const { project, sourceIdml, sourceIdmlBytes, plan } = context;
-  if (project.projectId !== request.projectId || project.isSampleData) {
+  const checks = [
+    project.projectId === request.projectId && !project.isSampleData,
+    isSourceIdmlConsistent({ request, projectId: project.projectId, sourceIdml, sourceIdmlBytes }),
+    isPlanIdentityConsistent({ request, projectId: project.projectId, sourceIdml, plan }),
+  ];
+  if (checks.some((ok) => !ok)) {
     throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
   }
-  if (!isSourceIdmlConsistent(request, project.projectId, sourceIdml, sourceIdmlBytes)) {
-    throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
-  }
-  if (!isPlanIdentityConsistent(request, project.projectId, sourceIdml, plan)) {
-    throw new Error('COMPOSITION_SOURCE_OR_PLAN_IDENTITY_MISMATCH');
-  }
-}
-
-export function assertOverflowSafePreflight(request: IssueCompositionRequest, plan: VersionedIssuePlan): void {
-  if (request.producer !== 'overflow-safe-v1') return;
-  if (!request.profileRef) throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
-  if (JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
-    throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
-  }
-  validateOverflowSafeProfileRef(request.profileRef);
-  if (plan.articles.some((item) => item.locked)) throw new CompositionRefusalError('OVERFLOW_PROFILE_LOCKED_ARTICLE_UNSUPPORTED');
-  if (plan.sectionConstraints?.length) throw new CompositionRefusalError('OVERFLOW_PROFILE_SECTION_CONSTRAINT_UNSUPPORTED');
-  if (request.mode !== 'single' || request.articles.length !== 1) throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
 }
 
 function validateOverflowSafeProfileRef(profileRef: NonNullable<IssueCompositionRequest['profileRef']>): void {
@@ -194,48 +195,70 @@ function validateOverflowSafeProfileRef(profileRef: NonNullable<IssueComposition
   }
 }
 
-function isDocxMetadataMatching(
-  projectId: string,
-  requested: IssueCompositionRequest['articles'][number],
-  article: StructuredArticle,
-  sourceDocx: UploadedFileRecord,
-): boolean {
-  if (sourceDocx.fileId !== requested.docxFileId || sourceDocx.sha256 !== requested.docxSha256) return false;
-  if (sourceDocx.projectId !== projectId || sourceDocx.kind !== 'docx' || sourceDocx.status !== 'parsed') return false;
-  if (sourceDocx.isSampleData || article.isSampleData) return false;
-  return article.sourceFileId === requested.docxFileId && article.sourceSha256 === requested.docxSha256;
+function assertSingleModePlanRef(request: IssueCompositionRequest, plan: VersionedIssuePlan): void {
+  if (!request.profileRef) throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
+  if (JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
+    throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
+  }
+  validateOverflowSafeProfileRef(request.profileRef);
+  if (request.mode !== 'single' || request.articles.length !== 1) {
+    throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
+  }
 }
 
-function isDocxSourceRecordValid(
-  projectId: string,
-  requested: IssueCompositionRequest['articles'][number],
-  resolved: ResolvedCompositionArticle,
-): boolean {
-  if (!isDocxMetadataMatching(projectId, requested, resolved.article, resolved.sourceDocx)) return false;
-  return resolved.sourceDocxBytes.byteLength === resolved.sourceDocx.sizeBytes &&
-    sha256Hex(resolved.sourceDocxBytes) === requested.docxSha256;
+export function assertOverflowSafePreflight(request: IssueCompositionRequest, plan: VersionedIssuePlan): void {
+  if (request.producer !== 'overflow-safe-v1') return;
+  assertSingleModePlanRef(request, plan);
+  if (plan.articles.some((item) => item.locked)) throw new CompositionRefusalError('OVERFLOW_PROFILE_LOCKED_ARTICLE_UNSUPPORTED');
+  if (plan.sectionConstraints?.length) throw new CompositionRefusalError('OVERFLOW_PROFILE_SECTION_CONSTRAINT_UNSUPPORTED');
 }
 
-function assertArticleAndBindingIdentity(
-  projectId: string,
-  sourceIdmlFileId: string,
-  requested: IssueCompositionRequest['articles'][number],
-  resolved: ResolvedCompositionArticle | undefined,
-  binding: VersionedIssuePlan['articles'][number] | undefined,
-): asserts resolved is ResolvedCompositionArticle {
+function isDocxSourceRecordValid(params: {
+  projectId: string;
+  requested: IssueCompositionRequest['articles'][number];
+  resolved: ResolvedCompositionArticle;
+}): boolean {
+  const { projectId, requested, resolved } = params;
+  const { article, sourceDocx, sourceDocxBytes } = resolved;
+  const fieldsOk = allEqual([
+    [sourceDocx.fileId, requested.docxFileId],
+    [sourceDocx.sha256, requested.docxSha256],
+    [sourceDocx.projectId, projectId],
+    [sourceDocx.kind, 'docx'],
+    [sourceDocx.status, 'parsed'],
+    [sourceDocx.isSampleData, false],
+    [article.isSampleData, false],
+    [article.sourceFileId, requested.docxFileId],
+    [article.sourceSha256, requested.docxSha256],
+    [sourceDocxBytes.byteLength, sourceDocx.sizeBytes],
+  ]);
+  return fieldsOk && sha256Hex(sourceDocxBytes) === requested.docxSha256;
+}
+
+function assertArticleAndBindingIdentity(params: {
+  projectId: string;
+  sourceIdmlFileId: string;
+  requested: IssueCompositionRequest['articles'][number];
+  resolved: ResolvedCompositionArticle | undefined;
+  binding: VersionedIssuePlan['articles'][number] | undefined;
+}): asserts params is {
+  projectId: string;
+  sourceIdmlFileId: string;
+  requested: IssueCompositionRequest['articles'][number];
+  resolved: ResolvedCompositionArticle;
+  binding: VersionedIssuePlan['articles'][number];
+} {
+  const { projectId, sourceIdmlFileId, requested, resolved, binding } = params;
   if (!resolved || !binding || !resolved.sourceDocx || !resolved.sourceDocxBytes) {
     throw new Error('COMPOSITION_ARTICLE_OR_BINDING_IDENTITY_MISMATCH');
   }
-  if (!isDocxSourceRecordValid(projectId, requested, resolved)) {
-    throw new Error('COMPOSITION_ARTICLE_OR_BINDING_IDENTITY_MISMATCH');
-  }
-  if (
-    binding.bindingStatus !== 'confirmed' ||
-    binding.targetIssueFileId !== sourceIdmlFileId ||
-    binding.targetStoryId !== requested.targetStoryId
-  ) {
-    throw new Error('COMPOSITION_ARTICLE_OR_BINDING_IDENTITY_MISMATCH');
-  }
+  const sourceOk = isDocxSourceRecordValid({ projectId, requested, resolved });
+  const bindingOk = allEqual([
+    [binding.bindingStatus, 'confirmed'],
+    [binding.targetIssueFileId, sourceIdmlFileId],
+    [binding.targetStoryId, requested.targetStoryId],
+  ]);
+  if (!sourceOk || !bindingOk) throw new Error('COMPOSITION_ARTICLE_OR_BINDING_IDENTITY_MISMATCH');
 }
 
 function hasMatchingSegment(
@@ -244,19 +267,20 @@ function hasMatchingSegment(
   index: number,
 ): boolean {
   if (!segment) return false;
-  return (
-    block.orderIndex === index &&
-    block.sourceBlockId === segment.sourceBlockId &&
-    block.role === segment.role &&
-    block.preservationStatus === segment.preservationStatus
-  );
+  return allEqual([
+    [block.orderIndex, index],
+    [block.sourceBlockId, segment.sourceBlockId],
+    [block.role, segment.role],
+    [block.preservationStatus, segment.preservationStatus],
+  ]);
 }
 
 function assertBlockLedgerMatches(
   requested: IssueCompositionRequest['articles'][number],
   article: StructuredArticle,
 ): void {
-  const mismatch = article.segments.length !== requested.blocks.length ||
+  const mismatch =
+    article.segments.length !== requested.blocks.length ||
     requested.blocks.some((block, index) => !hasMatchingSegment(article.segments[index], block, index));
   if (mismatch) throw new Error(`COMPOSITION_BLOCK_LEDGER_MISMATCH:${requested.articleId}`);
 }
@@ -271,12 +295,12 @@ async function compileSingleRequestedArticle(params: {
   editorTransfers?: WordTransferSet;
 }): Promise<ValidatedCompiledArticle> {
   const { projectId, sourceIdmlFileId, requested, resolved, binding, capabilities, editorTransfers } = params;
-  assertArticleAndBindingIdentity(projectId, sourceIdmlFileId, requested, resolved, binding);
-  assertBlockLedgerMatches(requested, resolved.article);
+  assertArticleAndBindingIdentity({ projectId, sourceIdmlFileId, requested, resolved, binding });
+  assertBlockLedgerMatches(requested, resolved!.article);
   const compiled = await validateAndResolveCompiledArticle({
     reviewedTransfer: editorTransfers?.get(requested.articleId),
-    article: resolved.article,
-    sourceDocxBytes: Buffer.from(resolved.sourceDocxBytes),
+    article: resolved!.article,
+    sourceDocxBytes: Buffer.from(resolved!.sourceDocxBytes),
     requested,
     capabilities,
   });
@@ -304,28 +328,41 @@ export async function validateCompositionInputs(
   for (const requested of request.articles) {
     const binding = plan.articles.find((item) => item.articleId === requested.articleId);
     compiledArticles.push(await compileSingleRequestedArticle({
-      projectId: project.projectId, sourceIdmlFileId: sourceIdml.fileId,
-      requested, resolved: byId.get(requested.articleId), binding,
-      capabilities: request.capabilities, editorTransfers,
+      projectId: project.projectId,
+      sourceIdmlFileId: sourceIdml.fileId,
+      requested,
+      resolved: byId.get(requested.articleId),
+      binding,
+      capabilities: request.capabilities,
+      editorTransfers,
     }));
   }
 
   const capabilities = compiledArticles[0]!.capabilities;
-  const compositionMetadata: CompositionJobMetadata = {
-    compiledIrSchemaVersion: SCHEMA_VERSION,
-    capabilities,
-    articleLossReportDigests: compiledArticles.map((item) => ({
-      articleId: item.articleId,
-      lossReportDigest: item.lossReportDigest,
-      irRepresentationSha256: item.compilation.ir.fingerprints.representationSha256,
-    })),
+  return {
+    compiledArticles,
+    compositionMetadata: {
+      compiledIrSchemaVersion: SCHEMA_VERSION,
+      capabilities,
+      articleLossReportDigests: compiledArticles.map((item) => ({
+        articleId: item.articleId,
+        lossReportDigest: item.lossReportDigest,
+        irRepresentationSha256: item.compilation.ir.fingerprints.representationSha256,
+      })),
+    },
   };
-  return { compiledArticles, compositionMetadata };
 }
 
 export function isRecordJobIdentityMatching(record: IssueCompositionRecordV2, job: NativeJobRecord | null): job is NativeJobRecord {
-  if (!job || job.state !== 'succeeded') return false;
-  const docMatch = job.projectId === record.projectId && job.mode === 'compose-idml' && job.documentId === record.idmlSourceFileId;
-  const planMatch = job.sourceSha256 === record.idmlSourceSha256 && job.issuePlanId === record.planId && job.issuePlanVersion === record.planVersion;
-  return docMatch && planMatch && job.requestDigest === record.requestDigest;
+  if (!job) return false;
+  return allEqual([
+    [job.state, 'succeeded'],
+    [job.projectId, record.projectId],
+    [job.mode, 'compose-idml'],
+    [job.documentId, record.idmlSourceFileId],
+    [job.sourceSha256, record.idmlSourceSha256],
+    [job.issuePlanId, record.planId],
+    [job.issuePlanVersion, record.planVersion],
+    [job.requestDigest, record.requestDigest],
+  ]);
 }
