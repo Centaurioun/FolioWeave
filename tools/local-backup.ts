@@ -7,6 +7,7 @@ import {
   quarantineOrphanArtifacts,
   restoreApplicationBackup,
   restoreLocalBackup,
+  type CompleteRestoreReprovisionOptions,
 } from '../src/server/local-backup.ts';
 
 const USAGE =
@@ -15,7 +16,7 @@ const USAGE =
   'restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
   'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
-  'reprovision-restored <restored-data-root> [--init-missing]';
+  'reprovision-restored <restored-data-root> [--init-missing] [--authority-root <dir>] [--approval-store <file>] [--previous-key-sha256 <hex>]';
 
 async function runVaultOperation(
   operation: string,
@@ -38,6 +39,41 @@ async function runVaultOperation(
   return false;
 }
 
+function parseReprovisionArgs(args: string[]): CompleteRestoreReprovisionOptions {
+  let initializeIfMissing = false;
+  let authorityRoot: string | undefined;
+  let approvalStorePath: string | undefined;
+  let previousKeySha256: string | undefined;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--init-missing') {
+      if (initializeIfMissing) throw new Error(USAGE);
+      initializeIfMissing = true;
+      continue;
+    }
+    const next = args[i + 1];
+    if (!next || next.startsWith('--')) throw new Error(USAGE);
+    if (arg === '--authority-root' && authorityRoot === undefined) {
+      authorityRoot = next;
+      i += 1;
+    } else if (arg === '--approval-store' && approvalStorePath === undefined) {
+      approvalStorePath = next;
+      i += 1;
+    } else if (arg === '--previous-key-sha256' && previousKeySha256 === undefined) {
+      previousKeySha256 = next;
+      i += 1;
+    } else {
+      throw new Error(USAGE);
+    }
+  }
+  return {
+    initializeIfMissing,
+    ...(authorityRoot !== undefined ? { authorityRoot } : {}),
+    ...(approvalStorePath !== undefined ? { approvalStorePath } : {}),
+    ...(previousKeySha256 !== undefined ? { previousKeySha256 } : {}),
+  };
+}
+
 async function runMaintenanceOperation(
   operation: string,
   source: string,
@@ -49,10 +85,9 @@ async function runMaintenanceOperation(
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }
-  if (operation === 'reprovision-restored' && (!destination || destination === '--init-missing') && extra.length === 0) {
-    const result = await completeRestoreReprovision(source, {
-      initializeIfMissing: destination === '--init-missing',
-    });
+  if (operation === 'reprovision-restored') {
+    const args = destination !== undefined ? [destination, ...extra] : extra;
+    const result = await completeRestoreReprovision(source, parseReprovisionArgs(args));
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }

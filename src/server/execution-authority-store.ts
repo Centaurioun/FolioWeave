@@ -91,6 +91,18 @@ CREATE TRIGGER immutable_retirement_update BEFORE UPDATE ON retirements BEGIN SE
 CREATE TRIGGER immutable_retirement_delete BEFORE DELETE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
 `;
 
+const AUTHORITY_STATE_TABLES = [
+  'runs',
+  'approvals',
+  'admissions',
+  'reservations',
+  'dispatch_bindings',
+  'pre_intent_bindings',
+  'recovery_receipts',
+  'retirements',
+  'audit',
+] as const;
+
 function validateOpenOptions(options: {
   dataRoot: string;
   initialize?: boolean;
@@ -678,6 +690,16 @@ export function openExecutionAuthority(options: {
         return { admissionId: String(a.admission_id), jobId: String(a.job_id), approvalId: String(a.approval_id),
           requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state) };
       });
+    },
+    inspectEmptyState() {
+      if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+      verifyIdentity();
+      const nonEmptyTables: string[] = [];
+      for (const table of AUTHORITY_STATE_TABLES) {
+        const row = get(`SELECT 1 AS present FROM ${table} LIMIT 1`);
+        if (row) nonEmptyTables.push(table);
+      }
+      return { empty: nonEmptyTables.length === 0, nonEmptyTables };
     },
     close() { if (!closed) { db.close(); closed = true; } }
   };

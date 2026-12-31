@@ -1,12 +1,14 @@
-import type { Stats } from 'node:fs';
-import { lstat, mkdir, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import type { BigIntStats } from 'node:fs';
+import { lstat, mkdir, readdir, unlink } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { z } from 'zod';
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
 import { openExecutionAuthority } from '../execution-authority-store.ts';
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../native-approval-key.ts';
 import { NativeJobStore } from '../native-job-store.ts';
 import { streamHashPrivateFileWithIdentity } from '../backup-verifier.ts';
+import { CLAIM_JOURNAL_FILENAME } from '../r02/claim-journal-io.ts';
 import { APPLICATION_RESTORE_STATE, MAX_MANIFEST_BYTES } from './backup-contracts.ts';
 import {
   exists,
@@ -25,8 +27,13 @@ const RestoreStateMarkerSchema = z.object({
   authorizationResetRequired: z.literal(true),
 }).strict();
 
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+const RESTORED_APPROVAL_STORE_PATTERN = /^approval-records-restored-.+\.json$/;
+
 export interface CompleteRestoreReprovisionOptions {
   readonly authorityRoot?: string;
+  readonly approvalStorePath?: string;
+  readonly previousKeySha256?: string;
   readonly initializeIfMissing?: boolean;
   readonly now?: () => Date;
 }
@@ -46,6 +53,7 @@ interface PinnedRestoreMarker {
   readonly ino: number;
   readonly sizeBytes: number;
   readonly sha256: string;
+  readonly mtimeNs: bigint;
 }
 
 function parseRestoreStateMarker(bytes: Buffer): z.infer<typeof RestoreStateMarkerSchema> {
@@ -69,6 +77,15 @@ async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreM
   }
   const marker = parseRestoreStateMarker(bytes);
   const identity = await streamHashPrivateFileWithIdentity(markerPath, MAX_MANIFEST_BYTES, 'restore marker');
+  const markerStat = await lstat(markerPath, { bigint: true });
+  if (
+    markerStat.isSymbolicLink() ||
+    !markerStat.isFile() ||
+    markerStat.dev !== BigInt(identity.dev) ||
+    markerStat.ino !== BigInt(identity.ino)
+  ) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: restore marker changed during pinning');
+  }
   return {
     markerPath,
     approvalStoreId: marker.approvalStoreId,
@@ -76,6 +93,7 @@ async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreM
     ino: identity.ino,
     sizeBytes: identity.sizeBytes,
     sha256: identity.sha256,
+    mtimeNs: markerStat.mtimeNs,
   };
 }
 
@@ -88,6 +106,21 @@ async function assertCleanNativeJobRecovery(dataRoot: string): Promise<void> {
   const jobs = await jobStore.list();
   if (jobs.some((job) => job.state === 'running' || job.state === 'unknown-outcome')) {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: native jobs store contains unresolved running or unknown work');
+  }
+}
+
+async function assertEmptyRecoveryReceiptsDirectory(authorityRoot: string): Promise<void> {
+  const receiptsDir = join(authorityRoot, 'recovery-receipts');
+  try {
+    await requirePrivateDirectory(receiptsDir, 'execution authority recovery receipts');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority recovery-receipts directory is unsafe or missing', {
+      cause: error,
+    });
+  }
+  const entries = await readdir(receiptsDir);
+  if (entries.length > 0) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority recovery-receipts directory is not empty');
   }
 }
 
@@ -107,37 +140,88 @@ async function ensureAndVerifyFreshAuthority(
   if (inspectAuthorityStorage(resolved) !== 'present') {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: fresh execution authority must be established and verified before removing restore marker');
   }
+  let emptiness: { empty: boolean; nonEmptyTables: string[] };
   try {
     const store = openExecutionAuthority({ dataRoot: resolved });
-    store.close();
+    try {
+      emptiness = store.inspectEmptyState();
+    } finally {
+      store.close();
+    }
   } catch (error) {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority verification failed', { cause: error });
   }
+  if (!emptiness.empty) {
+    throw new Error(
+      `PREMATURE_RESTORE_MARKER_REMOVAL: execution authority contains prior state in ${emptiness.nonEmptyTables.join(', ')}`,
+    );
+  }
+  await assertEmptyRecoveryReceiptsDirectory(resolved);
 }
 
-function isPrivateRegularOwnedFile(stat: Stats | undefined): boolean {
+function isPrivateRegularOwnedFile(stat: BigIntStats | undefined): stat is BigIntStats {
   if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false;
-  if (stat.nlink !== 1) return false;
-  return (stat.mode & 0o077) === 0 && ownedByCurrentUser(stat.uid);
+  if (stat.nlink !== 1n) return false;
+  return (stat.mode & 0o077n) === 0n && ownedByCurrentUser(Number(stat.uid));
 }
 
-async function assertPrivateApprovalKeyFilePresent(dataRoot: string): Promise<void> {
+function normalizePreviousKeySha256(previousKeySha256: string | undefined): string | undefined {
+  if (previousKeySha256 === undefined) return undefined;
+  const normalized = previousKeySha256.trim().toLowerCase();
+  if (!SHA256_HEX_PATTERN.test(normalized)) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: previousKeySha256 must be a 64-character hex SHA-256 digest');
+  }
+  return normalized;
+}
+
+function stringsEqualConstantTime(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left, 'utf8');
+  const rightBuf = Buffer.from(right, 'utf8');
+  return leftBuf.length === rightBuf.length && timingSafeEqual(leftBuf, rightBuf);
+}
+
+async function assertPrivateApprovalKeyFilePresent(dataRoot: string): Promise<BigIntStats> {
   const keyPath = join(dataRoot, 'native-approval-hmac.key');
-  const stat = await lstat(keyPath).catch(() => undefined);
+  const stat = await lstat(keyPath, { bigint: true }).catch(() => undefined);
   if (!isPrivateRegularOwnedFile(stat)) {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: fresh approval HMAC key file must exist with owner-only permissions');
   }
+  return stat;
 }
 
 async function ensureAndVerifyApprovalKey(
   dataRoot: string,
+  marker: PinnedRestoreMarker,
   initializeIfMissing: boolean,
+  previousKeySha256?: string,
 ): Promise<void> {
-  const keyPath = join(dataRoot, 'native-approval-hmac.key');
-  if (!(await exists(keyPath)) && initializeIfMissing) {
-    await initializeNativeApprovalKey(dataRoot);
+  const normalizedPreviousHash = normalizePreviousKeySha256(previousKeySha256);
+  const envKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  const envKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  if ((envKey || envKeyFile) && !normalizedPreviousHash) {
+    throw new Error(
+      'PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key override requires explicit rotation verification via previousKeySha256',
+    );
   }
-  await assertPrivateApprovalKeyFilePresent(dataRoot);
+
+  const keyPath = join(dataRoot, 'native-approval-hmac.key');
+  let newlyInitialized = false;
+  if (!(await exists(keyPath)) && initializeIfMissing) {
+    try {
+      await initializeNativeApprovalKey(dataRoot);
+      newlyInitialized = true;
+    } catch (error) {
+      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key initialization failed', { cause: error });
+    }
+  }
+
+  const keyStat = await assertPrivateApprovalKeyFilePresent(dataRoot);
+  if (!newlyInitialized && keyStat.mtimeNs <= marker.mtimeNs) {
+    throw new Error(
+      'PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key predates or matches restore marker and must be rotated',
+    );
+  }
+
   let loaded: string | undefined;
   try {
     loaded = await loadNativeApprovalKey({ dataRoot, keyFile: keyPath });
@@ -146,6 +230,28 @@ async function ensureAndVerifyApprovalKey(
   }
   if (!loaded) {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key material is missing');
+  }
+
+  if (envKeyFile) {
+    let externalLoaded: string | undefined;
+    try {
+      externalLoaded = await loadNativeApprovalKey({ dataRoot, keyFile: envKeyFile });
+    } catch (error) {
+      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file verification failed', {
+        cause: error,
+      });
+    }
+    if (!externalLoaded || !stringsEqualConstantTime(loaded, externalLoaded)) {
+      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: external approval HMAC key file conflicts with data root key');
+    }
+  }
+
+  if (normalizedPreviousHash) {
+    const loadedDigest = createHash('sha256').update(loaded, 'utf8').digest();
+    const previousDigest = Buffer.from(normalizedPreviousHash, 'hex');
+    if (loadedDigest.length === previousDigest.length && timingSafeEqual(loadedDigest, previousDigest)) {
+      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval HMAC key matches previousKeySha256 and was not rotated');
+    }
   }
 }
 
@@ -156,8 +262,7 @@ function isEmptyApprovalRecordsPayload(parsed: unknown): boolean {
   return candidate.schemaVersion === 1 && Array.isArray(candidate.records) && candidate.records.length === 0;
 }
 
-async function assertNoCarriedOverApprovalGrants(dataRoot: string): Promise<void> {
-  const approvalPath = join(dataRoot, 'approval-records-v1.json');
+async function assertApprovalStoreFileEmpty(approvalPath: string): Promise<void> {
   if (!(await exists(approvalPath))) return;
   let bytes: Buffer;
   try {
@@ -176,6 +281,83 @@ async function assertNoCarriedOverApprovalGrants(dataRoot: string): Promise<void
   }
 }
 
+async function collectApprovalStorePaths(
+  dataRoot: string,
+  approvalStoreId: string,
+  approvalStorePath?: string,
+): Promise<string[]> {
+  const paths = new Set<string>([
+    join(dataRoot, 'approval-records-v1.json'),
+    join(dataRoot, `approval-records-restored-${approvalStoreId}.json`),
+  ]);
+  for (const name of await readdir(dataRoot)) {
+    if (RESTORED_APPROVAL_STORE_PATTERN.test(name)) {
+      paths.add(join(dataRoot, name));
+    }
+  }
+  if (approvalStorePath !== undefined) {
+    paths.add(requireAbsolute(approvalStorePath, 'approval store path'));
+  }
+  const envApprovalStorePath = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+  if (envApprovalStorePath) {
+    if (envApprovalStorePath.includes('\0')) {
+      throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: configured FOLIOWEAVE_APPROVAL_STORE_PATH is invalid');
+    }
+    paths.add(resolve(envApprovalStorePath));
+  }
+  return [...paths];
+}
+
+async function assertNoCarriedOverApprovalGrants(
+  dataRoot: string,
+  approvalStoreId: string,
+  approvalStorePath?: string,
+): Promise<void> {
+  const candidatePaths = await collectApprovalStorePaths(dataRoot, approvalStoreId, approvalStorePath);
+  for (const candidatePath of candidatePaths) {
+    await assertApprovalStoreFileEmpty(candidatePath);
+  }
+}
+
+async function assertNoCarriedOverApprovalClaims(dataRoot: string): Promise<void> {
+  const claimsRoot = join(dataRoot, 'approval-claims-v1');
+  if (!(await exists(claimsRoot))) return;
+  try {
+    await requirePrivateDirectory(claimsRoot, 'approval claims store');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims directory is unsafe', { cause: error });
+  }
+  for (const name of await readdir(claimsRoot)) {
+    if (name === CLAIM_JOURNAL_FILENAME) {
+      let bytes: Buffer;
+      try {
+        bytes = await readPrivateFile(join(claimsRoot, name), MAX_MANIFEST_BYTES, 'approval claims journal');
+      } catch (error) {
+        throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims journal is unsafe', { cause: error });
+      }
+      if (bytes.length > 0) {
+        throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims journal contains carried-over entries');
+      }
+      continue;
+    }
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: approval claims store contains lock files or recovery sidecars');
+  }
+}
+
+async function assertNoCarriedOverAgentProposals(dataRoot: string): Promise<void> {
+  const proposalsRoot = join(dataRoot, 'agent-proposals-v1');
+  if (!(await exists(proposalsRoot))) return;
+  try {
+    await requirePrivateDirectory(proposalsRoot, 'agent proposals store');
+  } catch (error) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: agent proposals directory is unsafe', { cause: error });
+  }
+  const entries = await readdir(proposalsRoot);
+  if (entries.length > 0) {
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: agent proposals store contains carried-over proposal, claim, or receipt files');
+  }
+}
+
 function matchesPinnedMarker(
   rechecked: { dev: number; ino: number; sizeBytes: number; sha256: string },
   marker: PinnedRestoreMarker,
@@ -188,8 +370,9 @@ function matchesPinnedMarker(
  * Enforces `FW-BACKUP-FINDING-REPROVISION-004`:
  * Keeps the server stopped (via exclusive offline lease) and preserves
  * `application-restore-state-v1.json` until fresh execution authority and
- * approval HMAC key material are established and verified, and no prior grants
- * remain. Only after all prerequisites pass is the restore marker unlinked.
+ * approval HMAC key material are established and verified, and no prior grants,
+ * claim journals, or agent proposals remain. Only after all prerequisites pass
+ * is the restore marker unlinked.
  */
 export async function completeRestoreReprovision(
   dataRoot: string,
@@ -204,8 +387,10 @@ export async function completeRestoreReprovision(
     const authorityRoot = options.authorityRoot ?? join(canonicalDataRoot, 'execution-authority-v1');
     const initializeIfMissing = options.initializeIfMissing ?? false;
     await ensureAndVerifyFreshAuthority(authorityRoot, initializeIfMissing);
-    await ensureAndVerifyApprovalKey(canonicalDataRoot, initializeIfMissing);
-    await assertNoCarriedOverApprovalGrants(canonicalDataRoot);
+    await ensureAndVerifyApprovalKey(canonicalDataRoot, marker, initializeIfMissing, options.previousKeySha256);
+    await assertNoCarriedOverApprovalGrants(canonicalDataRoot, marker.approvalStoreId, options.approvalStorePath);
+    await assertNoCarriedOverApprovalClaims(canonicalDataRoot);
+    await assertNoCarriedOverAgentProposals(canonicalDataRoot);
 
     const rechecked = await streamHashPrivateFileWithIdentity(marker.markerPath, MAX_MANIFEST_BYTES, 'restore marker');
     if (!matchesPinnedMarker(rechecked, marker)) {

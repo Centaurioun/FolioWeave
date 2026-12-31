@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
@@ -29,6 +31,35 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+const execFileAsync = promisify(execFile);
+const TSX_BIN = path.resolve('node_modules/.bin/tsx');
+const LOCAL_BACKUP_CLI = path.resolve('tools/local-backup.ts');
+
+async function plantApprovalGrant(filePath: string, projectId: string, actor = 'stale-grant'): Promise<void> {
+  const store = new LocalApprovalStore(filePath);
+  await store.load();
+  await store.create({
+    projectId,
+    documentId: 'doc-1',
+    sourceSha256: 'b'.repeat(64),
+    documentFingerprint: 'c'.repeat(64),
+    operationDigest: 'd'.repeat(64),
+    planId: 'plan-1',
+    planVersion: 1,
+    capabilities: ['mutate'],
+  }, actor, new Date(Date.now() + 60_000).toISOString());
+}
+
+async function restoreCleanBackup(root: string, name: string) {
+  const { dataRoot, project } = await buildSampleDataRoot(path.join(root, `${name}-src`));
+  const appBundle = path.join(root, `${name}-bundle`);
+  await createApplicationBackup(dataRoot, appBundle);
+  const restoredRoot = path.join(root, `${name}-restored`);
+  await restoreApplicationBackup(appBundle, restoredRoot);
+  const markerPath = path.join(restoredRoot, 'application-restore-state-v1.json');
+  const marker = JSON.parse(await readFile(markerPath, 'utf8')) as { approvalStoreId: string };
+  return { restoredRoot, markerPath, approvalStoreId: marker.approvalStoreId, project };
+}
 
 async function buildSampleDataRoot(baseDir: string) {
   const dataRoot = path.join(baseDir, 'data');
@@ -343,4 +374,314 @@ test('P39/V14 fault-tolerant recovery rolls back from corrupt latest generation 
   await assert.rejects(lstat(path.join(recovered.destination, 'native-approval-hmac.key')), { code: 'ENOENT' });
   await assert.rejects(lstat(path.join(recovered.destination, 'native-discovery-v1')), { code: 'ENOENT' });
   assert.ok((await lstat(path.join(recovered.destination, 'application-restore-state-v1.json'))).isFile());
+});
+
+test('completeRestoreReprovision rejects populated SQLite execution authority tables and non-empty recovery-receipts', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-reprov-auth-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, 'auth-src'), { mode: 0o700 });
+  const { restoredRoot, markerPath } = await restoreCleanBackup(root, 'auth');
+
+  // Provision authority with an existing run (populates runs + audit) and a fresh key
+  const authorityRoot = path.join(restoredRoot, 'execution-authority-v1');
+  await mkdir(authorityRoot, { mode: 0o700 });
+  const authority = openExecutionAuthority({ dataRoot: authorityRoot, initialize: true });
+  authority.createRun({ actorId: 'prior-operator', scope: { productionRunId: 'prod-run-1' } });
+  const stateCheck = authority.inspectEmptyState();
+  assert.equal(stateCheck.empty, false);
+  assert.ok(stateCheck.nonEmptyTables.includes('runs'));
+  assert.ok(stateCheck.nonEmptyTables.includes('audit'));
+  authority.close();
+  await mkdir(path.join(authorityRoot, 'recovery-receipts'), { mode: 0o700 });
+  await initializeNativeApprovalKey(restoredRoot);
+
+  // 1. Populated SQLite authority must fail closed and preserve marker
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*prior state/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+
+  // 2. Replace with empty authority DB, but plant a stale recovery receipt file
+  await rm(authorityRoot, { recursive: true, force: true });
+  await mkdir(authorityRoot, { mode: 0o700 });
+  const emptyAuthority = openExecutionAuthority({ dataRoot: authorityRoot, initialize: true });
+  assert.deepEqual(emptyAuthority.inspectEmptyState(), { empty: true, nonEmptyTables: [] });
+  emptyAuthority.close();
+  await mkdir(path.join(authorityRoot, 'recovery-receipts'), { mode: 0o700 });
+  const receiptFile = path.join(authorityRoot, 'recovery-receipts', 'stale-receipt.json');
+  await writeFile(receiptFile, '{"receipt":"stale"}', { mode: 0o600 });
+
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*recovery-receipts/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  assert.ok((await lstat(receiptFile)).isFile());
+
+  // 3. Clearing recovery-receipts allows reprovisioning to succeed
+  await rm(receiptFile);
+  const result = await completeRestoreReprovision(restoredRoot, { initializeIfMissing: false });
+  assert.equal(result.markerRemoved, true);
+  await assert.rejects(lstat(markerPath), { code: 'ENOENT' });
+});
+
+test('completeRestoreReprovision enforces HMAC key freshness, previousKeySha256 rotation, and env var override guards', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-reprov-key-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, 'key-src'), { mode: 0o700 });
+  const { restoredRoot, markerPath } = await restoreCleanBackup(root, 'key');
+
+  const authorityRoot = path.join(restoredRoot, 'execution-authority-v1');
+  await mkdir(authorityRoot, { mode: 0o700 });
+  openExecutionAuthority({ dataRoot: authorityRoot, initialize: true }).close();
+  await mkdir(path.join(authorityRoot, 'recovery-receipts'), { mode: 0o700 });
+  const keyPath = await initializeNativeApprovalKey(restoredRoot);
+  const keyText = (await readFile(keyPath, 'utf8')).trim();
+  const keySha256 = sha(keyText);
+  const otherKeySha256 = sha('different-previous-key-material-0000000000');
+
+  // 1. Key whose mtime predates the restore marker must be rejected
+  const markerStat = await lstat(markerPath);
+  const olderTime = new Date(markerStat.mtimeMs - 5_000);
+  await utimes(keyPath, olderTime, olderTime);
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*predates or matches/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+
+  // Restore fresh timestamp strictly newer than marker
+  const newerTime = new Date(markerStat.mtimeMs + 5_000);
+  await utimes(keyPath, newerTime, newerTime);
+
+  // 2. Matching previousKeySha256 must be rejected without leaking raw key bytes
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false, previousKeySha256: keySha256 }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /PREMATURE_RESTORE_MARKER_REMOVAL.*previousKeySha256/);
+      assert.equal(err.message.includes(keyText), false);
+      return true;
+    },
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+
+  // 3. FOLIOWEAVE_APPROVAL_HMAC_KEY without previousKeySha256 must be rejected
+  const prevEnvKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+  const prevEnvKeyFile = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+  t.after(() => {
+    if (prevEnvKey === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevEnvKey;
+    if (prevEnvKeyFile === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+    else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = prevEnvKeyFile;
+  });
+
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = keyText;
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*external approval HMAC key override/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+
+  // 4. Conflicting FOLIOWEAVE_APPROVAL_HMAC_KEY even with previousKeySha256 must be rejected
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = 'c'.repeat(44);
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false, previousKeySha256: otherKeySha256 }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
+
+  // 5. FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE without previousKeySha256 and conflicting file with previousKeySha256 must be rejected
+  const externalKeyDir = path.join(root, 'external-key-dir');
+  await mkdir(externalKeyDir, { mode: 0o700 });
+  const externalKeyFile = await initializeNativeApprovalKey(externalKeyDir);
+  process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = externalKeyFile;
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*external approval HMAC key override/,
+  );
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false, previousKeySha256: otherKeySha256 }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*conflicts/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE;
+
+  // 6. Fresh key with non-matching previousKeySha256 succeeds
+  const result = await completeRestoreReprovision(restoredRoot, {
+    initializeIfMissing: false,
+    previousKeySha256: otherKeySha256,
+  });
+  assert.equal(result.markerRemoved, true);
+  await assert.rejects(lstat(markerPath), { code: 'ENOENT' });
+});
+
+test('completeRestoreReprovision blocks restored/external approval stores, approval-claims-v1, and agent-proposals-v1 without deleting them', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-reprov-carryover-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, 'carry-src'), { mode: 0o700 });
+  const { restoredRoot, markerPath, approvalStoreId, project } = await restoreCleanBackup(root, 'carry');
+
+  const authorityRoot = path.join(restoredRoot, 'execution-authority-v1');
+  await mkdir(authorityRoot, { mode: 0o700 });
+  openExecutionAuthority({ dataRoot: authorityRoot, initialize: true }).close();
+  await mkdir(path.join(authorityRoot, 'recovery-receipts'), { mode: 0o700 });
+  await initializeNativeApprovalKey(restoredRoot);
+
+  // 1. approval-records-restored-<approvalStoreId>.json
+  const restoredApprovalFile = path.join(restoredRoot, `approval-records-restored-${approvalStoreId}.json`);
+  await plantApprovalGrant(restoredApprovalFile, project.projectId);
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  assert.ok((await lstat(restoredApprovalFile)).isFile());
+  await rm(restoredApprovalFile);
+
+  // 2. Any other approval-records-restored-*.json
+  const otherRestoredApprovalFile = path.join(restoredRoot, 'approval-records-restored-11111111-1111-4111-8111-111111111111.json');
+  await plantApprovalGrant(otherRestoredApprovalFile, project.projectId);
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  assert.ok((await lstat(otherRestoredApprovalFile)).isFile());
+  await rm(otherRestoredApprovalFile);
+
+  // 3. External approval store via options.approvalStorePath and FOLIOWEAVE_APPROVAL_STORE_PATH
+  const externalStoreDir = path.join(root, 'external-approvals');
+  await mkdir(externalStoreDir, { mode: 0o700 });
+  const externalApprovalFile = path.join(externalStoreDir, 'external-approval-records.json');
+  await plantApprovalGrant(externalApprovalFile, project.projectId);
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false, approvalStorePath: externalApprovalFile }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  assert.ok((await lstat(externalApprovalFile)).isFile());
+
+  const prevApprovalStoreEnv = process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+  t.after(() => {
+    if (prevApprovalStoreEnv === undefined) delete process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+    else process.env.FOLIOWEAVE_APPROVAL_STORE_PATH = prevApprovalStoreEnv;
+  });
+  process.env.FOLIOWEAVE_APPROVAL_STORE_PATH = externalApprovalFile;
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  delete process.env.FOLIOWEAVE_APPROVAL_STORE_PATH;
+
+  // 4. approval-claims-v1 journal, writer-lock, and recovery-tail sidecar
+  const claimsDir = path.join(restoredRoot, 'approval-claims-v1');
+  await mkdir(claimsDir, { mode: 0o700 });
+  const claimsJournal = path.join(claimsDir, 'approval-claims.journal');
+  await writeFile(claimsJournal, '{"claimId":"stale-claim"}\n', { mode: 0o600 });
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*approval claims journal/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  assert.ok((await lstat(claimsJournal)).isFile());
+  await writeFile(claimsJournal, '', { mode: 0o600 });
+
+  const claimsLock = path.join(claimsDir, 'claims.writer-lock');
+  await writeFile(claimsLock, '99999\n', { mode: 0o600 });
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*lock files or recovery sidecars/,
+  );
+  assert.ok((await lstat(claimsLock)).isFile());
+  await rm(claimsLock);
+
+  const claimsSidecar = path.join(claimsDir, 'claims.recovery-tail.11111111-1111-4111-8111-111111111111');
+  await writeFile(claimsSidecar, '{"torn":true', { mode: 0o600 });
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*lock files or recovery sidecars/,
+  );
+  assert.ok((await lstat(claimsSidecar)).isFile());
+  await rm(claimsSidecar);
+
+  // 5. agent-proposals-v1 proposal, claim, and receipt files
+  const proposalsDir = path.join(restoredRoot, 'agent-proposals-v1');
+  await mkdir(proposalsDir, { mode: 0o700 });
+  const proposalFile = path.join(proposalsDir, `${'a'.repeat(64)}.request`);
+  await writeFile(proposalFile, '{"requestKey":"stale"}', { mode: 0o600 });
+  await assert.rejects(
+    completeRestoreReprovision(restoredRoot, { initializeIfMissing: false }),
+    /PREMATURE_RESTORE_MARKER_REMOVAL.*agent proposals/,
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+  assert.ok((await lstat(proposalFile)).isFile());
+  await rm(proposalFile);
+
+  // 6. Once all carry-over artifacts are removed (leaving empty claims journal & empty proposals dir), reprovisioning succeeds
+  const result = await completeRestoreReprovision(restoredRoot, { initializeIfMissing: false });
+  assert.equal(result.markerRemoved, true);
+  await assert.rejects(lstat(markerPath), { code: 'ENOENT' });
+});
+
+test('tools/local-backup.ts reprovision-restored forwards --init-missing, --authority-root, --approval-store, and --previous-key-sha256', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-reprov-cli-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, 'cli-src'), { mode: 0o700 });
+  const { restoredRoot, markerPath, project } = await restoreCleanBackup(root, 'cli');
+
+  const customAuthorityRoot = path.join(root, 'custom-authority');
+  const externalStoreDir = path.join(root, 'cli-external-store');
+  await mkdir(externalStoreDir, { mode: 0o700 });
+  const externalApprovalFile = path.join(externalStoreDir, 'approvals.json');
+  await plantApprovalGrant(externalApprovalFile, project.projectId);
+
+  // Failing CLI run exits non-zero and preserves restore marker
+  await assert.rejects(
+    execFileAsync(TSX_BIN, [
+      LOCAL_BACKUP_CLI,
+      'reprovision-restored',
+      restoredRoot,
+      '--init-missing',
+      '--authority-root',
+      customAuthorityRoot,
+      '--approval-store',
+      externalApprovalFile,
+      '--previous-key-sha256',
+      sha('prior-key-before-restore'),
+    ]),
+    (err: unknown) => {
+      const execErr = err as { code?: number; stderr?: string };
+      assert.notEqual(execErr.code, 0);
+      assert.match(execErr.stderr ?? '', /PREMATURE_RESTORE_MARKER_REMOVAL/);
+      return true;
+    },
+  );
+  assert.ok((await lstat(markerPath)).isFile());
+
+  // Removing external approval grants allows CLI run to succeed cleanly
+  await rm(externalApprovalFile);
+  const { stdout } = await execFileAsync(TSX_BIN, [
+    LOCAL_BACKUP_CLI,
+    'reprovision-restored',
+    restoredRoot,
+    '--authority-root',
+    customAuthorityRoot,
+    '--approval-store',
+    externalApprovalFile,
+    '--previous-key-sha256',
+    sha('prior-key-before-restore'),
+  ]);
+  const parsed = JSON.parse(stdout) as {
+    markerRemoved: boolean;
+    authorityRoot: string;
+    approvalKeyVerified: boolean;
+  };
+  assert.equal(parsed.markerRemoved, true);
+  assert.equal(parsed.authorityRoot, customAuthorityRoot);
+  assert.equal(parsed.approvalKeyVerified, true);
+  await assert.rejects(lstat(markerPath), { code: 'ENOENT' });
 });
