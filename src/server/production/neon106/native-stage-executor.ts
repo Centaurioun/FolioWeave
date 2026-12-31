@@ -235,15 +235,20 @@ function compileSingleArticlePayload(
     throw new IssueError('NATIVE_ARTICLE_SOURCE_MISSING');
   }
   const targetStoryId = item.targetStoryId;
-  return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then((compiled) => ({
-    articleId: item.articleId,
-    targetStoryId,
-    blocks: compiled.compilation.ir.blocks.map((block) => ({
-      kind: block.kind === 'table' ? ('table' as const) : ('paragraph' as const),
-      text: block.text,
-      styleName: block.kind === 'paragraph' ? block.styleName ?? undefined : undefined,
-    })),
-  }));
+  return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then(({ compilation, coverage }) => {
+    if (coverage.requiresReview) throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');
+    const blocks = compilation.ir.blocks.map((block) => {
+      if (block.kind !== 'paragraph' || block.classification === 'unsupported') {
+        throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');
+      }
+      return {
+        kind: 'paragraph' as const,
+        text: block.text,
+        styleName: block.styleName ?? undefined,
+      };
+    });
+    return { articleId: item.articleId, targetStoryId, blocks };
+  });
 }
 
 async function compileComposeArticlePayloads(ctx: NativeStageContext) {
@@ -256,8 +261,8 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
   if (storyChecks.some((c) => c.checkStatus !== 'verified-active')) {
     throw new IssueError('NATIVE_STORY_TARGET_INVALID');
   }
-  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx);
   const articles = await compileComposeArticlePayloads(ctx);
+  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx);
   const receipt = await composeMultiArticle({
     runDir: ctx.runDir,
     targetDocument,
