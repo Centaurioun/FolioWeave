@@ -31,6 +31,7 @@ import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { projectNativeWordStructures } from '../native-word-structures.ts';
+import { resolveNativeWordLayout } from './native-word-layout.ts';
 import { applyOrVerifyFixedPageAssets, resolveFixedPageAssets, stageFixedPageAssets } from '../fixed-page-assets.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
 import {
@@ -52,7 +53,9 @@ import { lookupPastStep, type NativeRunStep, type RunSelectionData } from './run
 
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
 type IdmlReport = NonNullable<ReturnType<ProjectRepository['getIdmlReport']>>;
-type CompositionRecord = IssueCompositionRecordV2 & { derivativeSha256: string };
+type BoundWordLayout = NonNullable<Awaited<ReturnType<typeof resolveNativeWordLayout>>>;
+type StructuralComposition = IssueCompositionRecordV2 & { derivativeSha256: string; inputKind?: never };
+type CompositionRecord = StructuralComposition | BoundWordLayout;
 
 export interface NativeStageExecutionOptions {
   readonly expectedDigest?: string;
@@ -233,6 +236,7 @@ async function resolveStageRunner(ctx: {
 function compileSingleArticlePayload(
   repo: ProjectRepository,
   item: IssuePlan['articles'][number],
+  requireNativeProjection: boolean,
 ) {
   const article = repo.getArticle(item.articleId);
   const file = article ? repo.getFile(article.sourceFileId) : undefined;
@@ -242,7 +246,7 @@ function compileSingleArticlePayload(
   }
   const targetStoryId = item.targetStoryId;
   return compileArticleForComposition({ article, sourceDocxBytes: bytes }).then(async (artifact) => {
-    if (artifact.coverage.requiresReview) {
+    if (requireNativeProjection || artifact.coverage.requiresReview) {
       const blocks = await projectNativeWordStructures(bytes, artifact);
       return { articleId: item.articleId, targetStoryId, blocks };
     }
@@ -262,7 +266,7 @@ function compileSingleArticlePayload(
 
 async function compileComposeArticlePayloads(ctx: NativeStageContext) {
   const sorted = [...ctx.plan.articles].sort((a, b) => a.position - b.position);
-  return Promise.all(sorted.map((item) => compileSingleArticlePayload(ctx.repo, item)));
+  return Promise.all(sorted.map((item) => compileSingleArticlePayload(ctx.repo, item, ctx.composition.inputKind === 'bound-template')));
 }
 
 async function resolveAutomaticPlannedImages(ctx: NativeStageContext, layoutPath: string | null) {
@@ -621,7 +625,7 @@ async function ensurePrivateRunDir(root: string, runRef: string): Promise<string
 
 function resolveCompositionForRun(repo: ProjectRepository, plan: IssuePlan): CompositionRecord {
   const records = repo.listIssueCompositions(plan.projectId).filter(
-    (r): r is CompositionRecord =>
+    (r): r is StructuralComposition =>
       isIssueCompositionRecordComplete(r) &&
       r.planId === plan.planId &&
       r.planVersion === plan.version &&
@@ -794,7 +798,11 @@ export async function advanceNativeStage(
   if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
   try {
     const plan = await resolvePlanForNativeRun(root, repo, selection);
-    const composition = resolveCompositionForRun(repo, plan);
+    const boundLayout = await resolveNativeWordLayout(root, repo, selection, plan);
+    if (boundLayout && (!isExplicitAutoLocalMode(options.env ?? process.env) || options.nativeDocumentId !== undefined)) {
+      throw new IssueError('NATIVE_WORD_LAYOUT_AUTOMATIC_DERIVATIVE_REQUIRED');
+    }
+    const composition = boundLayout ?? resolveCompositionForRun(repo, plan);
     const ledger = await loadOrInitLedger({ root, selection, plan, composition });
     const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
     const { nextStage, currentDigest } = selectTargetStageAndVerifyDigest({

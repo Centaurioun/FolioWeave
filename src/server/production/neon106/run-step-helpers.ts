@@ -325,6 +325,7 @@ export function checkPlanAndSourceReadiness(ctx: {
   selection: RunSelectionData;
   key: PlanScopeKey;
   rules: PolicyRules;
+  nativeSourcesVerified?: boolean;
 }): StepResult | null {
   const { repo, plan, selection, key, rules } = ctx;
   const hasExistingComposition = repo
@@ -339,7 +340,7 @@ export function checkPlanAndSourceReadiness(ctx: {
   }
   const rows = reviewIssueSources(repo, plan);
   const hasCriticalFinding = rows.some((r) =>
-    r.findings.some((f) => f === 'partial_import' || f === 'missing_or_changed_manuscript'),
+    r.findings.some((f) => f === 'missing_or_changed_manuscript' || (f === 'partial_import' && !ctx.nativeSourcesVerified)),
   );
   if (hasCriticalFinding) return makeStopResult(selection, 'review-sources', key);
   return null;

@@ -42,14 +42,11 @@ function sha256Hex(bytes: Buffer): string {
 }
 
 async function ensureMaterializedDerivativeIdml(
-  root: string,
+  bytes: Buffer,
   runDir: string,
-  artifactId: string,
   expectedSha256: string,
   storyIds: readonly string[],
 ): Promise<{ filePath: string; storyAnchors: ReadonlyMap<string, string> }> {
-  const reader = await LocalArtifactStore.openProductionReader(path.join(root, 'artifacts-v1'));
-  const bytes = await reader.read(artifactId);
   if (sha256Hex(bytes) !== expectedSha256) {
     throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
   }
@@ -110,6 +107,17 @@ async function openTargetDocumentInNativeHost(params: {
   };
 }
 
+async function readNativeComposeInput(ctx: NativeStageContext): Promise<Buffer> {
+  if (ctx.composition.inputKind === 'bound-template') {
+    const bytes = ctx.repo.getFileBuffer(ctx.composition.idmlSourceFileId);
+    if (!bytes) throw new IssueError('NATIVE_WORD_LAYOUT_SOURCE_CHANGED');
+    return bytes;
+  }
+  if (!ctx.composition.derivativeArtifactId) throw new IssueError('COMPOSITION_DERIVATIVE_MISSING');
+  const reader = await LocalArtifactStore.openProductionReader(path.join(ctx.root, 'artifacts-v1'));
+  return reader.read(ctx.composition.derivativeArtifactId);
+}
+
 export async function resolveOrOpenComposeTargetDocument(
   ctx: NativeStageContext,
   storyIds: readonly string[],
@@ -125,15 +133,9 @@ export async function resolveOrOpenComposeTargetDocument(
       filePath: filePath ?? ctx.ledger.stages.native_compose?.workingDocumentPath ?? null,
     };
   }
-  if (!ctx.composition.derivativeArtifactId) {
-    throw new IssueError('COMPOSITION_DERIVATIVE_MISSING');
-  }
+  const bytes = await readNativeComposeInput(ctx);
   const { filePath, storyAnchors } = await ensureMaterializedDerivativeIdml(
-    ctx.root,
-    ctx.runDir,
-    ctx.composition.derivativeArtifactId,
-    ctx.composition.derivativeSha256,
-    storyIds,
+    bytes, ctx.runDir, ctx.composition.derivativeSha256, storyIds,
   );
   const target = await openTargetDocumentInNativeHost({
     runDir: ctx.runDir,

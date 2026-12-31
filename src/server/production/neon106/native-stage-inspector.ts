@@ -14,6 +14,7 @@ import {
   resolveNextNativeStageFromLedger,
   resolvePlanIdFromSavedRecipe,
 } from './native-run-stages.ts';
+import { resolveNativeWordLayout } from './native-word-layout.ts';
 import { computeNativeStageDigest } from './native-stage-executor.ts';
 import { lookupPastStep, NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS, type RunSelectionData } from './run-storage.ts';
 
@@ -46,7 +47,8 @@ export async function inspectNativeStages(
   repo: ProjectRepository,
   selection: RunSelectionData,
 ) {
-  const { plan, composition } = await resolveRunPlanAndComposition(root, repo, selection);
+  const { plan, composition: structural } = await resolveRunPlanAndComposition(root, repo, selection);
+  const composition = await resolveNativeWordLayout(root, repo, selection, plan) ?? structural;
   const proposalStages = await Promise.all(
     PROPOSAL_RUN_STEPS.map(async (step) => {
       const receipt = await lookupPastStep(root, selection, step);
@@ -113,6 +115,7 @@ export async function inspectNativeStages(
     planVersion: plan.version,
     compositionId: compId,
     derivativeSha256: compSha,
+    compositionInput: composition && 'inputKind' in composition ? 'bound-template' : compId ? 'composed-idml' : null,
     totalSteps: RUN_STEPS.length,
     stages: [...proposalStages, ...nativeStages],
     blocked,

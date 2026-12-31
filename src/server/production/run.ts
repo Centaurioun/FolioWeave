@@ -18,6 +18,7 @@ import type { ProjectRepository } from '../repository.ts';
 import { IssueError, IssueKey } from './issue.ts';
 import { ImageBatch, AutomaticStyles } from './drafts.ts';
 import { plannedImageSource } from '../issue-image-plan.ts';
+import { checkNativeWordLayoutSources } from './neon106/native-word-layout.ts';
 import { resolveFixedPageAssets } from './fixed-page-assets.ts';
 import { PagePolicy, planPages } from './pages.ts';
 import {
@@ -86,6 +87,7 @@ export const Recipe = z.object({
   layout: template.optional(),
   references: TemplateComparison.shape.references.optional(),
   policy: PagePolicy.optional(),
+  nativeWordStructures: z.literal(true).optional(),
   excludedStories: z.array(ProposalHash).max(200).default([]),
   images: ImageBatch.pick({ sources: true, allowedFrames: true, minimumPpi: true, maximumEmptyPercent: true }).optional(),
   styleHistory: StyleHistory.optional(),
@@ -244,9 +246,17 @@ async function checkPreLayoutReadiness(ctx: {
   rules: PolicyRules;
 }): Promise<StepResult | null> {
   const { repo, plan, selection, key, recipe, receipts, rules } = ctx;
-  const readinessStop = checkPlanAndSourceReadiness({ repo, plan, selection, key, rules });
+  if (recipe.nativeWordStructures) {
+    const finding = await checkNativeWordLayoutSources(repo, plan);
+    if (finding) return makeStopResult(selection, 'review-word-transfer', {
+      ...key, ...finding, next: 'inspect_word_objects',
+    });
+  }
+  const readinessStop = checkPlanAndSourceReadiness({
+    repo, plan, selection, key, rules, nativeSourcesVerified: recipe.nativeWordStructures,
+  });
   if (readinessStop) return readinessStop;
-  if (receipts.has('bind_stories') || receipts.has('plan_images')) return null;
+  if (recipe.nativeWordStructures || receipts.has('bind_stories') || receipts.has('plan_images')) return null;
   return reviewPendingManuscripts({
     repo,
     plan,
@@ -311,6 +321,12 @@ async function advanceWithLayout(ctx: {
     recipeImages: recipe.images,
   });
   if (layoutAndImageResult) return layoutAndImageResult;
+
+  if (recipe.nativeWordStructures) {
+    return makeStopResult(selection, 'native-word-layout-ready', {
+      ...selected, next: 'inspect_native_stages', nativeLayoutVerified: false,
+    });
+  }
 
   return finalizeComposeOffer({
     root,
