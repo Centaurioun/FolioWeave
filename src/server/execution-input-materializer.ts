@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
-import { createStandaloneAuxiliaryFsFallback, type FencedAuxiliaryFs } from './fenced-auxiliary-fs.ts';
+import {
+  assertAuxiliaryFsFenceBinding,
+  createFencedAuxiliaryFs,
+  createStandaloneAuxiliaryFsFallback,
+  type FencedAuxiliaryFs,
+} from './fenced-auxiliary-fs.ts';
+import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const unsafe = (): never => { throw new Error('EXECUTION_INPUT_UNSAFE'); };
@@ -32,14 +38,19 @@ export async function materializeExecutionInput(
   bytes: Buffer,
   sha256: string,
   extension: 'docx' | 'idml',
-  options?: { readonly auxiliaryFs?: FencedAuxiliaryFs },
+  options?: { readonly auxiliaryFs?: FencedAuxiliaryFs; readonly fenceToken?: WriterFenceToken },
 ): Promise<string> {
+  assertWriterFenceToken(options?.fenceToken);
+  if (options?.auxiliaryFs && options?.fenceToken) {
+    assertAuxiliaryFsFenceBinding(options.auxiliaryFs, options.fenceToken);
+  }
   if (!isAbsolute(dataRoot) || resolve(dataRoot) !== dataRoot || !/^[a-f0-9]{64}$/.test(sha256) ||
       !['docx', 'idml'].includes(extension) || !Buffer.isBuffer(bytes) || hash(bytes) !== sha256) unsafe();
   await privateDirectory(dataRoot);
   const directory = join(dataRoot, 'execution-inputs-v1');
   const target = join(directory, sha256 + '.' + extension);
-  const auxiliaryFs = options?.auxiliaryFs ?? createStandaloneAuxiliaryFsFallback();
+  const auxiliaryFs = options?.auxiliaryFs
+    ?? (options?.fenceToken ? createFencedAuxiliaryFs(options.fenceToken) : createStandaloneAuxiliaryFsFallback());
   await auxiliaryFs.publishImmutable(target, bytes, {
     allowExisting: true,
     requireCanonicalParent: true,
