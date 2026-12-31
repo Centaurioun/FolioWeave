@@ -5,6 +5,7 @@ import { apiFetch } from '../lib/local-api-token.ts';
 export function LocalPairingPage() {
   const [secret, setSecret] = useState('');
   const [message, setMessage] = useState('');
+  const [paired, setPaired] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function pair(event: FormEvent<HTMLFormElement>) {
@@ -21,25 +22,34 @@ export function LocalPairingPage() {
         body: JSON.stringify({ pairingSecret: secret }),
       });
       setSecret('');
-      setMessage(response.ok ? 'Local owner session established.' : 'Pairing was refused. Check the local pairing configuration.');
+      setPaired(response.ok);
+      setMessage(response.ok ? 'Bu tarayıcı eşleştirildi.' : 'Eşleştirme reddedildi. Bu çalışma alanının anahtarını kontrol edin.');
     } catch {
       setSecret('');
-      setMessage('Pairing could not be completed.');
+      setMessage('Eşleştirme tamamlanamadı. Yerel sunucu bağlantısını kontrol edin.');
     } finally {
       setBusy(false);
     }
   }
 
-  return <main style={{ maxWidth: 480, margin: '4rem auto', padding: '1.5rem', fontFamily: 'system-ui, sans-serif' }}>
-    <h1>FolioWeave local pairing</h1>
-    <p>Enter the local pairing secret to establish an owner session for this browser.</p>
-    <form onSubmit={pair}>
-      <label htmlFor="local-pairing-secret">Local pairing secret</label>
-      <input id="local-pairing-secret" name="pairingSecret" type="password" autoComplete="off" spellCheck={false}
-        value={secret} onChange={(event) => setSecret(event.target.value)} required
-        style={{ display: 'block', boxSizing: 'border-box', width: '100%', margin: '0.5rem 0 1rem', padding: '0.7rem' }} />
-      <button type="submit" disabled={busy || !secret}>{busy ? 'Pairing…' : 'Pair this browser'}</button>
-    </form>
+  return <main lang="tr" className="mx-auto mt-16 max-w-lg space-y-5 px-6 text-stone-900">
+    <h1 className="text-2xl font-semibold">FolioWeave yerel eşleştirme</h1>
+    {!paired && <>
+      <p>Bu çalışma alanına ait anahtarı girin. Anahtarı sohbet üzerinden paylaşmayın.</p>
+      <form onSubmit={pair} className="space-y-3">
+        <label className="block font-medium" htmlFor="local-pairing-secret">Yerel eşleştirme anahtarı</label>
+        <input id="local-pairing-secret" name="pairingSecret" type="password" autoComplete="off" spellCheck={false}
+          value={secret} onChange={(event) => setSecret(event.target.value)} required disabled={busy}
+          className="block w-full rounded border border-stone-500 bg-white p-3" />
+        <button className="rounded bg-stone-900 px-4 py-3 text-white disabled:opacity-60"
+          type="submit" disabled={busy || !secret}>{busy ? 'Eşleştiriliyor…' : 'Bu tarayıcıyı eşleştir'}</button>
+      </form>
+    </>}
     <p role="status" aria-live="polite">{message}</p>
+    {paired && <div className="space-y-4">
+      <p>Proje ve dosya işlemleri ayrı onay gerektirir. Önerileri incelemek işlem başlatmaz.</p>
+      <a href="/#oneriler" className="block font-semibold underline">Bekleyen önerileri incele</a>
+      <a className="inline-block rounded bg-stone-900 px-4 py-3 text-white" href="/">Çalışma alanına dön</a>
+    </div>}
   </main>;
 }
