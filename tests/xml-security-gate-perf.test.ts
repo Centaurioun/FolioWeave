@@ -181,8 +181,11 @@ async function buildMultiPartSyntheticDocx(): Promise<{
 }
 
 /**
- * Reference baseline reproducing the pre-optimization 4x allocating `for-of` XML 1.0 character scan.
+ * Reference baseline reproducing the pre-optimization 2x UTF-8 buffer decode and
+ * 4x allocating `for-of` XML 1.0 character scan eliminated by ValidatedXmlDocument.
  */
+const baselineUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
 function legacyForOfXml10Scan(text: string): number {
   let count = 0;
   for (const character of text) {
@@ -200,6 +203,40 @@ function legacyForOfXml10Scan(text: string): number {
     count += 1;
   }
   return count;
+}
+
+function measureSinglePassMs(storyBuffers: readonly Buffer[]): number {
+  resetXmlSecurityGateMetrics();
+  const t0 = performance.now();
+  for (let i = 0; i < storyBuffers.length; i += 1) {
+    decodeAndValidateXmlDocument(storyBuffers[i]!, `Stories/Story_uStory${i}.xml`);
+  }
+  const elapsedMs = performance.now() - t0;
+  const metrics = getXmlSecurityGateMetrics();
+  assert.equal(metrics.decodeCount, storyBuffers.length);
+  assert.equal(metrics.charScanCount, storyBuffers.length);
+  assert.equal(metrics.structureScanCount, storyBuffers.length);
+  return elapsedMs;
+}
+
+function measureLegacyBaselineMs(storyBuffers: readonly Buffer[]): number {
+  const t0 = performance.now();
+  let sink = 0;
+  for (let decodePass = 0; decodePass < 2; decodePass += 1) {
+    for (let i = 0; i < storyBuffers.length; i += 1) {
+      const decoded = baselineUtf8Decoder.decode(storyBuffers[i]!);
+      sink += legacyForOfXml10Scan(decoded);
+      sink += legacyForOfXml10Scan(decoded);
+    }
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(sink > 0);
+  return elapsedMs;
+}
+
+function medianMs(samples: readonly number[]): number {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)]!;
 }
 
 test('Single-pass scan-count regression: inspectIdmlBuffer performs exactly 1 decode, 1 char scan, 1 depth scan per XML entry with 0 parser allocations on 400-story synthetic IDML', async () => {
@@ -268,42 +305,28 @@ test('Single-pass scan-count regression: parseDocxBuffer, buildDocxContentLedger
   assert.equal(compileMetrics.parserInstantiationCount, 0, 'compileDocxFidelity: 0 new SafeXmlParser allocations');
 });
 
-test('Throughput benchmark: single-pass charCodeAt decodeAndValidateXmlDocument achieves >= 5x speedup over 4x allocating for-of baseline on 400 synthetic Story XML entries (~16.20 MiB UTF-8)', async () => {
+test('Throughput benchmark: single-pass charCodeAt decodeAndValidateXmlDocument achieves >= 5x speedup over 2x decode + 4x allocating for-of baseline on 400 synthetic Story XML entries (~16.20 MiB UTF-8)', async () => {
   const { storyBuffers, totalStoryUtf8Bytes } = await build400StorySyntheticIdml();
-  const decodedStrings = storyBuffers.map((buf) => buf.toString('utf8'));
 
   // Warm-up both paths to stabilize V8 JIT
   for (let i = 0; i < 10; i += 1) {
     decodeAndValidateXmlDocument(storyBuffers[i]!, `Stories/Story_warmup_${i}.xml`);
-    legacyForOfXml10Scan(decodedStrings[i]!);
+    legacyForOfXml10Scan(baselineUtf8Decoder.decode(storyBuffers[i]!));
   }
 
-  // Measure single-pass decode + charCodeAt + structure/depth gate
-  resetXmlSecurityGateMetrics();
-  const t0Fast = performance.now();
-  for (let i = 0; i < storyBuffers.length; i += 1) {
-    decodeAndValidateXmlDocument(storyBuffers[i]!, `Stories/Story_uStory${i}.xml`);
+  // Interleave 3 trials so shared-runner CPU jitter or GC pauses affect both paths symmetrically
+  const fastSamples: number[] = [];
+  const baselineSamples: number[] = [];
+  for (let trial = 0; trial < 3; trial += 1) {
+    fastSamples.push(measureSinglePassMs(storyBuffers));
+    baselineSamples.push(measureLegacyBaselineMs(storyBuffers));
   }
-  const fastMs = performance.now() - t0Fast;
-  const fastMetrics = getXmlSecurityGateMetrics();
-  assert.equal(fastMetrics.decodeCount, storyBuffers.length);
-  assert.equal(fastMetrics.charScanCount, storyBuffers.length);
-  assert.equal(fastMetrics.structureScanCount, storyBuffers.length);
 
-  // Measure 4x allocating for-of baseline
-  const t0Baseline = performance.now();
-  let sink = 0;
-  for (let pass = 0; pass < 4; pass += 1) {
-    for (let i = 0; i < decodedStrings.length; i += 1) {
-      sink += legacyForOfXml10Scan(decodedStrings[i]!);
-    }
-  }
-  const baselineMs = performance.now() - t0Baseline;
-  assert.ok(sink > 0);
-
+  const fastMs = medianMs(fastSamples);
+  const baselineMs = medianMs(baselineSamples);
   const speedup = baselineMs / fastMs;
   assert.ok(
     speedup >= 5,
-    `Expected >= 5x speedup over 4x for-of baseline on ${(totalStoryUtf8Bytes / (1024 * 1024)).toFixed(2)} MiB UTF-8 payload, got ${speedup.toFixed(2)}x (single-pass: ${fastMs.toFixed(2)} ms vs 4x for-of: ${baselineMs.toFixed(2)} ms)`,
+    `Expected >= 5x speedup over 2x decode + 4x for-of baseline on ${(totalStoryUtf8Bytes / (1024 * 1024)).toFixed(2)} MiB UTF-8 payload, got ${speedup.toFixed(2)}x (median single-pass: ${fastMs.toFixed(2)} ms vs median baseline: ${baselineMs.toFixed(2)} ms)`,
   );
 });
