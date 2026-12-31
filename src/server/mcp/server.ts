@@ -33,15 +33,18 @@ function serializeBoundedOutput(schema: z.ZodTypeAny, value: unknown, validation
 }
 
 /** Create a read-only MCP facade over the existing project repository. */
-export function createFolioWeaveMcpServer(repository: ProjectRepository): McpServer {
+export function createFolioWeaveMcpServer(repository: ProjectRepository, read: () => Promise<ProjectRepository> = async () => repository): McpServer {
   const server = new McpServer({ name: 'folioweave-services', version: '1.0.0' });
 
   server.registerTool('list_projects', {
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     title: 'List FolioWeave projects',
     description: 'List projects visible to this local FolioWeave process. Returns names and project identity only.',
     inputSchema: z.object({}).strict(),
   }, async () => {
-    const records = repository.listProjects();
+    const current = await read().catch(() => null);
+    if (!current) return { isError: true, content: [{ type: 'text', text: 'WORKSPACE_UNAVAILABLE' }] };
+    const records = current.listProjects();
     if (records.length > MCP_OUTPUT_LIMITS.projects) return { isError: true, content: [{ type: 'text', text: `Project result exceeds limit (${MCP_OUTPUT_LIMITS.projects})` }] };
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId, name, publicationTitle, createdAt, isSampleData,
@@ -55,11 +58,14 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository): McpSer
   });
 
   server.registerTool('get_project_overview', {
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     title: 'Get project structural overview',
     description: 'Return bounded project, file identity, and issue-plan metadata. Never returns manuscript text, source bytes, or binary assets.',
     inputSchema: z.object({ projectId: ProjectId }).strict(),
   }, async ({ projectId }) => {
-    const overview = repository.getProjectOverview(projectId);
+    const current = await read().catch(() => null);
+    if (!current) return { isError: true, content: [{ type: 'text', text: 'WORKSPACE_UNAVAILABLE' }] };
+    const overview = current.getProjectOverview(projectId);
     if (!overview) return { isError: true, content: [{ type: 'text', text: 'Project not found' }] };
     if (overview.files.length > MCP_OUTPUT_LIMITS.filesPerProject || overview.issuePlans.length > MCP_OUTPUT_LIMITS.plansPerProject) {
       return { isError: true, content: [{ type: 'text', text: `Project overview exceeds result limits (files ${MCP_OUTPUT_LIMITS.filesPerProject}, plans ${MCP_OUTPUT_LIMITS.plansPerProject})` }] };
