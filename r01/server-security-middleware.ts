@@ -13,6 +13,7 @@ import { getCookie, LOCAL_SERVER_HOST } from './server-context.ts';
 
 export const READ_ONLY_API_ROUTES: ReadonlyArray<[string, RegExp]> = [
   ['GET', /^\/api\/health$/],
+  ['GET', /^\/api\/composition-profiles$/],
   ['GET', /^\/api\/projects$/],
   ['GET', /^\/api\/projects\/[^/]+$/],
   ['GET', /^\/api\/files\/[^/]+\/inspection$/],

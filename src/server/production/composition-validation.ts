@@ -18,7 +18,7 @@ import {
   validateAndResolveCompiledArticle,
   type ValidatedCompiledArticle,
 } from '../compiled-manuscript-composition.ts';
-import { resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
+import { isMultiArticleOverflowProfile, resolveOverflowSafeProfile } from '../overflow-composition-profile.ts';
 import type { WordTransferSet } from '../word-template-transfer.ts';
 
 export interface ResolvedCompositionArticle {
@@ -187,9 +187,11 @@ export function assertSourceAndPlanIdentity(request: IssueCompositionRequest, co
   }
 }
 
-function validateOverflowSafeProfileRef(profileRef: NonNullable<IssueCompositionRequest['profileRef']>): void {
+function validateOverflowSafeProfileRef(
+  profileRef: NonNullable<IssueCompositionRequest['profileRef']>,
+): ReturnType<typeof resolveOverflowSafeProfile> {
   try {
-    resolveOverflowSafeProfile(profileRef);
+    return resolveOverflowSafeProfile(profileRef);
   } catch (error) {
     throw new Error(`COMPOSITION_PROFILE_PREFLIGHT_INVALID:${(error as CompositionRefusalError).refusalCode ?? 'UNKNOWN'}`);
   }
@@ -200,7 +202,8 @@ function assertSingleModePlanRef(request: IssueCompositionRequest, plan: Version
   if (JSON.stringify(plan.compositionProfileRef) !== JSON.stringify(request.profileRef)) {
     throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
   }
-  validateOverflowSafeProfileRef(request.profileRef);
+  const resolvedProfile = validateOverflowSafeProfileRef(request.profileRef);
+  if (isMultiArticleOverflowProfile(resolvedProfile)) return;
   if (request.mode !== 'single' || request.articles.length !== 1) {
     throw new Error('COMPOSITION_PROFILE_PREFLIGHT_INVALID:PLAN_BINDING_MISMATCH');
   }

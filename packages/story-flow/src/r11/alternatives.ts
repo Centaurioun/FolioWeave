@@ -426,7 +426,9 @@ export function createLayoutWorkspace(
     pageBoundsByPage,
     obstaclesByPage,
     occupiedPageIndices,
-    sanitizedStoryPrefix: sanitizeStoryIdForIdmlSelf(input.storyId),
+    sanitizedStoryPrefix: input.generatedIdPrefix && /^[A-Za-z0-9._-]+$/.test(input.generatedIdPrefix)
+      ? input.generatedIdPrefix
+      : sanitizeStoryIdForIdmlSelf(input.storyId),
     usedSelfIds: collectUsedSelfIds(input),
     frameCursor: 0,
     nextPageIndex: Math.max(initialMaxPageIndex + 1, input.existingTotalPageCount ?? 0),

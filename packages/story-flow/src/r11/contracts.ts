@@ -295,6 +295,7 @@ export interface SolveOverflowLayoutInput {
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;
+  readonly generatedIdPrefix?: string;
 }
 
 export interface WrappedLine {

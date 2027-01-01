@@ -1,4 +1,3 @@
-import { parseSafeXml } from '../../packages/idml-core/src/xml-security-gate.ts';
 import { reconcileEditorialContent } from './editorial-reconciliation.ts';
 import crypto from 'node:crypto';
 import {
@@ -7,28 +6,17 @@ import {
   type DocxLedgerProjectionResult,
 } from '../../packages/docx-core/src/index.ts';
 import {
-  composeMultiFrameIdmlFromOverflowLayout,
-  extractStoryParagraphsFromXml,
-} from '../../packages/idml-core/src/composer/multi-frame.ts';
-import {
-  invertTransform,
-  parseAffineTransform,
-  polygonBounds,
-  transformBounds,
-  transformPolygon,
-} from '../../packages/idml-core/src/geometry.ts';
-import {
   inspectIdmlArchiveSession,
   withIdmlArchiveSessionScope,
 } from '../../packages/idml-core/src/index.ts';
 import {
   analyzeStoryFlows,
   DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-  solveOverflowLayout,
+  type OverflowLayoutResult,
 } from '../../packages/story-flow/src/index.ts';
 import {
   canonicalizeIssueCompositionProposal,
-  resolveIssueCompositionStyleMapping,
+  type CompositionProfileCatalogItem,
   type CompositionProfileRef,
   type IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
@@ -44,8 +32,21 @@ import {
   type ValidatedCompiledArticle,
 } from './compiled-manuscript-composition.ts';
 import { validateIssueCompositionOutput } from './issue-composition-qc.ts';
+import {
+  resolveIdmlDerivedTypography,
+  type ResolvedIdmlDerivedTypography,
+} from './overflow-profile-geometry.ts';
+import {
+  aggregateOverflowLayoutSummary,
+  assertRequestArticleCardinality,
+  assertSourceStoryChainValid,
+  composeSingleArticleOverflowStep,
+  validateArticleStyleMappingsAgainstReport,
+  verifyComposedArticleOutput,
+  type ValidatedOverflowArticle,
+} from './overflow-composition-steps.ts';
 
-export { CompositionRefusalError };
+export { CompositionRefusalError, resolveIdmlDerivedTypography, type ResolvedIdmlDerivedTypography };
 
 const sha256 = (value: Buffer | string) => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -82,13 +83,89 @@ export const OVERFLOW_SAFE_V1_PROFILE_REF: CompositionProfileRef = Object.freeze
   profileContentSha256: sha256(canonicalizeIssueCompositionProposal(OVERFLOW_SAFE_V1_PROFILE_CONTENT)),
 });
 
-export function resolveOverflowSafeProfile(reference: CompositionProfileRef): typeof OVERFLOW_SAFE_V1_PROFILE_CONTENT {
-  if (reference.profileId !== OVERFLOW_SAFE_V1_PROFILE_REF.profileId ||
-      reference.profileVersion !== OVERFLOW_SAFE_V1_PROFILE_REF.profileVersion ||
-      reference.profileContentSha256 !== OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256) {
-    throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
+/** Server-owned v2 policy deriving typography and gutters from the inspected IDML archive. */
+export const OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT = Object.freeze({
+  profileId: 'overflow-safe-idml-derived-v2',
+  profileVersion: 2,
+  policyVersion: 'folioweave-overflow-policy-v2',
+  implementationId: 'story-flow-solver-v2+idml-multi-frame-composer-v1',
+  typographySource: 'idml-derived',
+  fallbackTypography: Object.freeze({
+    ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    marginsPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.marginsPt }),
+    insetPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt }),
+  }),
+  geometry: Object.freeze({
+    continuationPage: 'match-inspected-initial-page-v1',
+    allowFrameExpansion: false,
+    allowPageExpansion: true,
+    maxContinuationFrames: 0,
+    maxContinuationPages: 10,
+    targetPageBudget: 64,
+    deriveColumnGutterFromFrame: true,
+    fallbackColumnGutterPt: 12,
+  }),
+  multiFrameSourceAllowed: true,
+  multiArticleIssueAllowed: true,
+} as const);
+
+export const OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_REF: CompositionProfileRef = Object.freeze({
+  profileId: OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.profileId,
+  profileVersion: OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.profileVersion,
+  profileContentSha256: sha256(canonicalizeIssueCompositionProposal(OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT)),
+});
+
+export type OverflowSafeProfileContent =
+  | typeof OVERFLOW_SAFE_V1_PROFILE_CONTENT
+  | typeof OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT;
+
+export function isMultiArticleOverflowProfile(profile: OverflowSafeProfileContent): boolean {
+  return profile.profileId === OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.profileId;
+}
+
+export function listCompositionProfiles(): CompositionProfileCatalogItem[] {
+  return [
+    {
+      profileRef: { ...OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_REF },
+      producer: 'overflow-safe-v1',
+      labelTr: 'Taşma güvenli (IDML tipografi türetimli · v2)',
+      descriptionTr:
+        'Gövde punto, satır aralığı ve sütun boşluğunu hedef IDML stillerinden ve çerçeve geometrisinden türetir; çok çerçeveli kaynak öyküleri ve çoklu makale sayılarını destekler. Tablo ve sonnot içeren DOCX blokları güvenlik gereği reddedilir.',
+      typographySource: 'idml-derived',
+      supportsMultiFrameSource: true,
+      supportsMultiArticleIssue: true,
+      supportedDocxPolicy: 'paragraphs-only-no-tables-or-endnotes',
+    },
+    {
+      profileRef: { ...OVERFLOW_SAFE_V1_PROFILE_REF },
+      producer: 'overflow-safe-v1',
+      labelTr: 'Taşma güvenli (sabit 10pt/14pt · v1 uyumluluk)',
+      descriptionTr:
+        'Geriye dönük uyumluluk profili: tek makale ve tek kaynak çerçeve için sabit 10pt/14pt tipografi ve 0pt sütun boşluğu kullanır.',
+      typographySource: 'fixed-v1',
+      supportsMultiFrameSource: false,
+      supportsMultiArticleIssue: false,
+      supportedDocxPolicy: 'paragraphs-only-no-tables-or-endnotes',
+    },
+  ];
+}
+
+export function resolveOverflowSafeProfile(reference: CompositionProfileRef): OverflowSafeProfileContent {
+  if (
+    reference.profileId === OVERFLOW_SAFE_V1_PROFILE_REF.profileId &&
+    reference.profileVersion === OVERFLOW_SAFE_V1_PROFILE_REF.profileVersion &&
+    reference.profileContentSha256 === OVERFLOW_SAFE_V1_PROFILE_REF.profileContentSha256
+  ) {
+    return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
   }
-  return OVERFLOW_SAFE_V1_PROFILE_CONTENT;
+  if (
+    reference.profileId === OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_REF.profileId &&
+    reference.profileVersion === OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_REF.profileVersion &&
+    reference.profileContentSha256 === OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_REF.profileContentSha256
+  ) {
+    return OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT;
+  }
+  throw new CompositionRefusalError('COMPOSITION_PROFILE_UNKNOWN_OR_CHANGED');
 }
 
 export function assertCompiledBlocksMatchProjection(
@@ -167,69 +244,13 @@ export interface OverflowSafeCompositionResult {
   };
 }
 
-const roundPt = (value: number): number => {
-  const rounded = Number(value.toFixed(4));
-  return rounded === 0 ? 0 : rounded;
-};
-
-function resolvePageLocalInitialFrame(params: {
-  frameId: string;
-  frame: IdmlTextFrameRecord | undefined;
-  page: IdmlSpreadRecord['pages'][number] | undefined;
-  pageIndex: number;
-  previousPage: number;
-  columnGutterPt: number;
-}) {
-  const { frameId, frame, page, pageIndex, previousPage, columnGutterPt } = params;
-  if (!frame?.pageId || !frame.parentStoryResolved || frame.nestingDepth || frame.resolutionConfidence !== 'exact' ||
-      pageIndex < previousPage || !frame.worldBounds) {
-    throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
-  }
-  if (!page?.rawBounds || !page.itemTransform) {
-    throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  }
-  const pageTransformResolution = parseAffineTransform(page.itemTransform);
-  if (pageTransformResolution.status !== 'resolved') {
-    throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  }
-  const inversePageTransform = invertTransform(pageTransformResolution.transform);
-  if (inversePageTransform.status !== 'resolved') {
-    throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
-  }
-  const pageLocalFrameBounds =
-    frame.geometry?.polygon && frame.geometry.polygon.length >= 3
-      ? polygonBounds(transformPolygon(inversePageTransform.transform, frame.geometry.polygon))
-      : transformBounds(inversePageTransform.transform, frame.worldBounds);
-  const frameTopPt = roundPt(pageLocalFrameBounds.top);
-  const frameLeftPt = roundPt(pageLocalFrameBounds.left);
-  const frameWidthPt = roundPt(pageLocalFrameBounds.right - pageLocalFrameBounds.left);
-  const frameHeightPt = roundPt(pageLocalFrameBounds.bottom - pageLocalFrameBounds.top);
-  const currentPageWidthPt = roundPt(page.rawBounds.right - page.rawBounds.left);
-  const currentPageHeightPt = roundPt(page.rawBounds.bottom - page.rawBounds.top);
-  if (frameWidthPt <= 0 || frameHeightPt <= 0 || currentPageWidthPt <= 0 || currentPageHeightPt <= 0) {
-    throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
-  }
-  return {
-    frameId, pageIndex, pageId: frame.pageId as string, spreadId: frame.spreadId as string,
-    widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: (frame.columnCount ?? 1) as number,
-    columnGutterPt, topPt: frameTopPt, leftPt: frameLeftPt,
-    pageBoundsPt: page.rawBounds as { top: number; left: number; bottom: number; right: number },
-  };
-}
-
-export async function composeOverflowSafeV1(input: {
+async function validateOverflowArticleSource(input: {
   request: IssueCompositionRequest;
-  sourceIdmlBytes: Buffer;
+  item: IssueCompositionRequest['articles'][number];
   article: StructuredArticle;
   sourceDocxBytes: Buffer;
-}): Promise<OverflowSafeCompositionResult> {
-  return withIdmlArchiveSessionScope(async () => {
-  const { request, sourceIdmlBytes, article, sourceDocxBytes } = input;
-  const reference = request.profileRef;
-  if (request.producer !== 'overflow-safe-v1' || !reference) throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
-  const profile = resolveOverflowSafeProfile(reference);
-  if (request.mode !== 'single' || request.articles.length !== 1) throw new CompositionRefusalError('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-  const item = request.articles[0]!;
+}) {
+  const { request, item, article, sourceDocxBytes } = input;
   const sourceDocxSha256 = sha256(sourceDocxBytes);
   if (
     item.articleId !== article.articleId ||
@@ -305,184 +326,241 @@ export async function composeOverflowSafeV1(input: {
     throw error;
   }
   assertCompiledBlocksMatchProjection(compiled, projection);
-  const blocks = projection.flowBlocks;
+  return { projection, compiled, blocks: projection.flowBlocks };
+}
 
-  const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBytes, { fileId: request.idmlSourceFileId, fileName: 'composition-source.idml' });
-  const report = sourceSession.report;
-  if (report.sha256 !== request.idmlSourceSha256) throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
-  const story = report.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
-  const activeFrames = report.textFrames.filter((frame) => frame.parentStoryId === item.targetStoryId && frame.isVisible && frame.spreadType === 'document-spread');
-  const sourceChain = analyzeStoryFlows(report).find(f => f.storyId === item.targetStoryId);
-  if (story.length !== 1 || !sourceChain || sourceChain.status !== 'verified-structural-chain' ||
-      !activeFrames.length || activeFrames.length !== sourceChain.orderedFrameIds.length ||
-      activeFrames.length !== story[0].referencedByFrameIds.length) {
-    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-  }
-  const mapXml = sourceSession.entries.get('designmap.xml');
-  if (!mapXml) throw new CompositionRefusalError('OVERFLOW_SPREAD_ORDER_UNAVAILABLE');
-  const doc = parseSafeXml<Array<{ Document?: Array<{ 'idPkg:Spread'?: unknown; ':@'?: Record<string,string> }> }>>(
-    mapXml.buffer, 'designmap.xml', { preserveOrder: true, ignoreAttributes: false, attributeNamePrefix: '@_' });
-  const registered = doc.flatMap(root => root.Document ?? []).filter(n => n['idPkg:Spread'] !== undefined)
-    .map(n => n[':@']?.['@_src']);
-  const spreads = report.spreads.filter(s => s.spreadType === 'document-spread');
-  if (!registered.length || registered.length !== spreads.length || new Set(registered).size !== registered.length) {
-    throw new CompositionRefusalError('OVERFLOW_SPREAD_ORDER_UNAVAILABLE');
-  }
-  const pages = registered.flatMap(path => {
-    const spread = spreads.find(s => s.filePath === path);
-    if (!spread) throw new CompositionRefusalError('OVERFLOW_SPREAD_ORDER_UNAVAILABLE');
-    return spread.pages.map(page => ({ page, spreadId: spread.spreadId }));
-  });
-  if (pages.length !== report.counts.pages || new Set(pages.map(entry => entry.page.pageId)).size !== pages.length) {
-    throw new CompositionRefusalError('OVERFLOW_PAGE_ORDER_UNAVAILABLE');
-  }
-  let previousPage = -1;
-  const initialFrames = sourceChain.orderedFrameIds.map(frameId => {
-    const frame = activeFrames.find(f => f.frameId === frameId);
-    const pageIndex = pages.findIndex(p => p.page.pageId === frame?.pageId && p.spreadId === frame?.spreadId);
-    const resolved = resolvePageLocalInitialFrame({
-      frameId,
-      frame,
-      page: pages[pageIndex]?.page,
-      pageIndex,
-      previousPage,
-      columnGutterPt: profile.geometry.columnGutterPt,
+async function validateAllOverflowArticleSources(
+  request: IssueCompositionRequest,
+  articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>,
+): Promise<ValidatedOverflowArticle[]> {
+  const validatedArticles: ValidatedOverflowArticle[] = [];
+  for (let index = 0; index < request.articles.length; index++) {
+    const item = request.articles[index]!;
+    const resolvedInput = articles[index];
+    if (!resolvedInput) {
+      throw new CompositionRefusalError('OVERFLOW_SOURCE_ARTICLE_IDENTITY_MISMATCH');
+    }
+    const validated = await validateOverflowArticleSource({
+      request,
+      item,
+      article: resolvedInput.article,
+      sourceDocxBytes: resolvedInput.sourceDocxBytes,
     });
-    previousPage = pageIndex;
-    return resolved;
-  });
-  const initialFrame = initialFrames[0]!;
-  const initialPage = pages[initialFrame.pageIndex]!.page;
-  const frameWidthPt = initialFrame.widthPt, frameHeightPt = initialFrame.heightPt;
-  const reservedFrameIds = new Set(report.textFrames.map((frame) => frame.frameId));
-  const reservedPageIds = new Set(report.spreads.flatMap((candidate) => candidate.pages.map((candidatePage) => candidatePage.pageId)));
-  const reservedSpreadIds = new Set(report.spreads.map((candidate) => candidate.spreadId));
-  const pageWidthPt = roundPt(initialPage.rawBounds!.right - initialPage.rawBounds!.left);
-  const pageHeightPt = roundPt(initialPage.rawBounds!.bottom - initialPage.rawBounds!.top);
-  const resolvedMarginsPt = initialPage.marginsPt ?? profile.typography.marginsPt;
-  const typography = { ...profile.typography, marginsPt: { ...resolvedMarginsPt }, insetPt: { ...profile.typography.insetPt } };
-  const layout = solveOverflowLayout({
-    storyId: item.targetStoryId, blocks,
-    initialFrames, typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: initialFrame.pageBoundsPt,
-    reservedFrameIds, reservedPageIds, reservedSpreadIds,
-    planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,
-    policy: { allowFrameExpansion: profile.geometry.allowFrameExpansion, allowPageExpansion: profile.geometry.allowPageExpansion,
-      maxContinuationFrames: profile.geometry.maxContinuationFrames, maxContinuationPages: profile.geometry.maxContinuationPages,
-      targetPageBudget: profile.geometry.targetPageBudget,
-      templatePageGeometry: { pageWidthPt, pageHeightPt, frameWidthPt, frameHeightPt,
-        columnCount: initialFrame.columnCount ?? 1, columnGutterPt: profile.geometry.columnGutterPt } },
-  });
-  if (layout.status !== 'fit' || layout.hasOverset || !layout.fidelityCheck.exactMatch || !layout.typographyCheck.unchanged || layout.threadCheck.status !== 'verified-structural-chain') {
-    throw new CompositionRefusalError(`OVERFLOW_LAYOUT_REFUSED:${layout.diagnostics.map((entry) => entry.code).join(',') || layout.status}`);
+    validatedArticles.push({ item, article: resolvedInput.article, ...validated });
   }
-  const sourceFlow = analyzeStoryFlows(report).find((entry) => entry.storyId === item.targetStoryId);
-  if (!sourceFlow || sourceFlow.status !== 'verified-structural-chain' || sourceFlow.orderedFrameIds.length !== initialFrames.length ||
-      initialFrames.some((frame, i) => layout.binding.orderedFrameIds[i] !== frame.frameId)) {
-    throw new CompositionRefusalError('OVERFLOW_SOURCE_THREAD_INVALID');
-  }
-  const paragraphStyleIds = new Set(report.styles.filter((style) => style.kind === 'paragraph').map((style) => style.styleId));
-  const characterStyleIds = new Set(report.styles.filter((style) => style.kind === 'character').map((style) => style.styleId));
-  for (const block of blocks) {
-    const mapping = resolveIssueCompositionStyleMapping(item.roleStyleMappings, block);
-    if (!mapping?.paragraphStyleId || !paragraphStyleIds.has(mapping.paragraphStyleId) ||
-        (mapping.characterStyleId !== undefined && !characterStyleIds.has(mapping.characterStyleId))) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${block.role}`);
+  return validatedArticles;
+}
+
+async function runOverflowArticleSteps(input: {
+  validatedArticles: readonly ValidatedOverflowArticle[];
+  isV2: boolean;
+  profile: OverflowSafeProfileContent;
+  planVersion: number;
+  sourceIdmlBytes: Buffer;
+  sourceSession: Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
+}) {
+  let currentBytes = input.sourceIdmlBytes;
+  let currentSession = input.sourceSession;
+  const perArticleLayouts: OverflowLayoutResult[] = [];
+  const perArticleInitialFrameIds: string[][] = [];
+  const collectedWarnings: string[] = [];
+
+  for (let index = 0; index < input.validatedArticles.length; index++) {
+    const step = await composeSingleArticleOverflowStep({
+      entry: input.validatedArticles[index]!,
+      articleIndex: index,
+      totalArticles: input.validatedArticles.length,
+      isV2: input.isV2,
+      v1Typography: OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography,
+      v1ColumnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt,
+      v2FallbackColumnGutterPt: OVERFLOW_SAFE_IDML_DERIVED_V2_PROFILE_CONTENT.geometry.fallbackColumnGutterPt,
+      geometry: input.profile.geometry,
+      planVersion: input.planVersion,
+      currentBytes,
+      currentSession,
+    });
+    perArticleLayouts.push(step.layout);
+    perArticleInitialFrameIds.push(step.initialFrameIds);
+    collectedWarnings.push(...step.warnings);
+    currentBytes = step.buffer;
+    if (index < input.validatedArticles.length - 1) {
+      currentSession = await inspectIdmlArchiveSession(currentBytes, {
+        fileId: `composition-step-${index + 1}`,
+        fileName: `composition-step-${index + 1}.idml`,
+      });
     }
   }
-  for (const resolvedParagraph of compiled.paragraphs) {
-    if (!paragraphStyleIds.has(resolvedParagraph.paragraphStyleId)) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${resolvedParagraph.paragraphStyleId}`);
-    }
-    if (resolvedParagraph.characterStyleId !== undefined && !characterStyleIds.has(resolvedParagraph.characterStyleId)) {
-      throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${resolvedParagraph.characterStyleId}`);
-    }
-    for (const run of resolvedParagraph.characterRuns ?? []) {
-      if (run.characterStyleId !== undefined && !characterStyleIds.has(run.characterStyleId)) {
-        throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_UNRESOLVED:${run.characterStyleId}`);
-      }
-    }
-  }
-  const composed = await composeMultiFrameIdmlFromOverflowLayout(sourceIdmlBytes, layout, {
-    expectedStoryId: item.targetStoryId, expectedSourceTextHash: layout.binding.sourceTextHash,
-    expectedPlanRevision: request.planVersion, expectedSourceDocumentSha256: request.idmlSourceSha256,
-    expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
-    resolveBlockStyle: (block) => {
-      const resolvedParagraph = compiled.paragraphs[block.orderIndex];
-      if (!resolvedParagraph) throw new CompositionRefusalError(`OVERFLOW_STYLE_MAPPING_MISSING:${block.role}`);
-      return {
-        paragraphStyleId: resolvedParagraph.paragraphStyleId,
-        ...(resolvedParagraph.characterStyleId ? { characterStyleId: resolvedParagraph.characterStyleId } : {}),
-        ...(resolvedParagraph.characterRuns ? { characterRuns: resolvedParagraph.characterRuns } : {}),
-      };
-    },
-  });
-  const outputSession = await inspectIdmlArchiveSession(composed.buffer, { fileId: 'composition-output', fileName: 'composition-output.idml' });
-  const outputReport = outputSession.report;
-  const outStory = outputReport.stories.filter((candidate) => candidate.storyId === item.targetStoryId && candidate.isActive && candidate.storyContext === 'document-active' && candidate.editSafety === 'safe-editable');
-  const outputFlow = analyzeStoryFlows(outputReport).find((entry) => entry.storyId === item.targetStoryId);
-  if (outStory.length !== 1 || !outputFlow || outputFlow.status !== 'verified-structural-chain' ||
-      initialFrames.some((frame, i) => outputFlow.orderedFrameIds[i] !== frame.frameId) ||
-      outputFlow.orderedFrameIds.length !== layout.totalFramesUsed || outputFlow.pageIds.length !== layout.totalPagesUsed) {
-    throw new CompositionRefusalError('OVERFLOW_OUTPUT_THREAD_QC_FAILED');
-  }
-  const outputStoryXml = outputSession.entries.get(outStory[0]!.filePath)?.buffer.toString('utf8');
-  if (outputStoryXml === undefined) throw new CompositionRefusalError('OVERFLOW_OUTPUT_STORY_ENTRY_MISSING');
-  const paragraphs = extractStoryParagraphsFromXml(outputStoryXml);
-  const expectedText = blocks.map((block) => block.text.replace(/\r\n?|\n/g, '\u2028')).join('');
-  const actualText = paragraphs.map((paragraph) => paragraph.text).join('');
-  const expectedStyles = compiled.paragraphs.map((paragraph) => paragraph.paragraphStyleId);
-  if (paragraphs.length !== blocks.length || actualText !== expectedText ||
-      paragraphs.some((paragraph, index) => paragraph.paragraphStyleId !== expectedStyles[index])) {
-    throw new CompositionRefusalError('OVERFLOW_OUTPUT_TEXT_ACCOUNTING_FAILED');
-  }
-  for (let index = 0; index < compiled.paragraphs.length; index++) {
-    const expectedParagraph = compiled.paragraphs[index]!;
-    const actualParagraph = paragraphs[index]!;
-    if (expectedParagraph.characterRuns && expectedParagraph.characterRuns.length > 0) {
-      const expectedRuns = expectedParagraph.characterRuns.map((run) => ({
-        text: run.text.replace(/\r\n?|\n/g, '\u2028'),
-        characterStyleId: run.characterStyleId ?? expectedParagraph.characterStyleId,
-      }));
-      const actualRuns = (actualParagraph.characterRuns ?? [{
-        text: actualParagraph.text,
-        characterStyleId: actualParagraph.characterStyleId,
-      }]).map((run) => ({
-        text: run.text,
-        characterStyleId: run.characterStyleId,
-      }));
-      if (JSON.stringify(actualRuns) !== JSON.stringify(expectedRuns)) {
-        throw new CompositionRefusalError('OVERFLOW_OUTPUT_RUN_FIDELITY_FAILED');
-      }
-    }
-  }
-  const qcReport = await validateIssueCompositionOutput(
-    sourceIdmlBytes,
-    composed.buffer,
-    [{ storyId: item.targetStoryId, paragraphs: compiled.paragraphs }],
-    { allowLayoutSpreadChanges: true, sourceSession, outputSession },
-  );
-  const unchangedEntryCount = qcReport.unchangedEntryCount;
-  const overflowLayoutSha256 = sha256(JSON.stringify(layout));
-  const paragraphCount = paragraphs.length;
-  const characterCount = actualText.length;
+  return { currentBytes, perArticleLayouts, perArticleInitialFrameIds, collectedWarnings };
+}
+
+function buildOverflowCompositionResult(input: {
+  request: IssueCompositionRequest;
+  reference: CompositionProfileRef;
+  profile: OverflowSafeProfileContent;
+  validatedArticles: readonly ValidatedOverflowArticle[];
+  currentBytes: Buffer;
+  outputSha256: string;
+  outputSession: Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
+  perArticleLayouts: readonly OverflowLayoutResult[];
+  totalParagraphCount: number;
+  totalCharacterCount: number;
+  unchangedEntryCount: number;
+  collectedWarnings: readonly string[];
+}): OverflowSafeCompositionResult {
+  const summary = aggregateOverflowLayoutSummary(input.perArticleLayouts, input.outputSession.report.counts.pages);
   const producerBinding: OverflowSafeCompositionResult['producerBinding'] = {
-    producer: 'overflow-safe-v1', implementationId: profile.implementationId, profileRef: { ...reference },
-    sourceTextHash: layout.binding.sourceTextHash, frameAssignmentsHash: layout.binding.frameAssignmentsHash,
-    typographyHash: layout.binding.typographyHash, overflowLayoutSha256, orderedFrameIds: [...layout.binding.orderedFrameIds],
-    totalPagesUsed: layout.totalPagesUsed, totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount,
+    producer: 'overflow-safe-v1',
+    implementationId: input.profile.implementationId,
+    profileRef: { ...input.reference },
+    sourceTextHash: summary.sourceTextHash,
+    frameAssignmentsHash: summary.frameAssignmentsHash,
+    typographyHash: summary.typographyHash,
+    overflowLayoutSha256: summary.overflowLayoutSha256,
+    orderedFrameIds: summary.orderedFrameIds,
+    totalPagesUsed: summary.totalPagesUsed,
+    totalFramesUsed: summary.totalFramesUsed,
+    paragraphCount: input.totalParagraphCount,
+    characterCount: input.totalCharacterCount,
   };
   return {
-    editorialReconciliation: reconcileEditorialContent([compiled], outputSession),
-    overflowLayoutJson: JSON.stringify(layout),
-    buffer: composed.buffer, outputSha256: composed.outputSha256,
-    sourceTextHash: layout.binding.sourceTextHash, frameAssignmentsHash: layout.binding.frameAssignmentsHash,
-    typographyHash: layout.binding.typographyHash, overflowLayoutSha256,
-    orderedFrameIds: [...layout.binding.orderedFrameIds], totalPagesUsed: layout.totalPagesUsed,
-    totalFramesUsed: layout.totalFramesUsed, paragraphCount, characterCount, producerBinding,
-    warnings: [...composed.warnings, 'Approximate structural output only; native layout and overset were not measured.'],
-    structuralValidationReport: { status: 'passed', sourceSha256: request.idmlSourceSha256, outputSha256: composed.outputSha256,
-      sourceBytesPreserved: true, verifiedStories: [item.targetStoryId], unchangedEntryCount,
-      nativeLayoutVerified: false },
+    editorialReconciliation: reconcileEditorialContent(
+      input.validatedArticles.map((entry) => entry.compiled),
+      input.outputSession,
+    ),
+    overflowLayoutJson: summary.overflowLayoutJson,
+    buffer: input.currentBytes,
+    outputSha256: input.outputSha256,
+    sourceTextHash: summary.sourceTextHash,
+    frameAssignmentsHash: summary.frameAssignmentsHash,
+    typographyHash: summary.typographyHash,
+    overflowLayoutSha256: summary.overflowLayoutSha256,
+    orderedFrameIds: summary.orderedFrameIds,
+    totalPagesUsed: summary.totalPagesUsed,
+    totalFramesUsed: summary.totalFramesUsed,
+    paragraphCount: input.totalParagraphCount,
+    characterCount: input.totalCharacterCount,
+    producerBinding,
+    warnings: [...input.collectedWarnings, 'Approximate structural output only; native layout and overset were not measured.'],
+    structuralValidationReport: {
+      status: 'passed',
+      sourceSha256: input.request.idmlSourceSha256,
+      outputSha256: input.outputSha256,
+      sourceBytesPreserved: true,
+      verifiedStories: input.validatedArticles.map(({ item }) => item.targetStoryId),
+      unchangedEntryCount: input.unchangedEntryCount,
+      nativeLayoutVerified: false,
+    },
   };
+}
+
+function verifyAllComposedArticleOutputs(input: {
+  validatedArticles: readonly ValidatedOverflowArticle[];
+  perArticleLayouts: readonly OverflowLayoutResult[];
+  perArticleInitialFrameIds: readonly string[][];
+  outputSession: Awaited<ReturnType<typeof inspectIdmlArchiveSession>>;
+}): { totalParagraphCount: number; totalCharacterCount: number } {
+  const outputFlows = analyzeStoryFlows(input.outputSession.report);
+  let totalParagraphCount = 0;
+  let totalCharacterCount = 0;
+  for (let index = 0; index < input.validatedArticles.length; index++) {
+    const counts = verifyComposedArticleOutput({
+      entry: input.validatedArticles[index]!,
+      layout: input.perArticleLayouts[index]!,
+      initialFrameIds: input.perArticleInitialFrameIds[index] ?? [],
+      outputSession: input.outputSession,
+      outputFlows,
+    });
+    totalParagraphCount += counts.paragraphCount;
+    totalCharacterCount += counts.characterCount;
+  }
+  return { totalParagraphCount, totalCharacterCount };
+}
+
+export async function composeOverflowSafe(input: {
+  request: IssueCompositionRequest;
+  sourceIdmlBytes: Buffer;
+  articles: Array<{ article: StructuredArticle; sourceDocxBytes: Buffer }>;
+}): Promise<OverflowSafeCompositionResult> {
+  return withIdmlArchiveSessionScope(async () => {
+    const { request, sourceIdmlBytes, articles } = input;
+    const reference = request.profileRef;
+    if (request.producer !== 'overflow-safe-v1' || !reference) {
+      throw new CompositionRefusalError('COMPOSITION_PRODUCER_PROFILE_MISSING');
+    }
+    const profile = resolveOverflowSafeProfile(reference);
+    const isV2 = isMultiArticleOverflowProfile(profile);
+    assertRequestArticleCardinality(request, articles, isV2);
+
+    const validatedArticles = await validateAllOverflowArticleSources(request, articles);
+    const sourceSession = await inspectIdmlArchiveSession(sourceIdmlBytes, {
+      fileId: request.idmlSourceFileId,
+      fileName: 'composition-source.idml',
+    });
+    const sourceReport = sourceSession.report;
+    if (sourceReport.sha256 !== request.idmlSourceSha256) {
+      throw new CompositionRefusalError('OVERFLOW_SOURCE_IDML_HASH_MISMATCH');
+    }
+
+    const sourceFlows = analyzeStoryFlows(sourceReport);
+    for (const entry of validatedArticles) {
+      validateArticleStyleMappingsAgainstReport(sourceReport, entry.item, entry.blocks, entry.compiled);
+      assertSourceStoryChainValid(sourceReport, sourceFlows, entry.item.targetStoryId);
+    }
+
+    const { currentBytes, perArticleLayouts, perArticleInitialFrameIds, collectedWarnings } =
+      await runOverflowArticleSteps({
+        validatedArticles,
+        isV2,
+        profile,
+        planVersion: request.planVersion,
+        sourceIdmlBytes,
+        sourceSession,
+      });
+
+    const outputSha256 = sha256(currentBytes);
+    const outputSession = await inspectIdmlArchiveSession(currentBytes, {
+      fileId: 'composition-output',
+      fileName: 'composition-output.idml',
+    });
+    const { totalParagraphCount, totalCharacterCount } = verifyAllComposedArticleOutputs({
+      validatedArticles,
+      perArticleLayouts,
+      perArticleInitialFrameIds,
+      outputSession,
+    });
+    const qcReport = await validateIssueCompositionOutput(
+      sourceIdmlBytes,
+      currentBytes,
+      validatedArticles.map(({ item, compiled }) => ({ storyId: item.targetStoryId, paragraphs: compiled.paragraphs })),
+      { allowLayoutSpreadChanges: true, sourceSession, outputSession },
+    );
+
+    return buildOverflowCompositionResult({
+      request,
+      reference,
+      profile,
+      validatedArticles,
+      currentBytes,
+      outputSha256,
+      outputSession,
+      perArticleLayouts,
+      totalParagraphCount,
+      totalCharacterCount,
+      unchangedEntryCount: qcReport.unchangedEntryCount,
+      collectedWarnings,
+    });
+  });
+}
+
+export async function composeOverflowSafeV1(input: {
+  request: IssueCompositionRequest;
+  sourceIdmlBytes: Buffer;
+  article: StructuredArticle;
+  sourceDocxBytes: Buffer;
+}): Promise<OverflowSafeCompositionResult> {
+  return composeOverflowSafe({
+    request: input.request,
+    sourceIdmlBytes: input.sourceIdmlBytes,
+    articles: [{ article: input.article, sourceDocxBytes: input.sourceDocxBytes }],
   });
 }

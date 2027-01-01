@@ -106,6 +106,7 @@ export default function App({ initialHealth }: AppProps) {
     handleCreateIssuePlan,
     handleLoadIssuePlanTransitions,
     handleSaveIssuePlan,
+    handleBindPlanCompositionProfile,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
     handleValidateOperation,
@@ -574,6 +575,7 @@ export default function App({ initialHealth }: AppProps) {
               plan={activeIssuePlan ?? undefined}
               issueCompositions={snapshot?.issueCompositions}
               onComposeIssue={handleComposeIssue}
+              onBindPlanCompositionProfile={handleBindPlanCompositionProfile}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
               onOpenIssuePlannerFromContinuation={openIssuePlannerFromContinuation}

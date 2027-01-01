@@ -11,6 +11,11 @@ interface StoryFlowReviewPanelProps {
   report?: IdmlInspectionReport;
   storyId?: string;
   onHandoffToIssuePlanner?: (context: StoryFlowContinuationHandoffContext) => void;
+  onHandoffToOverflowComposer?: (payload: {
+    articleId: string;
+    storyId: string;
+    sourceFileId: string;
+  }) => void;
 }
 
 type PanelStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -118,6 +123,7 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
   report,
   storyId,
   onHandoffToIssuePlanner,
+  onHandoffToOverflowComposer,
 }) => {
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [analysisStatus, setAnalysisStatus] = useState<PanelStatus>('idle');
@@ -289,6 +295,22 @@ export const StoryFlowReviewPanel: React.FC<StoryFlowReviewPanelProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={handlePlanContinuation} disabled={!bindingMatches || !graphVerified || planningStatus === 'loading'} className="rounded bg-[#9A3412] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">Devam önerilerini hesapla</button>
+            {onHandoffToOverflowComposer && article && sourceFile && storyId && (
+              <button
+                type="button"
+                onClick={() =>
+                  onHandoffToOverflowComposer({
+                    articleId: article.articleId,
+                    storyId,
+                    sourceFileId: sourceFile.fileId,
+                  })
+                }
+                disabled={!bindingMatches || !graphVerified}
+                className="rounded border border-[#9A3412] bg-white px-3 py-1.5 text-xs font-medium text-[#9A3412] hover:bg-[#FFF7ED] disabled:opacity-50"
+              >
+                Taşma oluşturucuya aktar
+              </button>
+            )}
             {planningStatus === 'loading' && <span role="status" className="text-xs text-[#57534E]">Güncel plan ve bütçe yeniden denetleniyor…</span>}
             <span className="text-[11px] text-[#57534E]">Bu işlem onay vermez ve InDesign’da değişiklik yapmaz.</span>
           </div>

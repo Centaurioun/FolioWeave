@@ -33,7 +33,7 @@ import {
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { IssueCompositionService } from '../src/server/issue-composition-service.ts';
 import { validateAndResolveCompiledArticle } from '../src/server/compiled-manuscript-composition.ts';
-import { composeOverflowSafeV1 } from '../src/server/overflow-composition-profile.ts';
+import { composeOverflowSafe } from '../src/server/overflow-composition-profile.ts';
 import { composeIdmlStoriesWithSessions } from '../packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 import { reconcileEditorialContent } from '../src/server/editorial-reconciliation.ts';
@@ -429,13 +429,7 @@ export function createServerCompositionService(params: {
     jobs: jobStore,
     compose: async ({ request, sourceIdmlBytes, articles, compiledArticles }) => {
       if (request.producer === 'overflow-safe-v1') {
-        if (articles.length !== 1) throw new Error('OVERFLOW_PROFILE_SINGLE_ARTICLE_ONLY');
-        const result = await composeOverflowSafeV1({
-          request,
-          sourceIdmlBytes,
-          article: articles[0]!.article,
-          sourceDocxBytes: articles[0]!.sourceDocxBytes,
-        });
+        const result = await composeOverflowSafe({ request, sourceIdmlBytes, articles });
         return {
           bytes: result.buffer,
           warnings: result.warnings,

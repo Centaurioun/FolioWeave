@@ -2,15 +2,18 @@ import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from
 import { api, type CompiledManuscriptResponse } from '../../lib/api.ts';
 import {
   type CompiledManuscriptCompositionContract,
+  type CompositionProfileRef,
   type ContentSegment,
   type IdmlStoryRecord,
   type IdmlStyleRecord,
+  type IdmlTextFrameRecord,
   type IssueCompositionRequest,
   type IssuePlanArticleItem,
   type StructuredArticle,
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
+import { type ComposerOverflowHandoff } from '../ComposerOverflowControls.tsx';
 import {
   type ArticleRoleSummary,
   type BlockDirectEmphasisKey,
@@ -32,6 +35,10 @@ import {
   summarizeArticleStyleGroups,
   summarizeIssueEmphasisRequirements,
 } from '../composerModel.ts';
+import {
+  type ComposerOverflowDraftState,
+  useComposerOverflowDraft,
+} from './useComposerOverflowDraft.ts';
 import {
   type ArticleReadinessWithCompiled,
   type ComposerDeliveryStatus,
@@ -57,6 +64,9 @@ export interface UseIssueComposerDraftParams {
   articles: StructuredArticle[];
   activeStories: IdmlStoryRecord[];
   styles: IdmlStyleRecord[];
+  textFrames?: IdmlTextFrameRecord[];
+  onBindCompositionProfile?: (profileRef: CompositionProfileRef | null) => Promise<void> | void;
+  overflowHandoff?: ComposerOverflowHandoff | null;
   confirmed: boolean;
   onConfirmationChange: (confirmed: boolean) => void;
   onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
@@ -622,6 +632,8 @@ function useCurrentArticleContext(params: {
 
 function useComposerProposalKey(params: {
   mode: ComposerMode;
+  producer: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef: CompositionProfileRef | null;
   selectedArticleIds: string[];
   sourceIdmlFileId: string;
   sourceHash: string | undefined;
@@ -634,6 +646,9 @@ function useComposerProposalKey(params: {
     () =>
       buildProposalInputsKey({
         mode: params.mode,
+        producer: params.producer,
+        profileRef: params.profileRef,
+        planProfileRef: params.plan.compositionProfileRef ?? null,
         selectedArticleIds: params.selectedArticleIds,
         sourceIdmlFileId: params.sourceIdmlFileId,
         sourceHash: params.sourceHash,
@@ -793,10 +808,12 @@ function buildComposerDraftReturn(parts: {
   core: ReturnType<typeof useComposerCoreState>;
   orchestration: ReturnType<typeof useComposerDraftOrchestration>;
   confirmation: ReturnType<typeof useProposalConfirmation>;
+  overflow: ComposerOverflowDraftState;
+  allReady: boolean;
   modeCountValid: boolean;
   busy: boolean;
 }) {
-  const { indexes, core, orchestration, confirmation, modeCountValid, busy } = parts;
+  const { indexes, core, orchestration, confirmation, overflow, allReady, modeCountValid, busy } = parts;
   const { selectedArticles, current, inspection, readiness } = orchestration;
   const emphasisMutations = createEmphasisMutationHandlers({
     issueEmphasisPalette: core.issueEmphasisPalette,
@@ -847,7 +864,7 @@ function buildComposerDraftReturn(parts: {
     readyArticleCount: readiness.readyArticleCount,
     allTargetsDistinct: readiness.allTargetsDistinct,
     modeCountValid,
-    allReady: readiness.allReady,
+    allReady,
     busy,
     canCompose: confirmation.canCompose,
     ...emphasisMutations,
@@ -855,12 +872,28 @@ function buildComposerDraftReturn(parts: {
     handleConfirm: confirmation.handleConfirm,
     buildProposal: confirmation.buildProposal,
     ...derivedStatus,
+    overflowProfiles: overflow.overflowProfiles,
+    overflowPreflight: overflow.overflowPreflight,
+    panelSectionRef: overflow.panelSectionRef,
   };
 }
 
 export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
-  const { projectId, plan, sourceIdmlFileId, articles, confirmed, onConfirmationChange, onCompose, status, disabled } =
-    params;
+  const {
+    projectId,
+    plan,
+    sourceIdmlFileId,
+    articles,
+    styles,
+    textFrames = [],
+    onBindCompositionProfile,
+    overflowHandoff = null,
+    confirmed,
+    onConfirmationChange,
+    onCompose,
+    status,
+    disabled,
+  } = params;
   const indexes = useComposerIndexes(params);
   const core = useComposerCoreState({
     articles,
@@ -878,11 +911,28 @@ export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
     setArticleMappings: core.setArticleMappings,
   });
   const orchestration = useComposerDraftOrchestration(params, indexes, core);
+  const overflow = useComposerOverflowDraft({
+    plan,
+    mode: core.mode,
+    articleReadiness: orchestration.readiness.articleReadiness,
+    articleMappings: core.articleMappings,
+    styles,
+    textFrames,
+    onBindCompositionProfile,
+    overflowHandoff,
+    setMode: core.setMode,
+    setSelectedArticleIds: core.setSelectedArticleIds,
+    setViewArticleId: core.setViewArticleId,
+    setArticleMappings: core.setArticleMappings,
+  });
+  const allReady = orchestration.readiness.allReady && overflow.overflowProfileReady;
   const modeCountValid =
     core.mode === 'single' ? orchestration.selectedArticles.length === 1 : orchestration.selectedArticles.length >= 2;
   const busy = status === 'loading';
   const proposalInputsKey = useComposerProposalKey({
     mode: core.mode,
+    producer: overflow.overflowProfiles.selectedProducer,
+    profileRef: overflow.overflowProfiles.selectedProfile?.profileRef ?? null,
     selectedArticleIds: core.selectedArticleIds,
     sourceIdmlFileId,
     sourceHash: indexes.sourceIdml?.sha256,
@@ -896,18 +946,29 @@ export function useIssueComposerDraft(params: UseIssueComposerDraftParams) {
     plan,
     sourceIdml: indexes.sourceIdml,
     mode: core.mode,
+    producer: overflow.overflowProfiles.selectedProducer,
+    profileRef: overflow.overflowProfiles.selectedProfile?.profileRef,
     articleReadiness: orchestration.readiness.articleReadiness,
     articleMappings: core.articleMappings,
     issueEmphasisPalette: core.issueEmphasisPalette,
     compiledContractsByArticleId: orchestration.readiness.compiledContractsByArticleId,
     proposalInputsKey,
     modeCountValid,
-    allReady: orchestration.readiness.allReady,
+    allReady,
     confirmed,
     onConfirmationChange,
     onCompose,
     busy,
     disabled,
   });
-  return buildComposerDraftReturn({ indexes, core, orchestration, confirmation, modeCountValid, busy });
+  return buildComposerDraftReturn({
+    indexes,
+    core,
+    orchestration,
+    confirmation,
+    overflow,
+    allReady,
+    modeCountValid,
+    busy,
+  });
 }

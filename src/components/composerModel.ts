@@ -1,5 +1,6 @@
 import {
   type CompiledManuscriptCompositionContract,
+  type CompositionProfileRef,
   type ContentSegment,
   digestIssueCompositionProposal,
   type IdmlStoryRecord,
@@ -511,8 +512,18 @@ export function filterArticleBlocks(
   });
 }
 
+export {
+  evaluateOverflowPreflight,
+  type OverflowPreflightIssue,
+  type OverflowPreflightSummary,
+  type OverflowTypographyPreview,
+} from './composerOverflowPreflight.ts';
+
 export function buildProposalInputsKey(input: {
   mode: 'single' | 'issue';
+  producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef?: CompositionProfileRef | null;
+  planProfileRef?: CompositionProfileRef | null;
   selectedArticleIds: string[];
   sourceIdmlFileId: string;
   sourceHash: string | undefined;
@@ -531,6 +542,9 @@ export function buildProposalInputsKey(input: {
 }): string {
   return JSON.stringify({
     mode: input.mode,
+    ...(input.producer !== undefined ? { producer: input.producer } : {}),
+    ...(input.profileRef !== undefined ? { profileRef: input.profileRef } : {}),
+    ...(input.planProfileRef !== undefined ? { planProfileRef: input.planProfileRef } : {}),
     selectedArticleIds: input.selectedArticleIds,
     sourceIdmlFileId: input.sourceIdmlFileId,
     sourceHash: input.sourceHash,
@@ -574,6 +588,8 @@ export function buildIssueCompositionProposal(input: {
   sourceIdml: Pick<UploadedFileRecord, 'fileId' | 'sha256'>;
   plan: Pick<VersionedIssuePlan, 'planId' | 'version'>;
   mode: 'single' | 'issue';
+  producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef?: CompositionProfileRef;
   articleReadiness: ArticleReadinessSummary[];
   articleMappings: ComposerArticleMappings;
   issueEmphasisPalette?: IssueEmphasisPaletteState;
@@ -586,6 +602,8 @@ export function buildIssueCompositionProposal(input: {
     sourceIdml,
     plan,
     mode,
+    producer,
+    profileRef,
     articleReadiness,
     articleMappings,
     issueEmphasisPalette,
@@ -601,6 +619,8 @@ export function buildIssueCompositionProposal(input: {
     planId: plan.planId,
     planVersion: plan.version,
     mode,
+    ...(producer ? { producer } : {}),
+    ...(producer === 'overflow-safe-v1' && profileRef ? { profileRef } : {}),
     articles: articleReadiness.map((readinessItem) => {
       const { article, blocks, styleGroups, targetStoryId } = readinessItem;
       const articleMapping = articleMappings[article.articleId];
@@ -686,6 +706,8 @@ export async function createSignedIssueCompositionRequest(input: {
   sourceIdml: Pick<UploadedFileRecord, 'fileId' | 'sha256'>;
   plan: Pick<VersionedIssuePlan, 'planId' | 'version'>;
   mode: 'single' | 'issue';
+  producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef?: CompositionProfileRef;
   articleReadiness: ArticleReadinessSummary[];
   articleMappings: ComposerArticleMappings;
   issueEmphasisPalette?: IssueEmphasisPaletteState;
