@@ -133,6 +133,7 @@ export interface ComposeMultiArticleInput {
   readonly articles: ReadonlyArray<{
     readonly articleId: string;
     readonly targetStoryId: string;
+    readonly targetStoryAnchor?: string;
     readonly paragraphStyleMap?: Readonly<Record<string, string>>;
     readonly characterStyleMap?: Readonly<Record<string, string>>;
     readonly blocks: readonly ComposeMultiArticleBlockInput[];

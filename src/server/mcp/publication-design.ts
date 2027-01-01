@@ -11,6 +11,7 @@ import { ProposalHash, ProposalId } from '../../../packages/contracts/src/index.
 import type { ProjectRepository } from '../repository.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 import { inspectProjectManuscript } from '../manuscript-readiness.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 type DesignProjection = NonNullable<ReturnType<ProjectRepository['getDesignDnaProjection']>>;
@@ -151,7 +152,7 @@ function formatEraDesignRow(dna: DesignDna, eraId: string) {
   const era = dna.eras.find((entry) => entry.eraId === eraId);
   return {
     eraId: z.string().min(1).max(128).parse(eraId),
-    untrustedLabel: (selection?.label ?? era?.label ?? '').slice(0, 120),
+    untrustedLabel: sanitizeUntrustedLabel(selection?.label ?? era?.label, 120),
     fixedSelection: Boolean(selection),
     referenceCount: selection?.hashes.length ?? era?.contributingIssueHashes.length ?? 0,
   };
@@ -161,7 +162,7 @@ function formatRuleDesignRow(rule: DesignDna['rules'][number]) {
   return {
     reference: fingerprint(rule.ruleId),
     category: rule.category,
-    untrustedTitle: rule.title.slice(0, 100),
+    untrustedTitle: sanitizeUntrustedLabel(rule.title, 100),
     enforcement: rule.enforcement,
     status: rule.status,
     approved: isApprovedDesignItem(rule),
@@ -172,7 +173,7 @@ function formatRuleDesignRow(rule: DesignDna['rules'][number]) {
 function formatArchetypeDesignRow(archetype: DesignDna['archetypes'][number]) {
   return {
     reference: fingerprint(archetype.archetypeId),
-    untrustedLabel: archetype.label.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(archetype.label, 100),
     contentRole: archetype.contentRole,
     pages: archetype.pageCount,
     columns: archetype.grid.columnCount ?? null,
@@ -274,7 +275,7 @@ function formatLayoutCandidate(candidate: RankedCandidate) {
   return {
     reference: fingerprint(candidate.archetypeId),
     rank: candidate.rank,
-    untrustedLabel: candidate.label.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(candidate.label, 100),
     structuralScore: candidate.overallScore,
     roleFit: candidate.factorBreakdown.roleFit.score,
     lengthFit: candidate.factorBreakdown.wordCountFit.score,

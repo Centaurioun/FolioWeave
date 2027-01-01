@@ -12,6 +12,11 @@ import { observeProposal } from '../proposal-reconciliation.ts';
 import { profileDraft } from '../publication-template.ts';
 import { prepareReferenceEra } from '../reference-era.ts';
 import type { ProjectRepository } from '../repository.ts';
+import {
+  executeStandaloneAutoDraft,
+  isExplicitAutoLocalMode,
+  waitForExternalDraftWriter,
+} from './standalone-auto-writer.ts';
 
 export function proposalReply(value: unknown, isError = false) {
   return { isError, content: [{ type: 'text' as const, text: JSON.stringify(value) }] };
@@ -32,19 +37,26 @@ async function guardReply(
   }
 }
 
-export function registerAgentProposals(server: McpServer, root: string, read: () => Promise<ProjectRepository>) {
+export function registerAgentProposals(
+  server: McpServer,
+  root: string,
+  read: () => Promise<ProjectRepository>,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+) {
   async function submit(key: string, action: ProposalAction) {
     const repo = await read();
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
     let receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
-    const automatic = receipt.state === 'pending' && await localDraftWriterRunning(root);
-    if (automatic) {
-      for (let attempt=0; attempt<20 && (receipt.state==='pending' || receipt.state==='claimed_or_uncertain'); attempt++) {
-        await new Promise(resolve=>setTimeout(resolve,100));
-        receipt = await proposalStatus(root,receipt.requestId);
-      }
+    const writerRunning = receipt.state === 'pending' && await localDraftWriterRunning(root);
+    const standaloneAuto = receipt.state === 'pending' && !writerRunning && isExplicitAutoLocalMode(env);
+    if (writerRunning) {
+      receipt = await waitForExternalDraftWriter(root, receipt.requestId);
+    } else if (standaloneAuto) {
+      const applied = await executeStandaloneAutoDraft(root, receipt.requestId, env);
+      if (applied) receipt = applied;
     }
+    const automatic = writerRunning || standaloneAuto;
     return proposalReply({
       ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: !automatic, expiresInMinutesAtCreation: 15 } : {}),
       ...(draft ? { minPages: draft.minPages, maxPages: draft.maxPages, fit: 'heuristic-unmeasured' } : {}),

@@ -355,3 +355,9 @@ export function imagePickerPage(repo: ProjectRepository, input: z.infer<typeof I
   );
   return { total: candidates.length, next: end < candidates.length ? end : null, frames };
 }
+
+export {
+  assertUnambiguousImageSuggestions,
+  evaluatePrePlacementImageQc,
+  verifyPostReopenImagePlacements,
+} from './production/image-placement-qc.ts';

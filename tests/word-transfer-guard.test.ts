@@ -30,7 +30,11 @@ test('never authorize ambiguous script formatting or semantic bookmarks as curso
     await assert.rejects(review(props),/WORD_TEMPLATE_TRANSFER/);
   for(const mark of [point.replace('_GoBack','chapter'),point.replace('End w:id="2"','End w:id="3"'),point+point])
     await assert.rejects(review('',mark),/WORD_TEMPLATE_TRANSFER/);
-  await assert.rejects(review('',point.split('/>')[0]+'/>','<w:bookmarkEnd w:id="2"/>'),/WORD_TEMPLATE_TRANSFER/);
+  const selection = await review('',point.split('/>')[0]+'/>','<w:bookmarkEnd w:id="2"/>');
+  assert.ok(selection.result.properties.includes('metadata/GoBack'));
+  await assert.rejects(review('',point.split('/>')[0]+'/>'),/WORD_TEMPLATE_TRANSFER/);
+  const crossParagraphSelection = await review('',point.split('/>')[0]+'/>','</w:p><w:p><w:bookmarkEnd w:id="2"/>');
+  assert.ok(crossParagraphSelection.result.properties.includes('metadata/GoBack'));
 });
 
 test('Word tab stops are metadata but literal tabs and hidden text survive',async()=>{
@@ -162,6 +166,13 @@ test('template review records exact no-border and contextual ligature choices on
     border.replace('none', 'single'), border.replace('sz="0"', 'sz="1"'),
     ligatures.replace('standardContextual', 'all'),
     ligatures.replace('/>', ' w:val="none"/>'),
-    border.replace('/>', '><w:vanish/></w:bdr>'), '<w:rtl w:val="0"/>',
+    border.replace('/>', '><w:vanish/></w:bdr>'), '<w:rtl w:val="1"/>',
   ]) await assert.rejects(review(props), /WORD_TEMPLATE_TRANSFER/);
+});
+
+test('neutral Word run direction is accounted for without changing Latin text', async () => {
+  const neutral = await review('<w:rtl w:val="0"/>');
+  assert.ok(neutral.result.properties.includes('run/rtl/disabled-on-latin-text'));
+  await assert.rejects(review('<w:rtl w:val="1"/>'), /WORD_TEMPLATE_TRANSFER/);
+  await assert.rejects(review('<w:rtl w:val="0"/>', '<w:pPr><w:bidi/></w:pPr>'), /WORD_TEMPLATE_TRANSFER/);
 });
