@@ -234,6 +234,45 @@ export const ExportPhaseAManifestsPanel: React.FC<{
   </div>
 );
 
+export const ExportRenderResultPanel: React.FC<{
+  result: DurableInspectionResult;
+}> = ({ result }) => {
+  const presentation = getRenderStatusPresentation(result.status, result.job?.state);
+  return (
+    <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
+      <JobProgressPanel
+        jobId={result.job?.jobId ?? result.jobId}
+        state={presentation.panelState}
+        jobVersion={result.job?.jobVersion}
+        warnings={result.warnings}
+      />
+      <div>
+        <strong>İş Kimliği (jobId):</strong> {result.jobId} ·{' '}
+        <strong>Durum (RenderStatus):</strong>{' '}
+        <span className={presentation.statusClassName}>{presentation.badgeLabel}</span>
+      </div>
+      {presentation.notice && (
+        <div className="text-[#92400E] bg-[#FEF3C7] border border-[#F59E0B] rounded px-2.5 py-1.5">
+          {presentation.notice}
+        </div>
+      )}
+      <div>
+        <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
+        {result.artifacts.length === 0
+          ? 'Yok (Yerel InDesign bağlı değil)'
+          : result.artifacts
+              .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
+              .join(', ')}
+      </div>
+      {result.warnings.map((w, i) => (
+        <div key={i} className="text-[#92400E]">
+          Uyarı: {w}
+        </div>
+      ))}
+    </div>
+  );
+};
+
 export const ExportRendererAdaptersPanel: React.FC<{
   health: HealthResponse | null;
   isBusy: boolean;
@@ -309,41 +348,6 @@ export const ExportRendererAdaptersPanel: React.FC<{
       </p>
     )}
 
-    {visibleRenderResult &&
-      (() => {
-        const presentation = getRenderStatusPresentation(
-          visibleRenderResult.status,
-          visibleRenderResult.job?.state,
-        );
-        return (
-          <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded font-mono text-xs space-y-1.5">
-            <JobProgressPanel
-              jobId={visibleRenderResult.job?.jobId ?? visibleRenderResult.jobId}
-              state={presentation.panelState}
-              jobVersion={visibleRenderResult.job?.jobVersion}
-              warnings={visibleRenderResult.warnings}
-            />
-            <div>
-              <strong>İş Kimliği (jobId):</strong> {visibleRenderResult.jobId} ·{' '}
-              <strong>Durum (RenderStatus):</strong>{' '}
-              <span className={presentation.statusClassName}>{presentation.badgeLabel}</span>
-            </div>
-            {presentation.notice && <div className="text-[#92400E]">{presentation.notice}</div>}
-            <div>
-              <strong>Üretilen Çıktılar (Artifacts):</strong>{' '}
-              {visibleRenderResult.artifacts.length === 0
-                ? 'Yok (Yerel InDesign bağlı değil)'
-                : visibleRenderResult.artifacts
-                    .map((a) => `${a.fileId} [${a.kind} / ${a.validationStatus}]`)
-                    .join(', ')}
-            </div>
-            {visibleRenderResult.warnings.map((w, i) => (
-              <div key={i} className="text-[#92400E]">
-                Uyarı: {w}
-              </div>
-            ))}
-          </div>
-        );
-      })()}
+    {visibleRenderResult && <ExportRenderResultPanel result={visibleRenderResult} />}
   </div>
 );

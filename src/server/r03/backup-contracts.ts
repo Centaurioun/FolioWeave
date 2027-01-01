@@ -103,6 +103,11 @@ export const BackupManifestSchema = z.object({
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 
+export const AuthorizationBoundarySchema = z.object({
+  priorApprovalKeySha256: z.string().regex(HASH).optional(),
+  priorAuthorityGeneration: z.string().uuid().optional(),
+}).strict();
+
 export const ApplicationManifestSchema = z.object({
   schemaVersion: z.literal(1),
   format: z.literal(APPLICATION_FORMAT),
@@ -115,6 +120,7 @@ export const ApplicationManifestSchema = z.object({
     .min(LEGACY_APP_DISPOSITIONS_V1.length)
     .max(APP_DISPOSITIONS.length + 1),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
+  authorizationBoundary: AuthorizationBoundarySchema.optional(),
 }).strict().refine(
   manifest =>
     manifest.stores.length === applicationDispositions(manifest.productionRecovery).length ||
@@ -122,6 +128,7 @@ export const ApplicationManifestSchema = z.object({
 );
 
 export type BackupManifest = z.infer<typeof BackupManifestSchema>;
+export type AuthorizationBoundary = z.infer<typeof AuthorizationBoundarySchema>;
 export type ApplicationManifest = z.infer<typeof ApplicationManifestSchema>;
 
 export type RestoreFaultPoint =

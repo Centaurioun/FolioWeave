@@ -41,7 +41,17 @@ import { requireCurrentProfile } from '../src/server/production/profile-identity
 import type { EnsureSourceArtifactForFileFn, PersistCommittedSourceArtifactFn } from './server-context.ts';
 
 const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
-const RESTORE_MARKER_KEYS = 'approvalStoreId|authorizationResetRequired|format|schemaVersion';
+const RESTORE_MARKER_REQUIRED_KEYS = ['approvalStoreId', 'authorizationResetRequired', 'format', 'schemaVersion'] as const;
+const RESTORE_MARKER_ALLOWED_KEYS = new Set<string>([
+  ...RESTORE_MARKER_REQUIRED_KEYS,
+  'restoredAt',
+  'priorApprovalKeySha256',
+  'priorAuthorityGeneration',
+]);
+const RESTORE_MARKER_UUID_PATTERN = /^[a-f0-9-]{36}$/;
+const RESTORE_MARKER_STRICT_UUID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const RESTORE_MARKER_SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const RESTORE_MARKER_DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
 
 export function getDefaultDataRoot(): string {
   return path.resolve(process.env.FOLIOWEAVE_DATA_DIR || path.join(os.homedir(), '.local', 'share', 'folioweave'));
@@ -85,11 +95,43 @@ function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function hasAllowedRestoreMarkerKeys(value: Record<string, unknown>): boolean {
+  const keys = Object.keys(value);
+  for (const required of RESTORE_MARKER_REQUIRED_KEYS) {
+    if (!Object.hasOwn(value, required)) return false;
+  }
+  return keys.every((key) => RESTORE_MARKER_ALLOWED_KEYS.has(key));
+}
+
+function isValidIsoTimestamp(value: unknown): boolean {
+  if (typeof value !== 'string' || !RESTORE_MARKER_DATETIME_PATTERN.test(value)) return false;
+  return !Number.isNaN(Date.parse(value));
+}
+
+function isMatchingOptionalString(
+  value: Record<string, unknown>,
+  key: string,
+  pattern: RegExp,
+): boolean {
+  if (!Object.hasOwn(value, key)) return true;
+  const field = value[key];
+  return typeof field === 'string' && pattern.test(field);
+}
+
+function hasValidOptionalMarkerFields(value: Record<string, unknown>): boolean {
+  if (Object.hasOwn(value, 'restoredAt') && !isValidIsoTimestamp(value.restoredAt)) return false;
+  if (!isMatchingOptionalString(value, 'priorApprovalKeySha256', RESTORE_MARKER_SHA256_PATTERN)) return false;
+  return isMatchingOptionalString(value, 'priorAuthorityGeneration', RESTORE_MARKER_STRICT_UUID_PATTERN);
+}
+
 function isRestoreMarkerShapeValid(value: Record<string, unknown>): boolean {
-  if (Object.keys(value).sort().join('|') !== RESTORE_MARKER_KEYS) return false;
+  if (!hasAllowedRestoreMarkerKeys(value)) return false;
   if (value.schemaVersion !== 1 || value.format !== 'folioweave-restore-state-v1') return false;
   if (value.authorizationResetRequired !== true) return false;
-  return typeof value.approvalStoreId === 'string' && /^[a-f0-9-]{36}$/.test(value.approvalStoreId);
+  if (typeof value.approvalStoreId !== 'string' || !RESTORE_MARKER_UUID_PATTERN.test(value.approvalStoreId)) {
+    return false;
+  }
+  return hasValidOptionalMarkerFields(value);
 }
 
 function validateRestoreMarkerPayload(parsed: unknown): string {

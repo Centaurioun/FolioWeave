@@ -282,7 +282,9 @@ async function executeNativePublishingPipelineInternal(
     {
       ...request.options?.durableLockOptions,
       workspaceRoot: prepared.workspaceRoot,
-      lockFilePath: hooks.commitDispatchIntent ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath(),
+      lockFilePath: hooks.commitDispatchIntent
+        ? COORDINATED_HOST_LOCK_PATH
+        : (request.options?.durableLockOptions?.lockFilePath ?? resolveMachineWideLockFilePath()),
     },
     prepared.reservedLockId,
   );

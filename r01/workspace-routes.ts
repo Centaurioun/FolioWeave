@@ -393,6 +393,9 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   app.get('/api/artifacts/:artifactId/download', async (req, res) => {
+    if (!isSupportedDownloadRequest(req)) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     try {
       const metadata = await artifactStore.get(req.params.artifactId);
       if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });

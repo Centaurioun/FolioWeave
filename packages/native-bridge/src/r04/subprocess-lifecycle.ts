@@ -3,6 +3,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { buildScrubbedChildEnv } from '../child-env.ts';
 import type { DurableHostLockHandle } from '../durable-host-lock.ts';
+import { escapeExtendScriptString } from '../extendscript-serialization.ts';
 import {
   RunnerSandboxError,
   type AppleEventDispatchInput,
@@ -57,10 +58,6 @@ interface OutputCaptureState {
   stdoutBytes: Buffer;
   stderrBytes: Buffer;
   outputLimitError: RunnerSandboxError | undefined;
-}
-
-function escapeExtendScriptString(value: string): string {
-  return JSON.stringify(value);
 }
 
 export function buildOsascriptArgs(appName: string, bootstrapPath: string, timeoutMs: number): string[] {

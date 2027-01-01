@@ -8,6 +8,7 @@ import {
   type FileDigestAndStat,
 } from './appleevent-runner.ts';
 import { safeCloseTargetDocument } from './cleanup.ts';
+import { HostRecoveryBarrierError } from './durable-host-lock.ts';
 import type {
   ComposedNativeTypographyVerificationResult,
   IdmlToNativeIdentityMapping,
@@ -232,13 +233,20 @@ export async function runSafeCloseCleanupStage(params: {
 
 async function verifyPostCloseFileDigest(params: {
   readonly filePath: string;
+  readonly pathDetailKey: 'templateInddPath' | 'docxPath' | 'composedIdmlPath';
   readonly beforeSha256: string;
   readonly target: 'template-indd' | 'source-docx' | 'composed-idml';
   readonly catchReasonPrefix: string;
   readonly mutationReason: string;
   readonly buildMutationMessage: (afterSha256: string) => string;
-  readonly includeMutationArtifactMetadata: boolean;
   readonly recordPostDispatchBarrier: PostDispatchBarrierRecorder;
+  readonly failWithRecoveryBarrier: (barrierParams: {
+    stage: string;
+    reason: string;
+    message: string;
+    workingInddPath?: string;
+    details?: Record<string, unknown>;
+  }) => Promise<never>;
   readonly nativeDocId: number;
   readonly workingInddPath: string;
   readonly destinationInddPath?: string;
@@ -268,34 +276,17 @@ async function verifyPostCloseFileDigest(params: {
     throw verifyErr;
   }
   if (statAfter.sha256 !== params.beforeSha256) {
-    const primaryError = new Error(params.buildMutationMessage(statAfter.sha256));
-    await params.recordPostDispatchBarrier({
-      primaryError,
-      reason: params.mutationReason,
+    await params.failWithRecoveryBarrier({
       stage: 'source-immutability-check',
-      recordMetadata: params.includeMutationArtifactMetadata
-        ? {
-            nativeDocId: params.nativeDocId,
-            workingInddPath: params.workingInddPath,
-            destinationInddPath: params.destinationInddPath,
-            destinationPdfPath: params.destinationPdfPath,
-            details: {
-              error: params.mutationReason,
-              step: 'source-immutability-check',
-              beforeSha256: params.beforeSha256,
-              afterSha256: statAfter.sha256,
-            },
-          }
-        : {
-            nativeDocId: params.nativeDocId,
-            workingInddPath: params.workingInddPath,
-            details: {
-              error: params.mutationReason,
-              step: 'source-immutability-check',
-            },
-          },
+      reason: params.mutationReason,
+      message: params.buildMutationMessage(statAfter.sha256),
+      workingInddPath: params.workingInddPath,
+      details: {
+        [params.pathDetailKey]: params.filePath,
+        beforeSha256: params.beforeSha256,
+        afterSha256: statAfter.sha256,
+      },
     });
-    throw primaryError;
   }
   return statAfter;
 }
@@ -332,18 +323,50 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
     postCloseCount,
   } = params;
 
+  const failWithRecoveryBarrier = async (barrierParams: {
+    stage: string;
+    reason: string;
+    message: string;
+    workingInddPath?: string;
+    details?: Record<string, unknown>;
+  }): Promise<never> => {
+    const primaryError = new HostRecoveryBarrierError(barrierParams.message, {
+      stage: barrierParams.stage,
+      reason: barrierParams.reason,
+      details: barrierParams.details,
+    });
+    await recordPostDispatchBarrier({
+      primaryError,
+      reason: barrierParams.reason,
+      stage: barrierParams.stage,
+      recordMetadata: {
+        nativeDocId,
+        workingInddPath: barrierParams.workingInddPath ?? workingInddPath ?? plannedWorkingIdmlPath,
+        ...(destinationInddPath ? { destinationInddPath } : {}),
+        ...(destinationPdfPath ? { destinationPdfPath } : {}),
+        details: {
+          error: barrierParams.reason,
+          step: barrierParams.stage,
+          ...(barrierParams.details ?? {}),
+        },
+      },
+    });
+    throw primaryError;
+  };
+
   // Verify original template / composed IDML / source DOCX bytes after close
   if (templateStatBefore && request.templateInddPath) {
     await verifyPostCloseFileDigest({
       filePath: request.templateInddPath,
+      pathDetailKey: 'templateInddPath',
       beforeSha256: templateStatBefore.sha256,
       target: 'template-indd',
       catchReasonPrefix: 'Post-close template integrity check failed',
       mutationReason: 'Source template mutated during run.',
       buildMutationMessage: () =>
         `TEMPLATE MUTATION DETECTED: Source template ${request.templateInddPath} was modified!`,
-      includeMutationArtifactMetadata: true,
       recordPostDispatchBarrier,
+      failWithRecoveryBarrier,
       nativeDocId,
       workingInddPath: workingInddPath ?? plannedWorkingInddPath,
       destinationInddPath,
@@ -356,14 +379,15 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
   if (composedIdmlStatBefore && request.composedIdmlPath) {
     docxStatAfter = await verifyPostCloseFileDigest({
       filePath: request.docxPath,
+      pathDetailKey: 'docxPath',
       beforeSha256: docxStat.sha256,
       target: 'source-docx',
       catchReasonPrefix: 'Post-close source DOCX integrity check failed',
       mutationReason: 'Source DOCX mutated during composed IDML run.',
       buildMutationMessage: (afterSha256) =>
         `SOURCE MUTATION DETECTED: Source DOCX ${request.docxPath} was modified! (before=${docxStat.sha256}, after=${afterSha256})`,
-      includeMutationArtifactMetadata: false,
       recordPostDispatchBarrier,
+      failWithRecoveryBarrier,
       nativeDocId,
       workingInddPath: plannedWorkingIdmlPath,
       destinationInddPath,
@@ -371,14 +395,15 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
     });
     composedStatAfter = await verifyPostCloseFileDigest({
       filePath: request.composedIdmlPath,
+      pathDetailKey: 'composedIdmlPath',
       beforeSha256: composedIdmlStatBefore.sha256,
       target: 'composed-idml',
       catchReasonPrefix: 'Post-close composed IDML integrity check failed',
       mutationReason: 'Composed IDML mutated during run.',
       buildMutationMessage: (afterSha256) =>
         `SOURCE MUTATION DETECTED: Composed IDML ${request.composedIdmlPath} was modified! (before=${composedIdmlStatBefore.sha256}, after=${afterSha256})`,
-      includeMutationArtifactMetadata: false,
       recordPostDispatchBarrier,
+      failWithRecoveryBarrier,
       nativeDocId,
       workingInddPath: plannedWorkingIdmlPath,
       destinationInddPath,
@@ -387,18 +412,13 @@ export async function verifyPostCloseSourceImmutabilityAndCleanup(params: {
   }
 
   if (postCloseCount !== 0) {
-    const primaryError = new Error(`Host cleanup failed: ${postCloseCount} document(s) remained open after close.`);
-    await recordPostDispatchBarrier({
-      primaryError,
-      reason: `${postCloseCount} document(s) remained open after close.`,
+    await failWithRecoveryBarrier({
       stage: 'target-cleanup-incomplete',
-      recordMetadata: {
-        nativeDocId,
-        workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
-        details: { error: `${postCloseCount} document(s) remained open after close.`, step: 'target-cleanup-incomplete' },
-      },
+      reason: `${postCloseCount} document(s) remained open after close.`,
+      message: `Host cleanup failed: ${postCloseCount} document(s) remained open after close.`,
+      workingInddPath: workingInddPath ?? plannedWorkingIdmlPath,
+      details: { postCloseCount },
     });
-    throw primaryError;
   }
 
   return { docxStatAfter, composedStatAfter };
