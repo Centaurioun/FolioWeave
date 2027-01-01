@@ -98,6 +98,7 @@ async function runBackupOrRestore(
     totalBytes: result.totalBytes,
     manifestPath: result.manifestPath,
     ...(result.excludedOrphanArtifacts !== undefined ? { excludedOrphanArtifacts: result.excludedOrphanArtifacts } : {}),
+    ...('productionRecovery' in result ? { productionRecovery: result.productionRecovery } : {}),
     applicationEncryptionAtRest: 'not-implemented',
   })}\n`);
 }

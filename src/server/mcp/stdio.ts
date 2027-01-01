@@ -3,7 +3,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerComposition } from './composition.ts';
@@ -11,15 +10,17 @@ import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
 import { registerImagePlanning } from './image-planning.ts';
 import { registerInbox } from './inbox.ts';
 import { registerIssuePlanning } from './issue-planning.ts';
+import { registerJointPlanning } from './joint-planning.ts';
 import { registerIssueWorkflow } from './issue-workflow.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
 import { registerProduction } from './production.ts';
+import { registerProductionGuide } from './production-guide.ts';
 import { registerPublicationDesign } from './publication-design.ts';
 import { enforceReadOnlyRegistrations } from './read-adapter.ts';
 import { createReadBoundaryStdio } from './read-boundary-stdio.ts';
 import { createHostMcpBoundaryTransport, READ_BOUNDARY } from './read-boundary.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
-import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
 import {
   formatPreflightError,
   McpPreflightError,
@@ -130,8 +131,7 @@ async function shouldEnableProposals(
   const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
   if (proposalMode === '1') return true;
   if (proposalMode !== undefined) return false;
-  if (isExplicitAutoLocalMode(env)) return true;
-  return localDraftWriterRunning(canonicalDataDir);
+  return automaticDraftMode(canonicalDataDir, env);
 }
 
 export async function startStdioMcpServer(
@@ -148,8 +148,11 @@ export async function startStdioMcpServer(
   if (!proposalsEnabled) enforceReadOnlyRegistrations(server);
 
   registerManuscriptTools(server, read);
-  registerPublicationDesign(server, read);
+  registerPublicationDesign(server, read, {
+    root: preflight.canonicalDataDir, writable: proposalsEnabled, inbox: env.FOLIOWEAVE_INBOX_DIR,
+  });
   registerIssuePlanning(server, read);
+  registerJointPlanning(server, read);
   registerEditorialDiagnostics(server, read);
 
   const inbox = env.FOLIOWEAVE_INBOX_DIR;
@@ -163,12 +166,13 @@ export async function startStdioMcpServer(
     proposals: Boolean(submit),
     inbox: Boolean(inbox),
   };
-  registerIssueWorkflow(server, read, workflowSettings);
-  registerProduction(server, read, workflowSettings, submit);
+  registerIssueWorkflow(server, read, workflowSettings, env);
+  registerProduction(server, read, workflowSettings, submit, env);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
-  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
+  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit, env, read);
 
+  registerProductionGuide(server, workflowSettings, allowedTools, env);
   const transport = resolveStdioTransport(options, allowedTools);
   await server.connect(transport);
   return { server, repository, preflight };

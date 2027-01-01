@@ -15,12 +15,14 @@ import {
   projectSourceBlobFileName,
 } from './project-store-contract.ts';
 import {
+  exists,
   ownedByCurrentUser,
   readPrivateFile,
   requireAbsolute,
   requirePrivateDirectory,
   syncDirectory,
 } from './r03/backup-fs.ts';
+import { PRODUCTION_RECOVERY, type ProductionRecovery } from './r03/backup-contracts.ts';
 
 export const STREAM_CHUNK_BYTES = 64 * 1024;
 export const MAX_VERIFIER_MANIFEST_BYTES = 64 * 1024 * 1024;
@@ -86,6 +88,7 @@ export interface VerifyApplicationPayloadOptions {
 }
 
 export interface ApplicationPayloadNormalizationResult {
+  productionRecovery?: ProductionRecovery;
   modifiedPaths: string[];
   addedPaths: string[];
   projectStoreVerification?: {
@@ -952,7 +955,11 @@ export async function verifyAndNormalizeApplicationPayload(
     addedPaths,
   });
 
+  const productionRecovery = await exists(join(payload, PRODUCTION_RECOVERY))
+    ? await (await import('./r03/production-history.ts')).verifyProductionHistory(payload, options.verifiedDigests, artifactsById)
+    : undefined;
   return {
+    ...(productionRecovery && { productionRecovery }),
     modifiedPaths: modifiedPaths.sort(),
     addedPaths: addedPaths.sort(),
     ...(options.dryRunRepositoryLoad !== undefined
