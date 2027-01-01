@@ -1,7 +1,8 @@
 import type { EntityDecoderOptions } from 'fast-xml-parser';
 import {
+  createSafeXmlParser,
   DEFAULT_MAX_XML_DEPTH,
-  parseSafeXml,
+  type SafeXmlParser,
   validateXmlSecurity,
 } from '../../idml-core/src/xml-security-gate.ts';
 
@@ -181,6 +182,76 @@ export function createBoundedXmlEntityDecoder(limits?: {
   };
 }
 
+const MAX_CACHED_CUSTOM_DOCX_PARSERS = 16;
+
+let defaultOrderedDocxParser: SafeXmlParser | null = null;
+let defaultUnorderedDocxParser: SafeXmlParser | null = null;
+const customDocxXmlParserCache = new Map<string, SafeXmlParser>();
+
+function buildSafeDocxXmlParser(
+  preserveOrder: boolean,
+  maxTotalExpansions: number,
+  maxExpandedLength: number,
+): SafeXmlParser {
+  return createSafeXmlParser({
+    ignoreAttributes: false,
+    attributeNamePrefix: '@_',
+    preserveOrder,
+    entityDecoding: {
+      enabled: true,
+      maxTotalExpansions,
+      maxExpandedLength,
+      entityDecoder: createBoundedXmlEntityDecoder({
+        maxTotalExpansions,
+        maxExpandedLength,
+      }),
+    },
+    ...(preserveOrder ? { trimValues: false, parseTagValue: false } : {}),
+  });
+}
+
+function getSafeDocxXmlParser(
+  preserveOrder: boolean,
+  maxTotalExpansions: number,
+  maxExpandedLength: number,
+): SafeXmlParser {
+  if (
+    maxTotalExpansions === SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions &&
+    maxExpandedLength === SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength
+  ) {
+    if (preserveOrder) {
+      defaultOrderedDocxParser ??= buildSafeDocxXmlParser(
+        true,
+        maxTotalExpansions,
+        maxExpandedLength,
+      );
+      return defaultOrderedDocxParser;
+    }
+    defaultUnorderedDocxParser ??= buildSafeDocxXmlParser(
+      false,
+      maxTotalExpansions,
+      maxExpandedLength,
+    );
+    return defaultUnorderedDocxParser;
+  }
+
+  if (!Number.isFinite(maxTotalExpansions) || !Number.isFinite(maxExpandedLength)) {
+    return buildSafeDocxXmlParser(preserveOrder, maxTotalExpansions, maxExpandedLength);
+  }
+
+  const cacheKey = `${preserveOrder ? '1' : '0'}:${maxTotalExpansions}:${maxExpandedLength}`;
+  const cached = customDocxXmlParserCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const parser = buildSafeDocxXmlParser(preserveOrder, maxTotalExpansions, maxExpandedLength);
+  if (customDocxXmlParserCache.size < MAX_CACHED_CUSTOM_DOCX_PARSERS) {
+    customDocxXmlParserCache.set(cacheKey, parser);
+  }
+  return parser;
+}
+
 /**
  * Enforces the unified XML security gate (encoding normalization, DTD/ENTITY
  * blocking, and nesting depth cap) before parsing DOCX XML with bounded
@@ -198,20 +269,6 @@ export function parseSafeDocxXml<T = unknown>(
     options.maxExpandedLength ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
   const maxDepth = options.maxDepth ?? options.maxNestingDepth ?? DEFAULT_MAX_XML_DEPTH;
 
-  return parseSafeXml<T>(xmlInput, entryPath, {
-    ignoreAttributes: false,
-    attributeNamePrefix: '@_',
-    preserveOrder,
-    maxDepth,
-    entityDecoding: {
-      enabled: true,
-      maxTotalExpansions,
-      maxExpandedLength,
-      entityDecoder: createBoundedXmlEntityDecoder({
-        maxTotalExpansions,
-        maxExpandedLength,
-      }),
-    },
-    ...(preserveOrder ? { trimValues: false, parseTagValue: false } : {}),
-  });
+  const parser = getSafeDocxXmlParser(preserveOrder, maxTotalExpansions, maxExpandedLength);
+  return parser.parse<T>(xmlInput, entryPath, { maxDepth });
 }

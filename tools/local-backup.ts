@@ -11,11 +11,31 @@ import {
 
 const USAGE =
   'Usage: tsx tools/local-backup.ts create <workspace-dir> <new-backup-dir> | ' +
-  'restore <backup-dir> <new-workspace-dir> | create-application <data-root> <new-backup-dir> | ' +
+  'restore <backup-dir> <new-workspace-dir> | create-application [--exclude-orphan-artifacts] <data-root> <new-backup-dir> | ' +
   'restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
   'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
   'reprovision-restored <restored-data-root> [--init-missing] [--authority-root <dir>] [--approval-store <file>]';
+
+function extractExcludeOrphanFlag(operation: string, args: string[]): {
+  excludeOrphanArtifacts: boolean;
+  remainingArgs: string[];
+} {
+  let excludeOrphanArtifacts = false;
+  const remainingArgs: string[] = [];
+  for (const arg of args) {
+    if (arg === '--exclude-orphan-artifacts') {
+      if (excludeOrphanArtifacts) throw new Error(USAGE);
+      excludeOrphanArtifacts = true;
+      continue;
+    }
+    remainingArgs.push(arg);
+  }
+  if (excludeOrphanArtifacts && operation !== 'create-application') {
+    throw new Error(`--exclude-orphan-artifacts is only supported for create-application. ${USAGE}`);
+  }
+  return { excludeOrphanArtifacts, remainingArgs };
+}
 
 async function runVaultOperation(
   operation: string,
@@ -109,35 +129,44 @@ async function runMaintenanceOperation(
   return false;
 }
 
-async function runBackupOrRestore(operation: string, source: string, destination: string): Promise<void> {
+async function runBackupOrRestore(
+  operation: string,
+  source: string,
+  destination: string,
+  excludeOrphanArtifacts: boolean,
+): Promise<void> {
   const result = operation === 'create'
     ? await createLocalBackup(source, destination)
     : operation === 'restore'
       ? await restoreLocalBackup(source, destination)
       : operation === 'create-application'
-        ? await createApplicationBackup(source, destination)
+        ? await createApplicationBackup(source, destination, excludeOrphanArtifacts ? { excludeOrphanArtifacts: true } : undefined)
         : await restoreApplicationBackup(source, destination);
   process.stdout.write(`${JSON.stringify({
     backupId: result.backupId,
     fileCount: result.fileCount,
     totalBytes: result.totalBytes,
     manifestPath: result.manifestPath,
+    ...(result.excludedOrphanArtifacts !== undefined ? { excludedOrphanArtifacts: result.excludedOrphanArtifacts } : {}),
     ...('productionRecovery' in result ? { productionRecovery: result.productionRecovery } : {}),
     applicationEncryptionAtRest: 'not-implemented',
   })}\n`);
 }
 
 async function main(): Promise<void> {
-  const [operation, source, destination, ...extra] = process.argv.slice(2);
-  if (!operation || !source) throw new Error(USAGE);
+  const [operation, ...rawArgs] = process.argv.slice(2);
+  if (!operation) throw new Error(USAGE);
+  const { excludeOrphanArtifacts, remainingArgs } = extractExcludeOrphanFlag(operation, rawArgs);
+  const [source, destination, ...extra] = remainingArgs;
+  if (!source) throw new Error(USAGE);
   if (await runMaintenanceOperation(operation, source, destination, extra)) return;
   if (!destination) throw new Error(USAGE);
   if (await runVaultOperation(operation, source, destination, extra)) return;
   const standardOps = ['create', 'restore', 'create-application', 'restore-application'];
-  if (extra.length > 0 || !standardOps.includes(operation)) {
+  if (extra.length > 0 || !standardOps.includes(operation) || source.startsWith('-') || destination.startsWith('-')) {
     throw new Error(USAGE);
   }
-  await runBackupOrRestore(operation, source, destination);
+  await runBackupOrRestore(operation, source, destination, excludeOrphanArtifacts);
 }
 
 main().catch((error: unknown) => {
