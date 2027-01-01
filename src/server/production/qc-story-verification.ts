@@ -35,6 +35,7 @@ const parser = createSafeXmlParser({
     entityDecoder: createBoundedXmlEntityDecoder(),
   },
 });
+export const issueCompositionQcParser = parser;
 const orderedParser = createSafeXmlParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',

@@ -576,6 +576,238 @@ test('streaming DEFLATE aborts before exceeding maxSingleEntryUncompressedBytes,
   );
 });
 
+test('filtered reads return complete directoryEntries while extracting only matching entries and still failing closed on non-matching archive attacks', async () => {
+  const docPayload = Buffer.from('<w:document><w:body/></w:document>', 'utf8');
+  const commentsPayload = Buffer.from('<w:comments><w:comment w:id="1"/></w:comments>', 'utf8');
+  const mediaPayload = Buffer.alloc(16 * 1024, 0x7f);
+
+  const validDocx = buildRawZip([
+    { name: 'word/', data: Buffer.alloc(0), method: 0 },
+    { name: 'word/document.xml', data: docPayload, method: 8 },
+    { name: 'word/comments.xml', data: commentsPayload, method: 8 },
+    { name: 'word/media/image1.jpg', data: mediaPayload, method: 0 },
+  ]);
+
+  const filtered = await loadAndValidateZipArchive(validDocx, DOCX_LIMITS, {
+    entryFilter: (entry) => entry.path === 'word/comments.xml' || entry.path === 'word/',
+    copyStoreEntries: false,
+  });
+
+  assert.equal(filtered.entries.size, 1, 'only matching non-directory entry should be extracted');
+  assert.equal(filtered.entries.has('word/comments.xml'), true);
+  assert.equal(filtered.entries.has('word/document.xml'), false);
+  assert.equal(filtered.entries.has('word/media/image1.jpg'), false);
+  assert.equal(filtered.entries.has('word/'), false, 'directory entries must never be exposed in entries map');
+  assert.equal(filtered.entries.get('word/comments.xml')?.buffer.toString('utf8'), commentsPayload.toString('utf8'));
+  assert.deepEqual(
+    filtered.directoryEntries.map((e) => e.path),
+    ['word/', 'word/document.xml', 'word/comments.xml', 'word/media/image1.jpg'],
+    'directoryEntries must expose all validated Central Directory entries'
+  );
+
+  // 1. Zip-slip in a non-matching entry must still be rejected
+  const zipSlipArchive = buildRawZip([
+    { name: 'word/comments.xml', data: commentsPayload, method: 8 },
+    { name: '../escape.txt', data: Buffer.from('evil', 'utf8'), method: 0 },
+  ]);
+  await assert.rejects(
+    () =>
+      loadAndValidateZipArchive(zipSlipArchive, DOCX_LIMITS, {
+        entryFilter: (entry) => entry.path === 'word/comments.xml',
+      }),
+    /GUVENSIZ_ARSIV_YOLU/
+  );
+
+  // 2. Duplicate / case-colliding non-matching entries must still be rejected
+  const caseCollisionArchive = buildRawZip([
+    { name: 'word/comments.xml', data: commentsPayload, method: 8 },
+    { name: 'word/media/Pic.jpg', data: Buffer.from('a', 'utf8'), method: 0 },
+    { name: 'word/media/pic.jpg', data: Buffer.from('b', 'utf8'), method: 0 },
+  ]);
+  await assert.rejects(
+    () =>
+      loadAndValidateZipArchive(caseCollisionArchive, DOCX_LIMITS, {
+        entryFilter: (entry) => entry.path === 'word/comments.xml',
+      }),
+    /BOZUK_DOCX_ARSIVI/
+  );
+
+  // 3. Corrupt LFH metadata on a non-matching entry must still be rejected
+  const corruptNonMatchingLfh = buildRawZip([
+    { name: 'word/comments.xml', data: commentsPayload, method: 8 },
+    { name: 'word/media/image1.jpg', lfhName: 'word/media/other.jpg', data: mediaPayload, method: 0 },
+  ]);
+  await assert.rejects(
+    () =>
+      loadAndValidateZipArchive(corruptNonMatchingLfh, DOCX_LIMITS, {
+        entryFilter: (entry) => entry.path === 'word/comments.xml',
+      }),
+    /BOZUK_DOCX_ARSIVI/
+  );
+
+  // 4. Overlapping local headers involving non-matching entries must still be rejected
+  const nestedName = Buffer.from('word/media/nested.bin', 'utf8');
+  const nestedData = Buffer.from('nested payload', 'utf8');
+  const nestedHeader = Buffer.alloc(30 + nestedName.byteLength);
+  nestedHeader.writeUInt32LE(0x04034b50, 0);
+  nestedHeader.writeUInt16LE(20, 4);
+  nestedHeader.writeUInt16LE(0, 6);
+  nestedHeader.writeUInt16LE(0, 8);
+  nestedHeader.writeUInt32LE(zlib.crc32(nestedData) >>> 0, 14);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 18);
+  nestedHeader.writeUInt32LE(nestedData.byteLength, 22);
+  nestedHeader.writeUInt16LE(nestedName.byteLength, 26);
+  nestedHeader.writeUInt16LE(0, 28);
+  nestedName.copy(nestedHeader, 30);
+
+  const firstData = Buffer.concat([Buffer.alloc(5, 0x41), nestedHeader, nestedData, Buffer.alloc(5, 0x42)]);
+  const overlappingFilteredArchive = buildRawZip([
+    { name: 'word/media/first.bin', data: firstData, method: 0 },
+    { name: nestedName, data: nestedData, method: 0 },
+    { name: 'word/comments.xml', data: commentsPayload, method: 8 },
+  ]);
+  let eocdOffset = -1;
+  for (let i = overlappingFilteredArchive.byteLength - 22; i >= 0; i -= 1) {
+    if (overlappingFilteredArchive.readUInt32LE(i) === 0x06054b50) { eocdOffset = i; break; }
+  }
+  assert.notEqual(eocdOffset, -1);
+  const cdOffset = overlappingFilteredArchive.readUInt32LE(eocdOffset + 16);
+  const firstNameLen = overlappingFilteredArchive.readUInt16LE(cdOffset + 28);
+  const firstExtraLen = overlappingFilteredArchive.readUInt16LE(cdOffset + 30);
+  const secondCdOffset = cdOffset + 46 + firstNameLen + firstExtraLen;
+  const nestedLfhOffset = 30 + Buffer.byteLength('word/media/first.bin', 'utf8') + 5;
+  overlappingFilteredArchive.writeUInt32LE(nestedLfhOffset, secondCdOffset + 42);
+
+  await assert.rejects(
+    () =>
+      loadAndValidateZipArchive(overlappingFilteredArchive, DOCX_LIMITS, {
+        entryFilter: (entry) => entry.path === 'word/comments.xml',
+      }),
+    /BOZUK_DOCX_ARSIVI/
+  );
+});
+
+test('zero-copy STORE mode shares backing ArrayBuffer while default mode copies, and both enforce CRC-32', async () => {
+  // Exceed Buffer.poolSize (8 KiB) so Buffer.from allocates a dedicated ArrayBuffer rather than sharing the slab pool
+  const storePayload = Buffer.alloc(16 * 1024, 0x5a);
+  const validStoreZip = buildRawZip([
+    { name: 'word/media/photo.bin', data: storePayload, method: 0 },
+  ]);
+
+  // Default mode (copyStoreEntries omitted -> true) allocates an independent copy
+  const defaultLoaded = await loadAndValidateZipArchive(validStoreZip, DOCX_LIMITS);
+  const defaultBuf = defaultLoaded.entries.get('word/media/photo.bin')!.buffer;
+  assert.deepEqual(defaultBuf, storePayload);
+  assert.notEqual(
+    defaultBuf.buffer,
+    validStoreZip.buffer,
+    'default STORE mode must copy payload into a separate ArrayBuffer'
+  );
+
+  // Zero-copy mode (copyStoreEntries: false) shares the input archive backing ArrayBuffer
+  const zeroCopyLoaded = await loadAndValidateZipArchive(validStoreZip, DOCX_LIMITS, {
+    copyStoreEntries: false,
+  });
+  const zeroCopyBuf = zeroCopyLoaded.entries.get('word/media/photo.bin')!.buffer;
+  assert.deepEqual(zeroCopyBuf, storePayload);
+  assert.equal(
+    zeroCopyBuf.buffer,
+    validStoreZip.buffer,
+    'zero-copy STORE mode must return a subarray sharing the input ArrayBuffer'
+  );
+  assert.ok(
+    zeroCopyBuf.byteOffset >= validStoreZip.byteOffset &&
+      zeroCopyBuf.byteOffset + zeroCopyBuf.byteLength <= validStoreZip.byteOffset + validStoreZip.byteLength,
+    'zero-copy STORE slice must point directly inside the input archive byte range'
+  );
+
+  // CRC-32 mismatch in zero-copy STORE mode must still throw BOZUK_DOCX_ARSIVI / BOZUK_IDML_ARSIVI
+  const badStoreCrcZip = buildRawZip([
+    {
+      name: 'word/media/photo.bin',
+      data: storePayload,
+      method: 0,
+      cdCrc32: (zlib.crc32(storePayload) ^ 0xdeadbeef) >>> 0,
+    },
+  ]);
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badStoreCrcZip, DOCX_LIMITS, { copyStoreEntries: false }),
+    /BOZUK_DOCX_ARSIVI.*CRC-32/
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badStoreCrcZip, IDML_LIMITS, { copyStoreEntries: false }),
+    /BOZUK_IDML_ARSIVI.*CRC-32/
+  );
+
+  // CRC-32 mismatch in bounded sync DEFLATE mode must throw BOZUK_DOCX_ARSIVI / BOZUK_IDML_ARSIVI
+  const deflatePayload = Buffer.from('<w:document>sync deflate crc test</w:document>', 'utf8');
+  const badDeflateCrcZip = buildRawZip([
+    {
+      name: 'word/document.xml',
+      data: deflatePayload,
+      method: 8,
+      cdCrc32: (zlib.crc32(deflatePayload) ^ 0x00ff00ff) >>> 0,
+    },
+  ]);
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badDeflateCrcZip, DOCX_LIMITS, { copyStoreEntries: false }),
+    /BOZUK_DOCX_ARSIVI.*CRC-32/
+  );
+  await assert.rejects(
+    () => loadAndValidateZipArchive(badDeflateCrcZip, IDML_LIMITS),
+    /BOZUK_IDML_ARSIVI.*CRC-32/
+  );
+});
+
+test('bounded sync DEFLATE handles zero remaining budget and >1 MiB streaming fallback enforces integrity', async () => {
+  // 1. Exact total budget consumed by entry 1, followed by a 0-byte DEFLATE entry (must succeed)
+  //    and a spoofed non-empty DEFLATE entry claiming 0 bytes (must fail with TOPLAM_ACILMIS_BOYUT_ASILDI).
+  const exactFirst = Buffer.alloc(1024, 0x55);
+  const zeroBudgetValidZip = buildRawZip([
+    { name: 'first.bin', data: exactFirst, method: 0 },
+    { name: 'empty.xml', data: Buffer.alloc(0), method: 8 },
+  ]);
+  const loadedZeroBudget = await loadAndValidateZipArchive(zeroBudgetValidZip, {
+    ...IDML_LIMITS,
+    maxUncompressedBytes: 1024,
+  });
+  assert.equal(loadedZeroBudget.entries.get('empty.xml')?.uncompressedBytes, 0);
+
+  const spoofedOverZeroBudget = buildRawZip([
+    { name: 'first.bin', data: exactFirst, method: 0 },
+    {
+      name: 'spoofed.xml',
+      data: Buffer.from('X', 'utf8'),
+      method: 8,
+      cdUncompressedSize: 0,
+    },
+  ]);
+  await assert.rejects(
+    () =>
+      loadAndValidateZipArchive(spoofedOverZeroBudget, {
+        ...IDML_LIMITS,
+        maxUncompressedBytes: 1024,
+      }),
+    /TOPLAM_ACILMIS_BOYUT_ASILDI/
+  );
+
+  // 2. Large (> 1 MiB) DEFLATE entry exercises the streaming inflateRawBounded fallback
+  const largePayload = Buffer.alloc(1024 * 1024 + 4096);
+  let state = 0x12345678;
+  for (let i = 0; i < largePayload.byteLength; i += 1) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    largePayload[i] = state & 0xff;
+  }
+  const largeValidZip = buildRawZip([
+    { name: 'Stories/Story_large.xml', data: largePayload, method: 8 },
+  ]);
+  const largeLoaded = await loadAndValidateZipArchive(largeValidZip, IDML_LIMITS);
+  assert.equal(largeLoaded.entries.get('Stories/Story_large.xml')?.uncompressedBytes, largePayload.byteLength);
+  assert.deepEqual(largeLoaded.entries.get('Stories/Story_large.xml')?.buffer, largePayload);
+});
+
 test('openValidatedZipArchive supports lazy memoized reads, concurrent deduplication, zero-copy store reads, and strict close() lifecycle', async () => {
   const xmlPayload = Buffer.from('<Story Self="lazy1">Türkçe tembel okuma</Story>', 'utf8');
   const assetPayload = Buffer.alloc(128, 0x7a);

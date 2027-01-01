@@ -1789,7 +1789,13 @@
         var graphicBounds = null;
         try { graphicPage = refId(graphic.parent.parentPage); } catch (_unpagedGraphic) {}
         try { graphicBounds = roundBounds(graphic.geometricBounds); } catch (_noGraphicBounds) {}
-        measuredGraphics.push({ pageId: graphicPage, effectivePpi: effective, bounds: graphicBounds });
+        var mediaKind = "unknown";
+        try {
+          var type = graphic.constructor.name;
+          if (type === "Image") mediaKind = "raster";
+          if (type === "PDF" || type === "EPS") mediaKind = "placed-artwork";
+        } catch (_noMediaType) {}
+        measuredGraphics.push({ pageId: graphicPage, mediaKind: mediaKind, effectivePpi: effective, bounds: graphicBounds });
       }
       rasterEvidence = measuredGraphics;
     } catch (_graphicsUnavailable) { rasterEvidence = null; }

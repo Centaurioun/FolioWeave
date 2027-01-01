@@ -1,5 +1,5 @@
 import { getAttr, getChildren, getTagName, type OrderedXmlNode } from './ooxml-traversal.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import { parseSafeDocxXml, type SafeDocxXmlParserOptions } from './safe-xml-parser.ts';
 import { decodeXmlEntities } from './xml-entities.ts';
 
 const DOCUMENT_PATH = 'word/document.xml';
@@ -53,10 +53,13 @@ function removeBodyCursor(body: OrderedXmlNode, parts: ReadonlyMap<string, strin
   }
 }
 
-export function parseDocxDocumentBody(parts: ReadonlyMap<string, string>): OrderedXmlNode[] {
+export function parseDocxDocumentBody(
+  parts: ReadonlyMap<string, string>,
+  options?: SafeDocxXmlParserOptions
+): OrderedXmlNode[] {
   const document = parts.get(DOCUMENT_PATH);
   if (document === undefined) throw new Error('WORD_DOCUMENT_MISSING');
-  const roots = parseSafeDocxXml<OrderedXmlNode[]>(document, DOCUMENT_PATH);
+  const roots = parseSafeDocxXml<OrderedXmlNode[]>(document, DOCUMENT_PATH, options);
   const body = findDocumentBody(roots);
   if (body && document.includes('_GoBack')) removeBodyCursor(body, parts);
   return roots;

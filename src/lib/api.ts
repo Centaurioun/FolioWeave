@@ -5,6 +5,7 @@ import {
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
+  CompositionProfileRef,
   DesignEra,
   DesignProfile,
   EditOperation,
@@ -102,11 +103,95 @@ export interface HealthResponse {
   }>;
 }
 
+export interface TurkishTypographyDiagnosticSummary {
+  code:
+    | 'NON_NFC_TURKISH_DIACRITIC'
+    | 'TURKISH_CASE_FOLD_SENSITIVITY_DETECTED'
+    | 'CONSECUTIVE_SOFT_HYPHENS'
+    | 'MISPLACED_SOFT_HYPHEN_BOUNDARY'
+    | 'APOSTROPHE_HYPHEN_SEQUENCE';
+  severity: 'warning' | 'info';
+  detail: string;
+  offset?: number;
+}
+
+export interface TurkishTypographyAuditSummary {
+  schemaVersion: string;
+  locale: 'tr-TR';
+  sourceSha256: string;
+  isNfcNormalized: boolean;
+  nonNfcSequenceCount: number;
+  diacriticCounts: {
+    ç: number;
+    ğ: number;
+    ı: number;
+    İ: number;
+    ö: number;
+    ş: number;
+    ü: number;
+  };
+  caseFolding: {
+    turkishLowerDiffersFromDefault: boolean;
+    turkishUpperDiffersFromDefault: boolean;
+    trRoundTripPreserved: boolean;
+  };
+  hyphenation: {
+    softHyphenCount: number;
+    consecutiveSoftHyphenCount: number;
+    boundarySoftHyphenCount: number;
+    hardHyphenCount: number;
+  };
+  diagnostics: TurkishTypographyDiagnosticSummary[];
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+}
+
+export interface ScriptDirectionDiagnosticSummary {
+  code:
+    | 'RTL_CONTENT_WITHOUT_EXPLICIT_DIRECTION'
+    | 'MIXED_SCRIPT_BIDI_REVIEW_REQUIRED'
+    | 'DIRECTION_MISMATCH_DECLARED_LTR_DETECTED_RTL'
+    | 'DIRECTION_MISMATCH_DECLARED_RTL_DETECTED_LTR';
+  severity: 'warning' | 'info';
+  detail: string;
+}
+
+export interface ScriptDirectionalitySummary {
+  schemaVersion: string;
+  declaredDirection: 'ltr' | 'rtl' | 'auto' | 'mixed' | null;
+  detectedDirection: 'ltr' | 'rtl' | 'mixed' | 'neutral';
+  resolvedDirection: 'ltr' | 'rtl' | 'mixed';
+  counts: {
+    latinChars: number;
+    turkishSpecificChars: number;
+    arabicChars: number;
+    hebrewChars: number;
+    rtlTotalChars: number;
+  };
+  requiresExplicitDirectionMetadata: boolean;
+  reviewRequired: boolean;
+  diagnostics: ScriptDirectionDiagnosticSummary[];
+  proseUnchanged: true;
+  nativeLayoutVerified: false;
+}
+
+export interface ArticleTypographyDirectionAudit {
+  articleId: string;
+  sourceFileId: string;
+  sourceSha256: string;
+  turkishTypography: TurkishTypographyAuditSummary;
+  scriptDirectionality: ScriptDirectionalitySummary;
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+  nativeLayoutVerified: false;
+}
+
 export interface WorkspaceSnapshot {
   project: ProjectRecord;
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
+  articleTypographyAudits?: Record<string, ArticleTypographyDirectionAudit>;
   issuePlans: VersionedIssuePlan[];
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
@@ -236,6 +321,19 @@ export interface StoryFlowRequestIdentity {
 
 export const DEFAULT_AI_FETCH_TIMEOUT_MS = 20_000;
 
+export interface IssuePlanCreatePayload {
+  projectId: string;
+  planId?: string;
+  publicationId?: string;
+  issueTitle?: string;
+  issueNumber?: string;
+  targetPageBudget?: number;
+  articles?: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+  compositionProfileRef?: CompositionProfileRef;
+  isSampleData?: boolean;
+}
+
 export interface IssuePlanOptimizePreviewPayload {
   planId?: string;
   expectedVersion?: number;
@@ -356,6 +454,7 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
     artifact?: { artifactId: string; sha256: string; sizeBytes: number } | null;
     artifactStorage?:
       | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
@@ -375,6 +474,7 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        typographyAudit?: ArticleTypographyDirectionAudit;
         artifact?: { artifactId: string; sha256: string; sizeBytes: number } | null;
         artifactStorage?:
           | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
@@ -418,6 +518,7 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
   }> {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
       method: 'POST',
@@ -428,6 +529,7 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        typographyAudit?: ArticleTypographyDirectionAudit;
       }>(r)
     );
   },
@@ -442,6 +544,26 @@ export const api = {
       body: JSON.stringify(payload),
       cache: 'no-store',
     }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
+  },
+
+  createIssuePlan(
+    payload: IssuePlanCreatePayload
+  ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+    return apiFetch('/api/issue-plans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+  },
+
+  listIssuePlanTransitions(
+    planId: string,
+    signal?: AbortSignal
+  ): Promise<{ transitions: IssuePlanTransitionAuditRecord[] }> {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}/transitions`, {
+      cache: 'no-store',
+      signal,
+    }).then((r) => handleJson<{ transitions: IssuePlanTransitionAuditRecord[] }>(r));
   },
 
   updateIssuePlan(

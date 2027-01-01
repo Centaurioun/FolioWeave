@@ -284,22 +284,25 @@ function inspectPlannedImageLinks(ctx: NativeStageContext) {
 function measureGraphicPpiWarnings(
   report: NativeComposedInspectionReport,
   minimumPpi: number,
-): { belowMinimumPpi: number; warnings: string[] } {
+): { belowMinimumPpi: number; measuredRasters:number; warnings: string[] } {
   const measurements = report.graphicMeasurements ?? [];
   const warnings: string[] = [];
-  let belowMinimumPpi = 0;
+  const pages = new Map(report.pages.map(page => [page.id, page.index + 1]));
+  let belowMinimumPpi = 0, measuredRasters = 0;
   for (const graphic of measurements) {
     if (!graphic.effectivePpi) {
-      warnings.push('UNMEASURED_EFFECTIVE_PPI');
+      const code = graphic.mediaKind === 'placed-artwork' ? 'ARTWORK_INTERNAL_PPI_UNVERIFIED' : 'UNMEASURED_EFFECTIVE_PPI';
+      warnings.push(code + ':page=' + (pages.get(graphic.pageId ?? '') ?? 'unknown'));
       continue;
     }
+    if (graphic.mediaKind !== 'placed-artwork') measuredRasters++;
     const minEffective = Math.min(graphic.effectivePpi[0], graphic.effectivePpi[1]);
     if (minEffective < minimumPpi) {
       belowMinimumPpi += 1;
       warnings.push(`BELOW_MINIMUM_PPI:${Math.round(minEffective)}<${minimumPpi}`);
     }
   }
-  return { belowMinimumPpi, warnings };
+  return { belowMinimumPpi, measuredRasters, warnings };
 }
 
 export async function evaluateNativeImageAndLinkQc(
@@ -345,7 +348,7 @@ export async function evaluateNativeImageAndLinkQc(
     (options.reopened && (summary.total !== expected || summary.roots?.inside !== expected));
   // A placed PDF or vector may not expose a raster resolution. Only require
   // measured raster evidence for the planned raster placements.
-  const measured = nativeReport.graphicMeasurements?.filter(graphic => graphic.effectivePpi).length ?? 0;
+  const measured = ppiCheck.measuredRasters;
   const missingRasterEvidence = measured < localLinks.plannedRasters;
   if (missingRasterEvidence) warnings.push('NATIVE_RASTER_PPI_UNAVAILABLE');
   if (missingNativeInventory) {
@@ -360,7 +363,14 @@ export async function evaluateNativeImageAndLinkQc(
     nativeReport.preflightSummary.missingFonts.length > 0 ||
     unverifiedFonts.length > 0;
   if (hasFontFailure) {
-    warnings.push(`UNVERIFIED_FONTS:${unverifiedFonts.map((f) => f.fullName).slice(0, 6).join(',') || 'missing'}`);
+    const labels = unverifiedFonts.slice(0,6).map(f => f.fullName).join(',') || 'missing';
+    warnings.unshift(('UNVERIFIED_FONTS:' + labels).slice(0,256));
+    const reasons = new Map<string,number>();
+    for (const font of unverifiedFonts) {
+      const key = font.reconciliationStatus;
+      reasons.set(key,(reasons.get(key) ?? 0) + 1);
+    }
+    warnings.splice(1,0,...Array.from(reasons, ([key,count]) => 'FONT_STATUS:' + key + ':' + count));
   }
 
   const fontFailureBlocksDraft = hasFontFailure && !allowDraftFontWarnings;

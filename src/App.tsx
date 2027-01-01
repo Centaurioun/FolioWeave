@@ -9,6 +9,7 @@ import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
 import { EditorIssueBuilder } from './components/EditorIssueBuilder.tsx';
 import { EditorProposals } from './components/EditorProposals.tsx';
 import React, { Suspense, lazy } from 'react';
+import { lazyView } from './components/lazyView.tsx';
 import {
   AlertTriangle,
   BookOpen,
@@ -24,6 +25,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import { SidebarIssuePlanSwitcher } from './components/SidebarIssuePlanSwitcher.tsx';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -37,10 +39,10 @@ const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx'
 const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
 const IssuePlannerView = lazy(() => import('./components/IssuePlannerView.tsx').then((module) => ({ default: module.IssuePlannerView })));
 const LayoutWorkspaceView = lazy(() => import('./components/LayoutWorkspaceView.tsx').then((module) => ({ default: module.LayoutWorkspaceView })));
-const DesignDnaView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.DesignDnaView })));
-const QualityControlView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.QualityControlView })));
-const ExportView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.ExportView })));
-const SettingsView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.SettingsView })));
+const DesignDnaView = lazyView(async () => (await import('./components/r25/DesignDnaWorkspaceView.tsx')).DesignDnaView);
+const QualityControlView = lazyView(async () => (await import('./components/r25/QualityControlPanel.tsx')).QualityControlView);
+const ExportView = lazyView(async () => (await import('./components/r25/ExportWorkspaceView.tsx')).ExportView);
+const SettingsView = lazyView(async () => (await import('./components/r25/SettingsDetailView.tsx')).SettingsView);
 
 const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }>> = {
   'kontrol-merkezi': LayoutGrid,
@@ -99,6 +101,8 @@ export default function App({ initialHealth }: AppProps) {
     handleImportFolder,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
+    handleLoadIssuePlanTransitions,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
@@ -225,6 +229,15 @@ export default function App({ initialHealth }: AppProps) {
                 </p>
               )}
             </div>
+
+            {/* Active Issue Plan Switcher */}
+            {snapshot && (
+              <SidebarIssuePlanSwitcher
+                issuePlans={snapshot.issuePlans}
+                activeIssuePlan={activeIssuePlan}
+                onSelectIssuePlan={selectIssuePlan}
+              />
+            )}
 
             {/* 9 Editorial Navigation Items */}
             <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
@@ -547,9 +560,14 @@ export default function App({ initialHealth }: AppProps) {
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView key={activeIssuePlan?.planId}
               plan={activeIssuePlan}
+              issuePlans={snapshot.issuePlans}
+              isSampleProject={snapshot.project.isSampleData}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              onSelectIssuePlan={selectIssuePlan}
+              onCreateIssuePlan={handleCreateIssuePlan}
+              onLoadTransitions={handleLoadIssuePlanTransitions}
               onSavePlan={handleSaveIssuePlan}
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
@@ -599,6 +617,7 @@ export default function App({ initialHealth }: AppProps) {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView key={activeIssuePlan?.planId}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
+              articleTypographyAudits={snapshot.articleTypographyAudits}
               plan={activeIssuePlan}
               onOpenFinding={openDesignerSelection}
             /></Suspense>

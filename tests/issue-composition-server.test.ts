@@ -95,6 +95,9 @@ async function syntheticOverflowLayout(input: {
       columnGutterPt: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.columnGutterPt, topPt: initialFrame.bounds.top, leftPt: initialFrame.bounds.left,
       pageBoundsPt: page.rawBounds }],
     typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: page.rawBounds,
+    reservedFrameIds: report.textFrames.map((frame) => frame.frameId),
+    reservedPageIds: report.spreads.flatMap((candidate) => candidate.pages.map((candidatePage) => candidatePage.pageId)),
+    reservedSpreadIds: report.spreads.map((candidate) => candidate.spreadId),
     planRevision: planVersion, sourceDocumentSha256: sourceSha256,
     policy: { allowFrameExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowFrameExpansion, allowPageExpansion: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.allowPageExpansion,
       maxContinuationFrames: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationFrames, maxContinuationPages: OVERFLOW_SAFE_V1_PROFILE_CONTENT.geometry.maxContinuationPages,
@@ -267,7 +270,9 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(singleResponse.status, 201, await singleResponse.clone().text());
   const singleBody = await singleResponse.json() as { composition: { compositionId: string; derivativeSha256: string }; idmlDownloadUrl: string };
   assert.match(singleBody.composition.derivativeSha256, /^[a-f0-9]{64}$/);
-  const singleDerivative = Buffer.from(await (await fetch(`${target.baseUrl}${singleBody.idmlDownloadUrl}`)).arrayBuffer());
+  const singleDerivative = Buffer.from(await (await fetch(`${target.baseUrl}${singleBody.idmlDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  })).arrayBuffer());
   const singleZip = await JSZip.loadAsync(singleDerivative);
   const singleStory = await singleZip.file(stories[0]!.filePath)!.async('string');
   assert.ok(singleStory.includes(imported[0]!.article!.segments[0]!.text));
@@ -290,7 +295,9 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(body.job.mode, 'compose-idml');
   assert.deepEqual(body.composition.articles.map((item) => item.targetStoryId), stories.map((item) => item.storyId));
 
-  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`);
+  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(downloaded.status, 200);
   assert.match(downloaded.headers.get('content-type') ?? '', /application\/vnd\.adobe\.indesign-idml-package/);
   assert.match(downloaded.headers.get('content-disposition') ?? '', /\.idml/);
@@ -311,7 +318,9 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const sourceOrphan = await sourceZip.file('Stories/Story_batch_orphan.xml')!.async('nodebuffer');
   assert.deepEqual(sourceOutputOrphan, sourceOrphan);
 
-  const qcResponse = await fetch(`${target.baseUrl}${body.qcDownloadUrl}`);
+  const qcResponse = await fetch(`${target.baseUrl}${body.qcDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(qcResponse.status, 200);
   const qcJson = await qcResponse.json() as { classification: string; articles: Array<{ targetStoryId: string }>; nativeCompatibility: string; structuralValidationReport: { status: string; outputSha256: string; verifiedStories: string[]; sourceBytesPreserved: boolean } };
   assert.equal(qcJson.classification, 'structurally-composed');
@@ -529,11 +538,11 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
     composition: { compositionId: string; derivativeSha256: string; producerBinding: { profileRef: typeof OVERFLOW_SAFE_V1_PROFILE_REF; sourceTextHash: string; frameAssignmentsHash: string; typographyHash: string; overflowLayoutSha256: string; totalPagesUsed: number; totalFramesUsed: number; paragraphCount: number; characterCount: number } };
     idmlDownloadUrl: string;
   };
-  assert.equal(body.composition.derivativeSha256, '27508870fa87ec552bbf13a518d087cf18a1500524285281a763467906312139');
+  assert.equal(body.composition.derivativeSha256, '007501016f483ce27746318a698fd26bf4cc8a3f135385c040e137fbd167f88d');
   assert.deepEqual(body.composition.producerBinding.profileRef, OVERFLOW_SAFE_V1_PROFILE_REF);
-  assert.equal(body.composition.producerBinding.overflowLayoutSha256, '078891796ea0dadabb093735d0d493d4f4fe04bd5c5ce5e3d0d3e16e1e82193a');
+  assert.equal(body.composition.producerBinding.overflowLayoutSha256, '542a14adc08feb8c58e6622586b6fe2b68e1e6488e2f7d8375de5dbfecbe8823');
   assert.equal(body.composition.producerBinding.sourceTextHash, '539b0895b0f09f736621cce88f66b2e5e8531f7e28f508f7bc74fdd210774a23');
-  assert.equal(body.composition.producerBinding.frameAssignmentsHash, 'c9363129794a665ec4ff93dc3a796b937ceec10d417f996e69af84e01e117faa');
+  assert.equal(body.composition.producerBinding.frameAssignmentsHash, '0c1ea2ee4011b706174df7deb2c84f86fe70fd59e92588b92571bf97680897c9');
   assert.equal(body.composition.producerBinding.typographyHash, '4a234c7fe4963c70532902cf21eeeb4dc97a74b8abb938958e09d8e2c6afdd67');
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT));
   assert.ok(Object.isFrozen(OVERFLOW_SAFE_V1_PROFILE_CONTENT.typography));
@@ -546,7 +555,9 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(body.composition.producerBinding.paragraphCount, 20);
   assert.equal(body.composition.producerBinding.characterCount, 9504);
 
-  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`);
+  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(downloaded.status, 200);
   const output = Buffer.from(await downloaded.arrayBuffer());
   assert.equal(createHash('sha256').update(output).digest('hex'), body.composition.derivativeSha256);

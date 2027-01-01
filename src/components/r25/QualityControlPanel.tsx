@@ -6,15 +6,18 @@ import type {
   VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
 import type { DesignerWorkspaceSelection } from '../DesignerContextSummary.tsx';
+import type { ArticleTypographyDirectionAudit } from '../../lib/api.ts';
 import {
   isNonNegativeInt,
   resolveFindingWorkspaceSelection,
   summarizeDocxAccountability,
 } from './qualityIndicators.ts';
+import { TypographyPaginationGuardPanel } from './TypographyPaginationGuardPanel.tsx';
 
 export interface QualityControlViewProps {
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
+  articleTypographyAudits?: Record<string, ArticleTypographyDirectionAudit>;
   plan: VersionedIssuePlan | null;
   onOpenFinding?: (selection: DesignerWorkspaceSelection) => void;
 }
@@ -22,7 +25,8 @@ export interface QualityControlViewProps {
 export const QualityControlView: React.FC<QualityControlViewProps> = ({
   idmlReports,
   articles,
-  plan: _plan,
+  articleTypographyAudits = {},
+  plan,
   onOpenFinding,
 }) => {
   const reportList = Object.values(idmlReports);
@@ -175,10 +179,16 @@ export const QualityControlView: React.FC<QualityControlViewProps> = ({
         </div>
       </div>
 
+      <TypographyPaginationGuardPanel
+        articles={articles}
+        articleTypographyAudits={articleTypographyAudits}
+        plan={plan}
+      />
+
       {/* Native InDesign Preflight Notice */}
       <div className="p-4 bg-white border border-[#E7E2D8] rounded-md text-xs text-[#57534E] space-y-1">
         <div className="font-semibold text-[#1C1917]">
-          3. Yerel Baskı Öncesi Kontrol (DPI, CMYK Renk Profilleri ve Metin Taşması / Overset)
+          4. Yerel Baskı Öncesi Kontrol (DPI, CMYK Renk Profilleri ve Metin Taşması / Overset)
         </div>
         <p>
           Gerçek satır sonu taşma (overset text) ölçümü, efektif görsel DPI kontrolü ve lisanslı font doğrulaması yalnızca yerel Adobe InDesign UXP adaptörü (Faz D) bağlandığında kesinleşir. Tarayıcı içinden sahte &quot;Baskıya Hazır (Press Ready)&quot; onayı verilmez.

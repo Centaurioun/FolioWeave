@@ -25,7 +25,7 @@ function mountOperations(t: test.TestContext) {
   let request!: (articleId: string) => Promise<void>;
   function Probe() {
     request = useWorkbenchOperations({
-      apiClient: api, sessionController, selectedProjectId: 'project', activeSnapshot: null,
+      apiClient: api, sessionController, activeNav: 'icerik-kutuphanesi', selectedProjectId: 'project', activeSnapshot: null,
       health: null, isBusy: false, hasUnsavedIssuePlanChanges: false, refreshWorkspace: async () => false,
       resetProjectSelectionState: ignore, activateProjectSession: ignore,
       setSelectedFileId: ignore, setSelectedIdmlFileId: ignore, setSelectedPdfFileId: ignore,

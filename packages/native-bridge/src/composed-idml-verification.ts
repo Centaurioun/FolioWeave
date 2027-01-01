@@ -20,6 +20,7 @@ export {
 
 export {
   buildAndVerifyIdmlToNativeIdentityMapping,
+  buildIdmlPageIndexAndOriginLookup,
   normalizeNativeStoryContentsToParagraphs,
   normalizeStoryTextParagraphs,
   verifyNativeStoryTextFidelity,

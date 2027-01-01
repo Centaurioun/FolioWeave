@@ -3,6 +3,7 @@ import {
   type CompiledManuscriptRunFormatting,
   type CompositionEmphasisStyleMappings,
   type ContentSegment,
+  type IdmlStyleRecord,
   type StructuredArticle,
 } from '../../packages/contracts/src/index.ts';
 
@@ -55,6 +56,8 @@ export interface IssueEmphasisPaletteState {
   characterStyles: Record<string, string | null>;
 }
 
+export { suggestEmphasisStyleMappings, type EmphasisStyleSuggestion } from './composerStyleSuggestions.ts';
+
 /**
  * Identifies the transient Composer mapping context so palette defaults cannot
  * leak between projects, issue plans, or source IDML files.
@@ -83,6 +86,11 @@ export interface NamedCharacterStyleRequirement {
   blockCount: number;
 }
 
+interface CombinedRunPair {
+  key: BlockDirectEmphasisKey;
+  styleName: string;
+}
+
 export interface ArticleEmphasisRequirements {
   directEmphasis: DirectEmphasisRequirement[];
   namedCharacterStyles: NamedCharacterStyleRequirement[];
@@ -95,6 +103,10 @@ export interface ArticleEmphasisRequirements {
   strictDirectEmphasisKeys: BlockDirectEmphasisKey[];
   /** All distinct named DOCX character styles observed across compiled runs, in first-seen order. */
   characterStyles: string[];
+  /** The server needs a single explicit target for named and direct emphasis on the same run. */
+  combinedRunKeys: ReadonlySet<string>;
+  /** Only pairs actually observed on a run must share a target. */
+  combinedRunPairs: CombinedRunPair[];
   /** Per-(role, sourceStyleName) group direct emphasis keys observed in compiled runs (when available). */
   directKeysByStyleGroup: Record<string, BlockDirectEmphasisKey[]>;
   /** Whether any block in the article contains partial inline run formatting. */
@@ -125,6 +137,7 @@ export interface ResolvedArticleEmphasisState {
   missingDirectKeys: BlockDirectEmphasisKey[];
   /** Named DOCX character styles required by this article that are currently unmapped. */
   missingCharacterStyles: string[];
+  conflictingRunPairs: CombinedRunPair[];
   /** Count of active per-article overrides for keys required by this article. */
   overrideCount: number;
 }
@@ -277,6 +290,8 @@ export function extractArticleEmphasisRequirements(
   const partialDirectKeys = new Set<BlockDirectEmphasisKey>();
   const strictDirectSet = new Set<BlockDirectEmphasisKey>();
   const namedStyleBlockCounts = new Map<string, number>();
+
+  const combinedRunPairs = new Map<string, CombinedRunPair>();
   const groupKeysMap = new Map<string, Set<BlockDirectEmphasisKey>>();
   let hasPartialInlineFormatting = false;
 
@@ -318,6 +333,9 @@ export function extractArticleEmphasisRequirements(
           if (emphasisKey !== null) {
             blockDirectKeys.add(emphasisKey);
             addGroupKey(groupKey, emphasisKey);
+            if (hasNamedStyle) {
+              combinedRunPairs.set(`${emphasisKey}:${namedStyle}`, { key: emphasisKey, styleName: namedStyle });
+            }
             if (blockHasPartialRuns || hasNamedStyle) {
               strictDirectSet.add(emphasisKey);
             }
@@ -442,6 +460,8 @@ export function extractArticleEmphasisRequirements(
     strictDirectEmphasisKeys,
     characterStyles,
     directKeysByStyleGroup,
+    combinedRunKeys: new Set([...combinedRunPairs.values()].flatMap(({ key, styleName }) => [`direct:${key}`, `character:${styleName}`])),
+    combinedRunPairs: [...combinedRunPairs.values()],
     hasPartialInlineRuns: hasPartialInlineFormatting,
   };
 }
@@ -520,6 +540,18 @@ export function summarizeIssueEmphasisRequirements(input: {
  * from the shared issue palette and optional per-article overrides, filtered strictly
  * to the emphasis keys and named character styles required by that article.
  */
+function conflictingPairs(
+  pairs: readonly CombinedRunPair[],
+  mappedDirect: Partial<Record<BlockDirectEmphasisKey, string>>,
+  mappedCharacterStyles: Record<string, string>,
+) {
+  return pairs.filter(({ key, styleName }) => {
+    const directId = mappedDirect[key];
+    const namedId = mappedCharacterStyles[styleName];
+    return directId && namedId && directId !== namedId;
+  });
+}
+
 export function resolveArticleEmphasisState(input: {
   requirements: ArticleEmphasisRequirements;
   issuePalette?: IssueEmphasisPaletteState;
@@ -597,6 +629,8 @@ export function resolveArticleEmphasisState(input: {
   const missingDirectKeys = requiredDirectKeys.filter((key) => !mappedDirect[key]);
   const missingCharacterStyles = requirements.characterStyles.filter((styleName) => !mappedCharacterStyles[styleName]);
 
+  const conflictingRunPairs = conflictingPairs(requirements.combinedRunPairs, mappedDirect, mappedCharacterStyles);
+
   const hasDirectMappings = Object.keys(mappedDirect).length > 0;
   const hasCharacterStyleMappings = Object.keys(mappedCharacterStyles).length > 0;
   const mappings: CompositionEmphasisStyleMappings | undefined =
@@ -613,6 +647,7 @@ export function resolveArticleEmphasisState(input: {
     characterStyles,
     missingDirectKeys,
     missingCharacterStyles,
+    conflictingRunPairs,
     overrideCount,
   };
 }

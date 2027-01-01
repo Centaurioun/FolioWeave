@@ -211,6 +211,56 @@ test('prevalidates duplicate and unsafe batch targets', async () => {
   ] }), /Duplicate or unsafe/);
 });
 
+test('round-trips entity-encoded style IDs (ParagraphStyle/Q&amp;A) and Turkish text without double-escaping', async () => {
+  const base = await buildSyntheticIdmlBuffer('minimal-valid');
+  const zip = await JSZip.loadAsync(base);
+  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
+  zip.file(
+    'Resources/Styles.xml',
+    stylesXml
+      .replace(
+        '</RootParagraphStyleGroup>',
+        '  <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Soru &amp; Cevap" PointSize="11"/>\n  </RootParagraphStyleGroup>'
+      )
+      .replace(
+        '</RootCharacterStyleGroup>',
+        '  <CharacterStyle Self="CharacterStyle/Vurgu&amp;1" Name="Vurgu &amp; 1"/>\n  </RootCharacterStyleGroup>'
+      )
+  );
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+
+  const inspected = await inspectIdmlBuffer(source, { fileId: 'qa-source', fileName: 'qa-source.idml' });
+  const qaStyle = inspected.styles.find((s) => s.styleId === 'ParagraphStyle/Q&A');
+  const charStyle = inspected.styles.find((s) => s.styleId === 'CharacterStyle/Vurgu&1');
+  assert.ok(qaStyle, 'Inspector must decode ParagraphStyle/Q&amp;A to ParagraphStyle/Q&A');
+  assert.ok(charStyle, 'Inspector must decode CharacterStyle/Vurgu&amp;1 to CharacterStyle/Vurgu&1');
+
+  const composed = await composeIdmlStory({
+    source,
+    storyId: 'u201',
+    paragraphs: [
+      {
+        text: 'İstanbul & Ankara: Soru & Cevap',
+        paragraphStyleId: qaStyle.styleId,
+        characterStyleId: charStyle.styleId,
+      },
+    ],
+  });
+
+  const outZip = await JSZip.loadAsync(composed.buffer);
+  const outXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
+  assert.ok(outXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
+  assert.ok(outXml.includes('AppliedCharacterStyle="CharacterStyle/Vurgu&amp;1"'));
+  assert.equal(outXml.includes('Q&amp;amp;A'), false, 'Style ID must never be double-escaped');
+  assert.equal(outXml.includes('Vurgu&amp;amp;1'), false, 'Character style ID must never be double-escaped');
+
+  const reinspected = await inspectIdmlBuffer(composed.buffer, { fileId: 'qa-out', fileName: 'qa-out.idml' });
+  const outStory = reinspected.stories.find((s) => s.storyId === 'u201')!;
+  assert.equal(outStory.sampleExcerpt, 'İstanbul & Ankara: Soru & Cevap');
+  assert.ok(outStory.appliedParagraphStyles.includes('ParagraphStyle/Q&A'));
+  assert.ok(outStory.appliedCharacterStyles.includes('CharacterStyle/Vurgu&1'));
+});
+
 test('inspectIdmlBuffer preserves interleaved Content/Br order, direct ParagraphStyleRange Br, and decodes Turkish XML entities', async () => {
   const source = await buildSyntheticIdmlBuffer('minimal-valid');
   const zip = await JSZip.loadAsync(source);
@@ -250,50 +300,6 @@ test('inspectIdmlBuffer preserves interleaved Content/Br order, direct Paragraph
   assert.equal(story.characterCount, expectedText.length);
   assert.equal(story.wordCount, 8);
   assert.equal(story.paragraphCount, 3);
-});
-
-test('composeIdmlStory does not double-escape pre-escaped style IDs from Resources/Styles.xml', async () => {
-  const source = await buildSyntheticIdmlBuffer('minimal-valid');
-  const zip = await JSZip.loadAsync(source);
-  const stylesXml = await zip.file('Resources/Styles.xml')!.async('string');
-  zip.file(
-    'Resources/Styles.xml',
-    stylesXml.replace(
-      '</RootParagraphStyleGroup>',
-      '    <ParagraphStyle Self="ParagraphStyle/Q&amp;A" Name="Q&amp;A" PointSize="11"/>\n  </RootParagraphStyleGroup>',
-    ).replace(
-      '</RootCharacterStyleGroup>',
-      '    <CharacterStyle Self="CharacterStyle/R&amp;D" Name="R&amp;D"/>\n  </RootCharacterStyleGroup>',
-    ),
-  );
-  const modifiedSource = await zip.generateAsync({ type: 'nodebuffer' });
-
-  const inspected = await inspectIdmlBuffer(modifiedSource, {
-    fileId: 'qa-style-source',
-    fileName: 'qa-style-source.idml',
-  });
-  const qaStyle = inspected.styles.find((s) => s.styleId === 'ParagraphStyle/Q&amp;A');
-  const rdStyle = inspected.styles.find((s) => s.styleId === 'CharacterStyle/R&amp;D');
-  assert.ok(qaStyle, 'Resources/Styles.xml exposes pre-escaped ParagraphStyle/Q&amp;A');
-  assert.ok(rdStyle, 'Resources/Styles.xml exposes pre-escaped CharacterStyle/R&amp;D');
-
-  const composed = await composeIdmlStory({
-    source: modifiedSource,
-    storyId: 'u201',
-    paragraphs: [
-      {
-        text: 'Soru & Cevap',
-        paragraphStyleId: qaStyle.styleId,
-        characterStyleId: rdStyle.styleId,
-      },
-    ],
-  });
-
-  const outZip = await JSZip.loadAsync(composed.buffer);
-  const storyXml = await outZip.file('Stories/Story_u201.xml')!.async('string');
-  assert.ok(storyXml.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
-  assert.ok(storyXml.includes('AppliedCharacterStyle="CharacterStyle/R&amp;D"'));
-  assert.equal(storyXml.includes('&amp;amp;'), false);
 });
 
 test('DOCX entities round-trip through composeIdmlStories without &amp;amp; double-escaping', async () => {

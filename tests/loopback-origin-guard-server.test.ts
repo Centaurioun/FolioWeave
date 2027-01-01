@@ -14,7 +14,7 @@ import {
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { isSafeLocalLoopbackRequest } from '../src/server/request-origin.ts';
-import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
+import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { createAppServer } from '../server.ts';
 
 const PAIRING_SECRET = 'loopback-guard-integration-pairing-secret-0123456789';
@@ -170,10 +170,11 @@ test('DNS rebinding: GET read, download, and export routes reject non-loopback a
     assert.equal(crossSiteFetch.status, 403, `${route} must reject Sec-Fetch-Site: cross-site`);
 
     const validCliRead = await httpCall(f.port, 'GET', route, { Host: f.host, ...f.tokenHeader });
-    if (route === `/api/files/${f.idmlFile.fileId}/download`) {
-      assert.equal(validCliRead.status, 403, `${route} requires same-origin Origin or Sec-Fetch-Site: same-origin`);
-    } else {
+    if (route === '/api/projects') {
       assert.equal(validCliRead.status, 200, `${route} must allow origin-less local CLI request on ${f.host}`);
+    } else {
+      assert.equal(validCliRead.status, 403, `${route} requires same-origin Origin or Sec-Fetch-Site: same-origin`);
+      assert.equal(JSON.parse(validCliRead.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
     }
 
     const validBrowserRead = await httpCall(f.port, 'GET', route, {
@@ -182,6 +183,47 @@ test('DNS rebinding: GET read, download, and export routes reject non-loopback a
       ...f.tokenHeader,
     });
     assert.equal(validBrowserRead.status, 200, `${route} must allow same-origin browser request on ${f.host}`);
+  }
+});
+
+test('cookie-authenticated download and export routes enforce source-download origin policy', async (t) => {
+  const f = await createTestFixture(t);
+  const cookieHeader = { Cookie: `${LOCAL_API_TOKEN_COOKIE}=${f.token}` };
+  const downloadRoutes = [
+    `/api/files/${f.idmlFile.fileId}/download`,
+    `/api/artifacts/${f.artifact.artifactId}/download`,
+    `/api/issue-plans/${f.plan.planId}/export`,
+  ];
+
+  for (const route of downloadRoutes) {
+    const fetchSiteNone = await httpCall(f.port, 'GET', route, {
+      Host: f.host,
+      'Sec-Fetch-Site': 'none',
+      ...cookieHeader,
+    });
+    assert.equal(fetchSiteNone.status, 403, `${route} must reject cookie-authenticated Sec-Fetch-Site: none`);
+    assert.equal(JSON.parse(fetchSiteNone.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+    const headerless = await httpCall(f.port, 'GET', route, {
+      Host: f.host,
+      ...cookieHeader,
+    });
+    assert.equal(headerless.status, 403, `${route} must reject cookie-authenticated headerless request`);
+    assert.equal(JSON.parse(headerless.body).error, 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED');
+
+    const sameOriginFetchSite = await httpCall(f.port, 'GET', route, {
+      Host: f.host,
+      'Sec-Fetch-Site': 'same-origin',
+      ...cookieHeader,
+    });
+    assert.equal(sameOriginFetchSite.status, 200, `${route} must allow cookie-authenticated Sec-Fetch-Site: same-origin`);
+
+    const sameOriginHeader = await httpCall(f.port, 'GET', route, {
+      Host: f.host,
+      Origin: f.baseUrl,
+      ...cookieHeader,
+    });
+    assert.equal(sameOriginHeader.status, 200, `${route} must allow cookie-authenticated matching Origin`);
   }
 });
 

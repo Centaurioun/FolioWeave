@@ -294,9 +294,8 @@ test('buildPlacementGuardFields and buildDirectDocxPlacementRequest forward all 
 test('Direct DOCX pipeline rejects invalid overflowLayout with OVERFLOW_YERLESIM_REDDEDILDI before onBeforeDispatch and runner dispatch', async () => {
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-direct-overflow-reject-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const lockFilePath = path.join(tempDir, 'machine.lock');
   const prevApprovalKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
 
   try {
@@ -437,6 +436,7 @@ test('Direct DOCX pipeline rejects invalid overflowLayout with OVERFLOW_YERLESIM
               workspaceRoot: tempDir,
               outputDir: outputScope,
               runId,
+              durableLockOptions: { lockFilePath },
               admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
               jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
                 onBeforeDispatchCalled = true;
@@ -464,8 +464,6 @@ test('Direct DOCX pipeline rejects invalid overflowLayout with OVERFLOW_YERLESIM
       );
     }
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     if (prevApprovalKey === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevApprovalKey;
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -476,9 +474,8 @@ test('Direct DOCX pipeline with valid bound overflowLayout succeeds end-to-end',
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-direct-overflow-ok-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const lockFilePath = path.join(tempDir, 'machine.lock');
   const prevApprovalKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
 
   try {
@@ -547,6 +544,7 @@ test('Direct DOCX pipeline with valid bound overflowLayout succeeds end-to-end',
         workspaceRoot: tempDir,
         outputDir: outputScope,
         runId,
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
           onBeforeDispatchCalled = true;
@@ -561,8 +559,6 @@ test('Direct DOCX pipeline with valid bound overflowLayout succeeds end-to-end',
     assert.equal(receipt.placement.textMatchVerified, true);
   } finally {
     host.cleanup();
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     if (prevApprovalKey === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevApprovalKey;
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -573,9 +569,8 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-direct-overflow-auto-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const lockFilePath = path.join(tempDir, 'machine.lock');
   const prevApprovalKey = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
 
   try {
@@ -647,6 +642,7 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
             workspaceRoot: tempDir,
             outputDir: outputScope,
             runId,
+            durableLockOptions: { lockFilePath },
             admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
             jobLifecycleHooks: makeTrackedLifecycleHooks(() => {
               onBeforeDispatchCalled = true;
@@ -674,8 +670,6 @@ test('Direct DOCX pipeline with targetStoryId="auto" enforces storyId binding be
     );
   } finally {
     host.cleanup();
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     if (prevApprovalKey === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevApprovalKey;
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

@@ -31,6 +31,8 @@ export interface IssuePlanValidationInput {
     layoutFileId: string;
     layoutSha256: string;
   }>;
+  status: string;
+  nativeLayoutVerified: boolean;
   targetPageBudget: number;
   articles: ReadonlyArray<IssuePlanValidationArticle>;
   sectionConstraints?: ReadonlyArray<IssuePlanValidationSectionConstraint>;
@@ -164,6 +166,14 @@ function validateOrderedSectionStarts(
 }
 
 export function validateVersionedIssuePlan(plan: IssuePlanValidationInput, ctx: z.RefinementCtx): void {
+  if (plan.status === 'native-verified' && !plan.nativeLayoutVerified) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['status'],
+      message: 'NATIVE_VERIFIED_REQUIRES_NATIVE_LAYOUT_VERIFIED',
+    });
+  }
+
   validatePublicationTemplate(plan, ctx);
 
   const constraints = plan.sectionConstraints;
