@@ -2,137 +2,34 @@ import type { z } from 'zod';
 import { VersionedIssuePlanSchema, type IdmlInspectionReport, type VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
 import { ImagePlanReview, type ImagePlanDraft, type ImagePickerRequest } from '../../packages/contracts/src/agent-proposals.ts';
 import { applyIssuePlanUpdate } from '../../packages/issue-planner/src/index.ts';
-import { eligibleStories, loadLayout, sourceForPlan, storyRef } from './agent-layout.ts';
+import { eligibleStories, loadLayout, sourceForPlan, storyRef } from './neon106/agent-layout-primitives.ts';
 import { fingerprint } from './agent-proposal-store.ts';
 import type { ProjectRepository } from './repository.ts';
+import {
+  framePreview,
+  hasSupportedImageSignature,
+  imagePlanState,
+  imageTargets,
+  isParsedProjectImageFile,
+  plannedImageSource,
+  sha256Hex,
+} from './neon106/issue-image-plan-primitives.ts';
 import {
   applyImageAssignmentChange,
   applyImageRemovalChange,
   buildSingleImageHandoff,
-  hasSupportedImageSignature,
   isArticleLockedInPlan,
-  isEligibleImageFrame,
-  isParsedProjectImageFile,
   isSavedLayoutReportValid,
-  normalizeBoundsToPage,
-  sha256Hex,
 } from './neon106/issue-image-plan-helpers.ts';
+
+export { framePreview, imagePlanState, imageTargets, plannedImageSource };
 
 type Planned = NonNullable<VersionedIssuePlan['plannedImages']>[number];
 type ImageFrame = IdmlInspectionReport['imageFrames'][number];
-type PageBounds = NonNullable<ImageFrame['worldBounds']>;
-type PreviewPageBox = { page: PageBounds; width: number; height: number };
 
 function formatFramePageLabel(frame: { pageName?: string; pageId?: string }): string {
   const raw = frame.pageName ? frame.pageName : frame.pageId ?? '?';
   return raw.slice(0, 64);
-}
-
-export function imageTargets(report: IdmlInspectionReport) {
-  const counts = new Map<string, number>();
-  for (const frame of report.imageFrames) {
-    counts.set(frame.frameId, (counts.get(frame.frameId) ?? 0) + 1);
-  }
-  const targets = new Map<string, ImageFrame>();
-  report.imageFrames.forEach((frame, index) => {
-    if (!isEligibleImageFrame(frame, counts.get(frame.frameId))) return;
-    targets.set(fingerprint([report.sha256, 'image-frame', index, frame.frameId]), frame);
-  });
-  return targets;
-}
-
-function hasMatchingImageBytes(
-  bytes: Buffer | undefined,
-  sizeBytes: number,
-  sourceSha256: string,
-): bytes is Buffer {
-  if (!bytes || bytes.length !== sizeBytes) return false;
-  return sha256Hex(bytes) === sourceSha256;
-}
-
-export function plannedImageSource(repo: ProjectRepository, projectId: string, fileId: string, sourceSha256: string) {
-  const file = repo.getFile(fileId);
-  if (!isParsedProjectImageFile(file, projectId, sourceSha256)) {
-    throw new Error('IMAGE_UNAVAILABLE');
-  }
-  const bytes = repo.getFileBuffer(fileId);
-  if (!hasMatchingImageBytes(bytes, file.sizeBytes, sourceSha256)) {
-    throw new Error('IMAGE_CHANGED');
-  }
-  if (!hasSupportedImageSignature(file.mimeType, bytes)) {
-    throw new Error('IMAGE_SIGNATURE_UNAVAILABLE');
-  }
-  return file;
-}
-
-export function imagePlanState(plan: VersionedIssuePlan, report: IdmlInspectionReport, item: Planned) {
-  const article = plan.articles.find((a) => a.articleId === item.articleId);
-  if (!article || article.bindingStatus !== 'confirmed') return undefined;
-  const matchesTarget = article.targetStoryId === item.storyId && article.targetIssueFileId === report.fileId;
-  const matchesLayout = item.layoutFileId === report.fileId && item.layoutSha256 === report.sha256;
-  return matchesTarget && matchesLayout ? article : undefined;
-}
-
-function resolvePreviewPageBox(report: IdmlInspectionReport, frame: ImageFrame): PreviewPageBox | undefined {
-  const spread = report.spreads.find((s) => s.spreadId === frame.spreadId && s.spreadType === 'document-spread');
-  const page = spread?.pages.find((p) => p.pageId === frame.pageId)?.worldBounds;
-  if (!page || !frame.worldBounds) return undefined;
-  const width = page.right - page.left;
-  const height = page.bottom - page.top;
-  if (!(width > 0) || !(height > 0)) return undefined;
-  if (!Number.isFinite(width / height)) return undefined;
-  return { page, width, height };
-}
-
-function isExactFrameOnSamePage(
-  candidate: { spreadId: string; pageId?: string; isVisible: boolean; resolutionConfidence: string },
-  frame: ImageFrame,
-): boolean {
-  if (candidate.spreadId !== frame.spreadId || candidate.pageId !== frame.pageId) return false;
-  return candidate.isVisible && candidate.resolutionConfidence === 'exact';
-}
-
-function isStoryFrameOnPreviewPage(
-  candidate: IdmlInspectionReport['textFrames'][number],
-  frame: ImageFrame,
-  storyId: string,
-): boolean {
-  if (candidate.parentStoryId !== storyId || !candidate.parentStoryResolved) return false;
-  return isExactFrameOnSamePage(candidate, frame);
-}
-
-function collectPreviewStoryBoxes(
-  report: IdmlInspectionReport,
-  frame: ImageFrame,
-  storyId: string,
-  box: PreviewPageBox,
-) {
-  return report.textFrames
-    .filter((f) => isStoryFrameOnPreviewPage(f, frame, storyId))
-    .slice(0, 16)
-    .flatMap((f) => normalizeBoundsToPage(f.worldBounds ?? undefined, box.page, box.width, box.height));
-}
-
-function collectPreviewNearbyBoxes(report: IdmlInspectionReport, frame: ImageFrame, box: PreviewPageBox) {
-  return report.imageFrames
-    .filter((f) => f.frameId !== frame.frameId && isExactFrameOnSamePage(f, frame))
-    .slice(0, 16)
-    .flatMap((f) => normalizeBoundsToPage(f.worldBounds ?? undefined, box.page, box.width, box.height));
-}
-
-export function framePreview(report: IdmlInspectionReport, frame: ImageFrame, storyId: string) {
-  const box = resolvePreviewPageBox(report, frame);
-  if (!box) return undefined;
-  const target = normalizeBoundsToPage(frame.worldBounds, box.page, box.width, box.height)[0];
-  if (!target) return undefined;
-  return {
-    framePoints: { width: target.width * box.width, height: target.height * box.height },
-    evidence: 'approximate-structural-idml' as const,
-    pageRatio: box.width / box.height,
-    target,
-    story: collectPreviewStoryBoxes(report, frame, storyId, box),
-    nearby: collectPreviewNearbyBoxes(report, frame, box),
-  };
 }
 
 function collectTouchedImageFrames(

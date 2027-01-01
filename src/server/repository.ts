@@ -1,10 +1,10 @@
-import { wordIntakeStatus } from './production/word-intake-status.ts';
+import { wordIntakeStatus } from './word-intake-status.ts';
 import {sourceImageType} from './print-images.ts';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { constants as fsConstants, openSync, closeSync, writeFileSync, renameSync, lstatSync, fsyncSync, existsSync, unlinkSync } from 'node:fs';
-import {
+import type {
   DesignProfile,
   IdmlInspectionReport,
   IssueCompositionRecord,
@@ -23,14 +23,14 @@ import {
   buildSyntheticIdmlBuffer,
   getSampleDesignProfile,
 } from '../../packages/fixtures/src/index.ts';
-import {
+import type {
   EditorialOverrideTrace,
-  type DesignDnaConstraintBundle,
+  DesignDnaConstraintBundle,
 } from '../../packages/design-dna/src/index.ts';
 import {
-  AutoDesignDnaExtractionStatus,
-  PersistedProjectDesignDnaState,
-  ProjectDesignDnaSummary,
+  type AutoDesignDnaExtractionStatus,
+  type PersistedProjectDesignDnaState,
+  type ProjectDesignDnaSummary,
   assertDesignDnaStateVersion,
   buildProjectDesignDnaSummary,
 } from './design-dna-state.ts';

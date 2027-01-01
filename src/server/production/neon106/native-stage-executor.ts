@@ -41,12 +41,18 @@ import { mergeRevisionArticle } from '../revision-native-structures.ts';
 import { nativeRevisionInput } from '../retouched-layout.ts';
 import {
   createEmptyNativeStageLedger,
-  readNativeStageLedger,
   resolveNextNativeStageFromLedger,
   resolvePlanIdFromSavedRecipe,
   type NativeStageLedger,
   type NativeStageRecord,
 } from './native-run-stages.ts';
+import {
+  computeNativeStageDigest,
+  hasInFlightStage,
+  matchesNativeOutput,
+  matchesNativePlan,
+  readNativeRunLedger,
+} from './native-stage-ledger.ts';
 import {
   evaluateNativeImageAndLinkQc,
   executeAllSelectiveRevisions,
@@ -90,25 +96,7 @@ export interface NativeStageContext {
   readonly options: NativeStageExecutionOptions;
 }
 
-export function computeNativeStageDigest(params: {
-  selection: RunSelectionData;
-  plan: IssuePlan;
-  compositionId: string;
-  derivativeSha256: string;
-  stage: NativeRunStep;
-  ledger: NativeStageLedger | null;
-}): string {
-  return fingerprint([
-    'native-stage-v1',
-    params.selection,
-    params.plan.planId,
-    params.plan.version,
-    params.compositionId,
-    params.derivativeSha256,
-    params.stage,
-    params.ledger?.stages ?? {},
-  ]);
-}
+export { computeNativeStageDigest, readNativeRunLedger };
 
 function makeStageDigest(ctx: NativeStageContext, stage: NativeRunStep): string {
   return computeNativeStageDigest({
@@ -730,20 +718,6 @@ async function ensurePrivateRunDir(root: string, runRef: string): Promise<string
   return parent;
 }
 
-function matchesNativePlan(
-  scope: { projectId?: string; planId?: string; planVersion?: number },
-  plan: IssuePlan,
-) {
-  return scope.projectId === plan.projectId && scope.planId === plan.planId && scope.planVersion === plan.version;
-}
-
-function matchesNativeOutput(
-  scope: { compositionId?: string; derivativeSha256?: string },
-  composition: Pick<CompositionRecord, 'compositionId' | 'derivativeSha256'>,
-) {
-  return scope.compositionId === composition.compositionId && scope.derivativeSha256 === composition.derivativeSha256;
-}
-
 async function resolveCompositionForRun(
   root: string,
   repo: ProjectRepository,
@@ -793,42 +767,6 @@ export async function resolveNativeRun(root: string, repo: ProjectRepository, se
   const composition = await resolveCompositionForRun(root, repo, selection, plan);
   const ledger = await readNativeRunLedger(root, selection, plan, composition);
   return { plan, composition, ledger };
-}
-
-export async function readNativeRunLedger(
-  root: string,
-  selection: RunSelectionData,
-  plan: IssuePlan,
-  composition: Pick<CompositionRecord, 'compositionId' | 'derivativeSha256'> | null,
-) {
-  // One ledger file belongs to this run. A mismatch must never look like an unused run.
-  const ledger = await readNativeStageLedger(root, selection);
-  if (!ledger) return null;
-  if (!composition || !matchesNativePlan(ledger, plan) || !matchesNativeOutput(ledger, composition)) {
-    throw new IssueError('NATIVE_STAGE_SCOPE_CHANGED');
-  }
-  if (!hasInFlightStage(ledger)) assertNativeStageOrder(ledger, plan.derivedFrom?.purpose === 'manuscript-revision');
-  return ledger;
-}
-
-function hasInFlightStage(ledger: NativeStageLedger) {
-  return Object.values(ledger.stages).some(record =>
-    record?.status === 'running' || record?.status === 'reconciliation-required');
-}
-
-function assertNativeStageOrder(ledger: NativeStageLedger, requiresThreeWay: boolean) {
-  const optional = requiresThreeWay ? null : 'three_way_revision';
-  let unfinished = false;
-  for (const step of NATIVE_RUN_STEPS) {
-    const record = ledger.stages[step];
-    if (record && record.stage !== step) throw new IssueError('NATIVE_STAGE_SCOPE_CHANGED');
-    if (!record || record.status === 'pending') {
-      unfinished = true;
-      continue;
-    }
-    if (unfinished || (record.status === 'skipped') !== (step === optional)) throw new IssueError('NATIVE_STAGE_SCOPE_CHANGED');
-    unfinished = record.status !== 'completed';
-  }
 }
 
 function nextRequestedStage(ledger: NativeStageLedger, requiresThreeWayRevision: boolean, requested?: NativeRunStep) {

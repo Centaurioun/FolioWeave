@@ -19,6 +19,7 @@ import { templateRemainders } from '../template-remainders.ts';
 import { rankIssueTemplates, TemplateComparison } from '../issue-template-ranking.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { PagePolicy, planPages } from './pages.ts';
+import { IssueError } from './issue-error.ts';
 
 export const IssueKey = LayoutSelection.pick({ projectId: true, planId: true, expectedVersion: true });
 export const Window = {
@@ -34,7 +35,7 @@ export const Preparation = IssueKey.extend({
   runRef: ProposalHash.optional(),
 });
 export type Settings = { root: string; inbox: boolean; proposals: boolean };
-export class IssueError extends Error {}
+export { IssueError };
 
 type IssueKeyData = z.infer<typeof IssueKey>;
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;

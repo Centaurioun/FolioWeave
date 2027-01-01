@@ -10,7 +10,7 @@ import {
   NativeReflowAdjustmentRecordSchema,
   NativeStoryTargetCheckSchema,
 } from '../../../../packages/contracts/src/r14/native-composition-delivery.ts';
-import { IssueError } from '../issue.ts';
+import { IssueError } from '../issue-error.ts';
 import { NATIVE_RUN_STEPS, type NativeRunStep } from './run-steps.ts';
 import {
   readValidatedPrivateJsonFile,

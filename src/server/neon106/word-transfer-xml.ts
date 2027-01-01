@@ -5,7 +5,7 @@ import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packa
 import { parseDocxDocumentBody } from '../../../packages/docx-core/src/document-body.ts';
 import { parseSafeDocxXml } from '../../../packages/docx-core/src/safe-xml-parser.ts';
 import { extractRawNotes, getAttr, getChildren, getTagName, type OrderedXmlNode } from '../../../packages/docx-core/src/ooxml-traversal.ts';
-import { TransferReviewRequired } from '../word-template-transfer.ts';
+import { TransferReviewRequired } from '../word-transfer-error.ts';
 
 const PARAGRAPH_PROPERTIES = new Set([
   'w:spacing', 'w:ind', 'w:jc', 'w:contextualSpacing', 'w:widowControl',

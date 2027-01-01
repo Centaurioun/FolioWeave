@@ -4,7 +4,7 @@ import { inspectIdmlArchiveSession } from '../../../../packages/idml-core/src/in
 import { extractStoryParagraphsFromXml } from '../../../../packages/idml-core/src/composer/index.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { fingerprint } from '../../agent-proposal-store.ts';
-import { IssueError } from '../issue.ts';
+import { IssueError } from '../issue-error.ts';
 
 export const sha256Hex = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex');
 

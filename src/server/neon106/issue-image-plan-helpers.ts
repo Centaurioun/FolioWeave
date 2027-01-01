@@ -1,76 +1,36 @@
-import {validPrintSignature} from '../print-images.ts';
-import { createHash } from 'node:crypto';
 import type { z } from 'zod';
 import type { IdmlInspectionReport, UploadedFileRecord, VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
 import type { ImagePlanDraft, ImagePlanReview } from '../../../packages/contracts/src/agent-proposals.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
-import { sourceForPlan, storyRef } from '../agent-layout.ts';
+import { sourceForPlan, storyRef } from './agent-layout-primitives.ts';
 import { imageFitEstimator } from '../image-fit-review.ts';
-import { framePreview, imagePlanState, plannedImageSource } from '../issue-image-plan.ts';
+import {
+  framePreview,
+  hasSupportedImageSignature,
+  imagePlanState,
+  isEligibleImageFrame,
+  isParsedProjectImageFile,
+  normalizeBoundsToPage,
+  plannedImageSource,
+  sha256Hex,
+} from './issue-image-plan-primitives.ts';
 import type { ProjectRepository } from '../repository.ts';
+
+export {
+  hasSupportedImageSignature,
+  isEligibleImageFrame,
+  isParsedProjectImageFile,
+  normalizeBoundsToPage,
+  sha256Hex,
+};
 
 type Planned = NonNullable<VersionedIssuePlan['plannedImages']>[number];
 type ImageFrame = IdmlInspectionReport['imageFrames'][number];
-type Bounds = NonNullable<ImageFrame['worldBounds']>;
 type PlanArticle = VersionedIssuePlan['articles'][number];
-
-const PNG_MAGIC = Buffer.from('89504e470d0a1a0a', 'hex');
 
 function formatFramePageLabel(frame: { pageName?: string; pageId?: string } | undefined): string {
   const raw = frame?.pageName ? frame.pageName : frame?.pageId ?? '?';
   return raw.slice(0, 64);
-}
-
-function hasPositiveFrameBounds(bounds: ImageFrame['worldBounds']): boolean {
-  if (!bounds) return false;
-  return bounds.bottom > bounds.top && bounds.right > bounds.left;
-}
-
-export function isEligibleImageFrame(frame: ImageFrame, frameCount: number | undefined): boolean {
-  if (frameCount !== 1 || !frame.isVisible) return false;
-  if (frame.spreadType !== 'document-spread' || frame.resolutionConfidence !== 'exact') return false;
-  return Boolean(frame.pageId) && hasPositiveFrameBounds(frame.worldBounds);
-}
-
-export function isParsedProjectImageFile(
-  file: UploadedFileRecord | undefined,
-  projectId: string,
-  sourceSha256: string,
-): file is UploadedFileRecord {
-  if (!file || file.isSampleData) return false;
-  if (file.projectId !== projectId || file.kind !== 'image') return false;
-  return file.status === 'parsed' && file.sha256 === sourceSha256;
-}
-
-function isJpegSignature(bytes: Buffer): boolean {
-  if (bytes.length < 5) return false;
-  return bytes.readUIntBE(0, 3) === 0xffd8ff && bytes.readUInt16BE(bytes.length - 2) === 0xffd9;
-}
-
-export function hasSupportedImageSignature(mimeType: string | undefined, bytes: Buffer): boolean {
-  if (mimeType === 'image/png') {
-    return bytes.subarray(0, 8).equals(PNG_MAGIC);
-  }
-  if (mimeType === 'image/jpeg') {
-    return isJpegSignature(bytes);
-  }
-  return validPrintSignature(mimeType,bytes);
-}
-
-export function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
-export function normalizeBoundsToPage(bounds: Bounds | null | undefined, page: Bounds, width: number, height: number) {
-  if (!bounds) return [];
-  if (!(bounds.right > bounds.left && bounds.bottom > bounds.top)) return [];
-  const box = {
-    left: (bounds.left - page.left) / width,
-    top: (bounds.top - page.top) / height,
-    width: (bounds.right - bounds.left) / width,
-    height: (bounds.bottom - bounds.top) / height,
-  };
-  return Object.values(box).every((v) => Number.isFinite(v) && Math.abs(v) < 10) ? [box] : [];
 }
 
 export function isArticleLockedInPlan(plan: VersionedIssuePlan, articleId: string): boolean {

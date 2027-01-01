@@ -1,9 +1,18 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkRuntimeImportCycles } from './runtime-import-cycles.ts';
+
+export { checkRuntimeImportCycles };
 
 export interface HygieneIssue {
-  invariant: 'dependencies' | 'bun-lock' | 'runtime-pins' | 'scripts' | 'module-loc-budget';
+  invariant:
+    | 'dependencies'
+    | 'bun-lock'
+    | 'runtime-pins'
+    | 'scripts'
+    | 'module-loc-budget'
+    | 'runtime-import-cycles';
   message: string;
 }
 
@@ -576,6 +585,7 @@ export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
     ...checkRuntimePins(repositoryRoot, manifest),
     ...checkScriptTargets(repositoryRoot, manifest),
     ...checkModuleLocBudget(repositoryRoot),
+    ...checkRuntimeImportCycles(repositoryRoot),
   ];
 
   return {
