@@ -132,8 +132,44 @@ function isAsciiWordChar(code: number): boolean {
   return isAsciiLetter(code) || (code >= 0x30 && code <= 0x39) || code === 0x5f || code === 0x2d;
 }
 
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
 function isTagNameStartChar(code: number): boolean {
   return isAsciiLetter(code) || code === 0x5f || code === 0x3a || code >= 0x80;
+}
+
+function isTagNameChar(code: number): boolean {
+  if (isTagNameStartChar(code) || isAsciiDigit(code)) return true;
+  return code === 0x2d || code === 0x2e;
+}
+
+function isTagNameDelimiter(code: number): boolean {
+  if (code === 0x3e || code === 0x2f) return true;
+  return isAsciiWhitespace(code);
+}
+
+function isQuoteChar(code: number): boolean {
+  return code === 0x22 || code === 0x27;
+}
+
+function throwXmlSyntaxError(entryPath: string, reason: string): never {
+  throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" malformed XML — ${reason}`);
+}
+
+function scanTagNameEnd(xmlText: string, startIndex: number): number {
+  const len = xmlText.length;
+  let j = startIndex;
+  while (j < len && isTagNameChar(xmlText.charCodeAt(j))) j += 1;
+  return j;
+}
+
+function skipAsciiWhitespace(xmlText: string, startIndex: number): number {
+  const len = xmlText.length;
+  let j = startIndex;
+  while (j < len && isAsciiWhitespace(xmlText.charCodeAt(j))) j += 1;
+  return j;
 }
 
 export function detectAndDecodeXmlBuffer(
@@ -188,83 +224,134 @@ function scanBangConstruct(xmlText: string, lt: number, entryPath: string): numb
     return findDelimitedEnd(xmlText, lt + 9, ']]>', 'GUVENLIK_IHLALI_XML_SYNTAX', entryPath);
   }
   assertNoForbiddenDtdKeyword(xmlText, lt, entryPath);
-  const declEnd = xmlText.indexOf('>', lt + 2);
-  return declEnd === -1 ? -1 : declEnd + 1;
+  throwXmlSyntaxError(entryPath, 'desteklenmeyen veya geçersiz XML bildirimi tespit edildi.');
+}
+
+function parseOpeningTagName(
+  xmlText: string,
+  lt: number,
+  entryPath: string,
+): { tagName: string; nameEnd: number } {
+  const nameEnd = scanTagNameEnd(xmlText, lt + 1);
+  if (nameEnd >= xmlText.length || !isTagNameDelimiter(xmlText.charCodeAt(nameEnd))) {
+    throwXmlSyntaxError(entryPath, 'geçersiz veya kapatılmamış XML başlangıç etiketi tespit edildi.');
+  }
+  return { tagName: xmlText.slice(lt + 1, nameEnd), nameEnd };
+}
+
+function findClosingQuote(
+  xmlText: string,
+  startIndex: number,
+  quoteCode: number,
+  entryPath: string,
+): number {
+  const len = xmlText.length;
+  for (let j = startIndex; j < len; j += 1) {
+    const ch = xmlText.charCodeAt(j);
+    if (ch === 0x3c) {
+      throwXmlSyntaxError(entryPath, 'XML öznitelik değeri içinde beklenmeyen "<" karakteri tespit edildi.');
+    }
+    if (ch === quoteCode) return j + 1;
+  }
+  throwXmlSyntaxError(entryPath, 'kapatılmamış XML öznitelik tırnağı tespit edildi.');
 }
 
 function scanOpeningOrSelfClosingTag(
   xmlText: string,
   lt: number,
-  nextCode: number,
-): { nextIndex: number; isSelfClosing: boolean } | null {
+  entryPath: string,
+): { nextIndex: number; isSelfClosing: boolean; tagName: string } {
   const len = xmlText.length;
-  let j = lt + 2;
-  let quote = 0;
-  let lastNonWsOutsideQuote = nextCode;
+  const { tagName, nameEnd } = parseOpeningTagName(xmlText, lt, entryPath);
+  let j = nameEnd;
+  let lastNonWs = 0;
 
   while (j < len) {
     const ch = xmlText.charCodeAt(j);
-    if (quote !== 0) {
-      if (ch === quote) quote = 0;
-    } else if (ch === 0x22 || ch === 0x27) {
-      quote = ch;
-      lastNonWsOutsideQuote = ch;
-    } else if (ch === 0x3e) {
-      return { nextIndex: j + 1, isSelfClosing: lastNonWsOutsideQuote === 0x2f };
-    } else if (!isAsciiWhitespace(ch)) {
-      lastNonWsOutsideQuote = ch;
+    if (ch === 0x3c) {
+      throwXmlSyntaxError(entryPath, 'XML etiketi içinde beklenmeyen "<" karakteri tespit edildi.');
     }
+    if (isQuoteChar(ch)) {
+      lastNonWs = ch;
+      j = findClosingQuote(xmlText, j + 1, ch, entryPath);
+      continue;
+    }
+    if (ch === 0x3e) {
+      return { nextIndex: j + 1, isSelfClosing: lastNonWs === 0x2f, tagName };
+    }
+    if (!isAsciiWhitespace(ch)) lastNonWs = ch;
     j += 1;
   }
-  return null;
+  throwXmlSyntaxError(entryPath, 'kapatılmamış XML başlangıç etiketi tespit edildi.');
+}
+
+function scanClosingTag(
+  xmlText: string,
+  lt: number,
+  elementStack: string[],
+  entryPath: string,
+): number {
+  const len = xmlText.length;
+  const nameStart = lt + 2;
+  if (nameStart >= len || !isTagNameStartChar(xmlText.charCodeAt(nameStart))) {
+    throwXmlSyntaxError(entryPath, 'geçersiz veya kapatılmamış XML kapanış etiketi tespit edildi.');
+  }
+  const nameEnd = scanTagNameEnd(xmlText, nameStart);
+  const closeName = xmlText.slice(nameStart, nameEnd);
+  const closeEnd = skipAsciiWhitespace(xmlText, nameEnd);
+  if (closeEnd >= len || xmlText.charCodeAt(closeEnd) !== 0x3e) {
+    throwXmlSyntaxError(entryPath, 'kapatılmamış veya bozuk XML kapanış etiketi tespit edildi.');
+  }
+  const expectedName = elementStack.pop();
+  if (expectedName !== closeName) {
+    throwXmlSyntaxError(entryPath, `eşleşmeyen XML kapanış etiketi tespit edildi ("</${closeName}>").`);
+  }
+  return closeEnd + 1;
 }
 
 function stepClosingOrPiTag(
   xmlText: string,
   lt: number,
-  nextCode: number,
-  depth: number,
+  elementStack: string[],
   entryPath: string,
-): { nextIndex: number; nextDepth: number } | null {
-  if (nextCode === 0x3f) {
+): number {
+  if (xmlText.charCodeAt(lt + 1) === 0x3f) {
     const end = xmlText.indexOf('?>', lt + 2);
     if (end === -1) {
-      throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML işleme yönergesi tespit edildi.`);
+      throwXmlSyntaxError(entryPath, 'kapatılmamış XML işleme yönergesi tespit edildi.');
     }
-    return { nextIndex: end + 2, nextDepth: depth };
+    return end + 2;
   }
-  const end = xmlText.indexOf('>', lt + 2);
-  return end === -1 ? null : { nextIndex: end + 1, nextDepth: depth > 0 ? depth - 1 : 0 };
+  return scanClosingTag(xmlText, lt, elementStack, entryPath);
 }
 
 function stepTagDepthScan(params: {
   xmlText: string;
   lt: number;
-  depth: number;
+  elementStack: string[];
   maxDepth: number;
   entryPath: string;
-}): { nextIndex: number; nextDepth: number } | null {
-  const { xmlText, lt, depth, maxDepth, entryPath } = params;
+}): number {
+  const { xmlText, lt, elementStack, maxDepth, entryPath } = params;
   const nextCode = xmlText.charCodeAt(lt + 1);
 
-  if (nextCode === 0x21) {
-    const nextIndex = scanBangConstruct(xmlText, lt, entryPath);
-    return nextIndex === -1 ? null : { nextIndex, nextDepth: depth };
-  }
+  if (nextCode === 0x21) return scanBangConstruct(xmlText, lt, entryPath);
   if (nextCode === 0x3f || nextCode === 0x2f) {
-    return stepClosingOrPiTag(xmlText, lt, nextCode, depth, entryPath);
+    return stepClosingOrPiTag(xmlText, lt, elementStack, entryPath);
   }
-  if (!isTagNameStartChar(nextCode)) return { nextIndex: lt + 1, nextDepth: depth };
+  if (!isTagNameStartChar(nextCode)) {
+    throwXmlSyntaxError(entryPath, 'beklenmeyen "<" veya geçersiz XML etiketi başlangıcı tespit edildi.');
+  }
 
-  const tagScan = scanOpeningOrSelfClosingTag(xmlText, lt, nextCode);
-  if (!tagScan) return null;
-  const effectiveDepth = depth + 1;
+  const tagScan = scanOpeningOrSelfClosingTag(xmlText, lt, entryPath);
+  const effectiveDepth = elementStack.length + 1;
   if (effectiveDepth > maxDepth) {
     throw new Error(
       `GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" XML iç içe geçme derinliği sınırını aştı (${effectiveDepth} > ${maxDepth}).`,
     );
   }
-  return { nextIndex: tagScan.nextIndex, nextDepth: tagScan.isSelfClosing ? depth : effectiveDepth };
+  if (!tagScan.isSelfClosing) elementStack.push(tagScan.tagName);
+  return tagScan.nextIndex;
 }
 
 function validateXmlStructureAndDepth(
@@ -275,16 +362,20 @@ function validateXmlStructureAndDepth(
   gateMetrics.structureScanCount += 1;
   const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
   const len = xmlText.length;
-  let depth = 0;
+  const elementStack: string[] = [];
   let i = 0;
 
   while (i < len) {
     const lt = xmlText.indexOf('<', i);
-    if (lt === -1 || lt + 1 >= len) break;
-    const step = stepTagDepthScan({ xmlText, lt, depth, maxDepth, entryPath });
-    if (!step) break;
-    depth = step.nextDepth;
-    i = step.nextIndex;
+    if (lt === -1) break;
+    if (lt + 1 >= len) {
+      throwXmlSyntaxError(entryPath, 'dosya sonunda kapatılmamış "<" karakteri tespit edildi.');
+    }
+    i = stepTagDepthScan({ xmlText, lt, elementStack, maxDepth, entryPath });
+  }
+  if (elementStack.length > 0) {
+    const unclosedTag = elementStack[elementStack.length - 1];
+    throwXmlSyntaxError(entryPath, `kapatılmamış XML öğesi tespit edildi ("<${unclosedTag}>").`);
   }
   return maxDepth;
 }

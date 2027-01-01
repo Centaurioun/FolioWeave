@@ -653,3 +653,123 @@ test('analyzeStoryXml still throws GUVENLIK_IHLALI_XXE and GUVENLIK_IHLALI_XML_D
   assert.equal(analyzed.storyId, 'u42');
   assert.equal(analyzed.fullText, 'İstanbul & İzmir');
 });
+
+test('validateXmlSecurity fails closed with GUVENLIK_IHLALI_XML_SYNTAX on unterminated tags, quotes, root elements, and trailing <', () => {
+  const malformedCases: Array<[string, string]> = [
+    ['unterminated double quote before DOCTYPE', '<root attr="unclosed><!DOCTYPE x [<!ENTITY e "1">]><x/>'],
+    ['unterminated single quote before deep tree', `<root attr='unclosed>${buildDeepXml(DEFAULT_MAX_XML_DEPTH + 10)}`],
+    ['unclosed opening tag at EOF', '<root attr="ok"'],
+    ['unclosed bare opening tag at EOF', '<root'],
+    ['unclosed closing tag at EOF', '<root></root'],
+    ['unclosed root element at EOF', '<root><child/>'],
+    ['unclosed nested element at EOF', '<root><child></child>'],
+    ['trailing < at EOF', '<root/><'],
+    ['unterminated processing instruction', '<?xml version="1.0"<root/>'],
+  ];
+
+  for (const [label, xml] of malformedCases) {
+    assert.throws(
+      () => validateXmlSecurity(xml, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `validateXmlSecurity must reject ${label}`,
+    );
+  }
+
+  assert.throws(
+    () => parseSafeDocxXml('<w:document attr="unclosed><!DOCTYPE x><w:body/>', 'word/document.xml'),
+    /GUVENLIK_IHLALI_XML_SYNTAX/,
+  );
+});
+
+test('validateXmlSecurity rejects unexpected < inside tag headers, attribute values, and text', () => {
+  const unexpectedLtCases: Array<[string, string]> = [
+    ['unexpected < after tag name whitespace', '<root <child/></root>'],
+    ['unexpected < attached to tag name', '<root<child/></root>'],
+    ['unescaped < before attribute quote', '<root attr=<"val"/></root>'],
+    ['unescaped < inside double-quoted attribute', '<root attr="a<!DOCTYPE x>b"/>'],
+    ['unescaped < inside single-quoted attribute', `<root attr='a<b'/>`],
+    ['unescaped < before space in text', '<root>a < b</root>'],
+    ['unescaped < before digit in text', '<root><1/></root>'],
+    ['unexpected < in closing tag', '<root></root<x>'],
+  ];
+
+  for (const [label, xml] of unexpectedLtCases) {
+    assert.throws(
+      () => validateXmlSecurity(xml, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `validateXmlSecurity must reject ${label}`,
+    );
+  }
+});
+
+test('validateXmlSecurity enforces balanced element stack and rejects unmatched or mismatched closing tags', () => {
+  const stackCases: Array<[string, string]> = [
+    ['unmatched closing tag before root', '</fake><root/>'],
+    ['unmatched closing tag after root', '<root/></extra>'],
+    ['mismatched closing tag', '<a><b></a></b>'],
+    ['extra closing tag inside root', '<root><a/></a></root>'],
+    ['empty closing tag', '<root></></root>'],
+    ['depth-masking unmatched closing tags before deep tree', `${'</a>'.repeat(200)}${buildDeepXml(DEFAULT_MAX_XML_DEPTH + 5)}`],
+    ['depth-masking unmatched closing tags inside deep tree', `${'<a>'.repeat(100)}${'</fake>'.repeat(90)}${'<b>'.repeat(50)}${'</b>'.repeat(50)}${'</a>'.repeat(100)}`],
+  ];
+
+  for (const [label, xml] of stackCases) {
+    assert.throws(
+      () => validateXmlSecurity(xml, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `validateXmlSecurity must reject ${label}`,
+    );
+  }
+
+  // Depth limit still triggers GUVENLIK_IHLALI_XML_DEPTH on balanced deep trees
+  assert.throws(
+    () => validateXmlSecurity(buildDeepXml(DEFAULT_MAX_XML_DEPTH + 1), 'balanced-deep.xml'),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+});
+
+test('validateXmlSecurity rejects unknown <! declarations while preserving XXE detection and comments/CDATA', () => {
+  const xxeCases: Array<[string, string]> = [
+    ['DOCTYPE', '<!DOCTYPE root><root/>'],
+    ['ENTITY', '<!ENTITY x "y"><root/>'],
+    ['ELEMENT', '<!ELEMENT root ANY><root/>'],
+    ['ATTLIST', '<!ATTLIST root id ID #IMPLIED><root/>'],
+  ];
+
+  for (const [label, xml] of xxeCases) {
+    assert.throws(
+      () => validateXmlSecurity(xml, `${label}.xml`),
+      /GUVENLIK_IHLALI_XXE/,
+      `validateXmlSecurity must reject ${label} as XXE`,
+    );
+  }
+
+  const unknownBangCases: Array<[string, string]> = [
+    ['NOTATION declaration', '<!NOTATION gif SYSTEM "image/gif"><root/>'],
+    ['marked section INCLUDE with nested DOCTYPE', '<![INCLUDE[<!DOCTYPE x><root/>]]>'],
+    ['unknown declaration with nested ENTITY', '<!UNKNOWN [<!ENTITY xxe "secret">]><root/>'],
+    ['unterminated unknown declaration', '<!UNKNOWN <root/>'],
+    ['bare bang at EOF', '<!'],
+  ];
+
+  for (const [label, xml] of unknownBangCases) {
+    assert.throws(
+      () => validateXmlSecurity(xml, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `validateXmlSecurity must reject ${label} as syntax violation`,
+    );
+  }
+});
+
+test('validateXmlSecurity preserves valid XML 1.0 namespaces, hyphens, dots, and Turkish/non-ASCII tag names', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <!-- yorum: <!DOCTYPE yoksayilir> -->
+  <w:p-1.0 attr="https://example.invalid/a/b" single='1 > 2 /> 3'>
+    <bölüm_1:başlık-öğe.2><![CDATA[ŞĞÜÖÇİ şğüöçı <sahte>]]></bölüm_1:başlık-öğe.2>
+    <w:br/>
+  </w:p-1.0 >
+</idPkg:Story>`;
+  assert.doesNotThrow(() => validateXmlSecurity(xml, 'valid-names.xml', { maxDepth: 4 }));
+});
+
