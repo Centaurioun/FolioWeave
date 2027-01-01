@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -66,4 +66,26 @@ test('prepared recovery keeps slot until release and resumes idempotently', asyn
   assert.deepEqual(await f.store.completeRecovery(f.input), { outcome: 'failed', completed: true });
   assert.equal(f.store.getRun(runId, f.input.actorId).state, 'failed');
   assert.throws(() => f.store.finish({ runId, reservationId, outcome: 'succeeded' }), /RECOVERY_IN_PROGRESS/);
+});
+
+test('cold backup refuses unresolved native execution', async t => {
+  const {assertBackupReady} = await import('../src/server/r03/backup-readiness.ts');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'fw-cold-')));
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const dataRoot = join(dir,'execution-authority-v1');
+  const store = openExecutionAuthority({dataRoot,initialize:true});
+  store.close();
+  mkdirSync(join(dataRoot,'recovery-receipts'),{mode:0o700});
+  await assertBackupReady(dir);
+  const pending = openExecutionAuthority({dataRoot});
+  try {
+    const actorId = 'test-actor';
+    const {runId,scopeDigest} = pending.createRun({actorId,scope:{productionRunId:randomUUID()}});
+    const {approvalId} = pending.issueApproval({runId,actorId,expiresAt:Date.now()+60000});
+    pending.admit({runId,actorId,approvalId,idempotencyKey:'key',
+      requestDigest:executionAdmissionRequestDigest(runId,scopeDigest,approvalId,'key')});
+  } finally {
+    pending.close();
+  }
+  await assert.rejects(assertBackupReady(dir),/BACKUP_NATIVE_WORK_PENDING/);
 });
