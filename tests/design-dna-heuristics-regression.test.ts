@@ -411,13 +411,13 @@ test('Req 5: Mixed 1-col headline + 2-col body spread and 2-col-only spread comp
   assert.equal(asymmetricGrid.isAsymmetric, true);
 });
 
-test('Req 6: Null or invalid bounds yield 0 word capacity (unknown in archetype) and valid bounds scale with typography', () => {
+test('Req 6: Null or invalid bounds yield null word capacity (unknown in archetype) and valid bounds scale with typography', () => {
   const story = makeStory({ storyId: 's-null', appliedParagraphStyles: ['Body'], referencedByFrameIds: ['tf-null'] });
   const nullFrame = makeTextFrame({ frameId: 'tf-null', spreadId: 'sp-1', parentStoryId: 's-null', bounds: null });
 
   const [nullThread] = extractStoryThreading([story], [nullFrame]);
-  assert.equal(nullThread.estimatedWordCapacity, 0);
-  assert.equal(nullThread.estimatedCharacterCapacity, 0);
+  assert.equal(nullThread.estimatedWordCapacity, null);
+  assert.equal(nullThread.estimatedCharacterCapacity, null);
 
   const [page] = extractPageGeometries(
     makeSinglePageSpread('sp-1', { pageId: 'p1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 842, right: 595 } }, ['tf-null']),
@@ -432,6 +432,7 @@ test('Req 6: Null or invalid bounds yield 0 word capacity (unknown in archetype)
   const validFrame = { ...nullFrame, bounds: { top: 0, left: 0, bottom: 500, right: 400 } };
   const [denseThread] = extractStoryThreading([story], [validFrame], { primaryBodyPointSizePt: 8, primaryBodyLeadingPt: 11 });
   const [airyThread] = extractStoryThreading([story], [validFrame], { primaryBodyPointSizePt: 12, primaryBodyLeadingPt: 16 });
+  assert.ok(denseThread.estimatedWordCapacity !== null && airyThread.estimatedWordCapacity !== null);
   assert.ok(denseThread.estimatedWordCapacity > airyThread.estimatedWordCapacity);
 });
 

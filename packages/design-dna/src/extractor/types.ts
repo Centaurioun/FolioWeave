@@ -107,8 +107,11 @@ export interface ExtractedStoryThreading {
   continuationType: 'single-page' | 'intra-spread' | 'cross-spread';
   hasCycle: boolean;
   isReciprocal: boolean;
-  estimatedWordCapacity: number;
-  estimatedCharacterCapacity: number;
+  estimatedWordCapacity: number | null;
+  estimatedCharacterCapacity: number | null;
+  spreadWordCapacity?: number | null;
+  /** Visible frames on this spread in story order. frameIdsOrdered spans the full story. */
+  spreadFrames?: Array<{ frameId: string; pageId?: string }>;
 }
 
 export interface ExtractedSpreadFeatures {

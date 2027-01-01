@@ -8,6 +8,8 @@ import {
   type ProposalAction,
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { fingerprint, pendingProposals, lifetime } from '../agent-proposal-store.ts';
+import { automaticDraftMode } from '../mcp/standalone-auto-writer.ts';
+import { currentNativeOverset, hasVerifiedNativeLayout, readNativeStageLedger } from './neon106/native-run-stages.ts';
 import { sourceForPlan, loadLayout } from '../agent-layout.ts';
 import { imagePlanState, imageTargets, plannedImageSource } from '../issue-image-plan.ts';
 import { reviewSectionPages } from '../section-page-review.ts';
@@ -26,8 +28,10 @@ export const Window = {
 export const Preparation = IssueKey.extend({
   ...Window,
   policy: PagePolicy.optional(),
-  references: TemplateComparison.shape.references.optional(),
+  // Template ranking reaches issue helpers via the revision modules during ESM initialization.
+  references: z.lazy(() => TemplateComparison.shape.references).optional(),
   compositionId: ProposalId.optional(),
+  runRef: ProposalHash.optional(),
 });
 export type Settings = { root: string; inbox: boolean; proposals: boolean };
 export class IssueError extends Error {}
@@ -165,17 +169,20 @@ function verifyPlannedLayoutImages(
   plan: IssuePlan,
   report: ReturnType<typeof loadLayout>['report'],
   decisions: Decision[],
-): void {
+): Set<string> {
+  const verified = new Set<string>();
   const targets = imageTargets(report);
   for (const image of plan.plannedImages ?? []) {
     const item = imagePlanState(plan, report, image);
     try {
-      if (!isPlannedImageFresh(repo, item, targets, image)) throw new IssueError('STALE_IMAGE');
+      if (verified.has(image.frameRef) || !isPlannedImageFresh(repo, item, targets, image)) throw new IssueError('STALE_IMAGE');
       plannedImageSource(repo, plan.projectId, image.fileId, image.sourceSha256);
+      verified.add(image.frameRef);
     } catch {
       decisions.push({ code: 'REVIEW_IMAGE', tool: 'inspect_image_plan', position: item?.position });
     }
   }
+  return verified;
 }
 
 function analyzeLayoutStructure(ctx: {
@@ -194,16 +201,17 @@ function analyzeLayoutStructure(ctx: {
   const reserved = policy.reservedPages.filter((p) => p <= report.counts.pages);
   const reviewed = reviewSectionPages(plan, report.fileId, report, reserved);
   const confirmedStories = plan.articles.flatMap((a) =>
-    a.bindingStatus === 'confirmed' && a.targetStoryId ? [a.targetStoryId] : [],
+    a.bindingStatus === 'confirmed' && a.targetIssueFileId === report.fileId && a.targetStoryId ? [a.targetStoryId] : [],
   );
-  const remainders = templateRemainders(report, confirmedStories);
+  const confirmedImageFrameRefs = verifyPlannedLayoutImages(repo, plan, report, decisions);
+  const { summary } = templateRemainders(report, confirmedStories, { confirmedImageFrameRefs });
   const dependencies = layoutDependencies(report, files);
   const structural: StructuralSummary = {
     pages: reviewed.pageCount,
     unresolved: reviewed.unassigned.length,
     collisions: reviewed.collisions.length,
     sections: reviewed.checks.filter((c) => c.findings.length).length,
-    remainders: remainders.rows.filter((r) => r.requiresReview).length,
+    remainders: summary.reviewCount + summary.unresolvedFrames + summary.duplicateClaims + summary.unexplainedImageLeftovers,
     fonts: dependencies.fonts.length,
   };
   const hasFrameConflict = structural.collisions > 0 || structural.sections > 0 || structural.unresolved > 0;
@@ -211,7 +219,6 @@ function analyzeLayoutStructure(ctx: {
   if (structural.remainders) {
     decisions.push({ code: 'REVIEW_TEMPLATE_CONTENT', tool: 'inspect_template_remainders', count: structural.remainders });
   }
-  verifyPlannedLayoutImages(repo, plan, report, decisions);
   const templateChanged =
     output !== undefined && (output.idmlSourceFileId !== report.fileId || output.idmlSourceSha256 !== report.sha256);
   if (templateChanged) throw new IssueError('OUTPUT_TEMPLATE_CHANGED');
@@ -267,11 +274,12 @@ function formatOutputSelection(plan: IssuePlan, output: IssueCompositionRecordV2
   };
 }
 
-function pickNextBriefTool(decisions: Decision[], hasSelection: boolean): string {
+function pickNextBriefTool(decisions: Decision[], hasSelection: boolean, automaticNext?: string): string {
   const primary = decisions.find((d) => d.code !== 'editor_review')?.tool;
   if (primary) return primary;
   if (decisions[0]?.tool) return decisions[0].tool;
-  return hasSelection ? 'paired-editor-native-review' : 'preview_issue_styles';
+  if (!hasSelection) return 'preview_issue_styles';
+  return automaticNext ?? 'paired-editor-native-review';
 }
 
 function evaluateLayoutOrDefer(ctx: {
@@ -291,14 +299,17 @@ function evaluateLayoutOrDefer(ctx: {
   return analyzeLayoutStructure({ ...ctx, layoutFile: ctx.layoutFile });
 }
 
-export async function productionBrief(repo: ProjectRepository, input: z.infer<typeof Preparation>, settings: Settings) {
+export async function productionBrief(
+  repo: ProjectRepository, input: z.infer<typeof Preparation>, settings: Settings, env: NodeJS.ProcessEnv = process.env,
+) {
   const plan = issue(repo, input);
   const key = IssueKey.parse({ projectId: plan.projectId, planId: plan.planId, expectedVersion: plan.version });
   const overview = repo.getProjectOverview(plan.projectId);
   if (!overview) throw new IssueError('PROJECT_UNAVAILABLE');
+  const automaticLocal = settings.proposals && await automaticDraftMode(settings.root, env);
   const requests = await pending(settings, key);
   const decisions: Decision[] = requests.map((request) => ({
-    code: 'AWAIT_EDITOR',
+    code: automaticLocal ? 'RECONCILE_BEFORE_RETRY' : 'AWAIT_EDITOR',
     tool: 'get_proposal_status',
     requestId: request.requestId,
   }));
@@ -321,10 +332,23 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
     decisions.push({ code: 'OUTPUT_COUNT_MISMATCH', tool: 'list_issue_outputs' });
   }
   const selection = formatOutputSelection(plan, output);
-  const next = pickNextBriefTool(decisions, Boolean(selection));
+  const automaticNext = input.runRef ? 'inspect_native_stages' : 'list_issue_runs';
+  const next = pickNextBriefTool(decisions, Boolean(selection), automaticLocal ? automaticNext : undefined);
   const sourceDigest = fingerprint([plan, sourceIdentity, files.map((f) => [f.fileId, f.sha256, f.status])]);
+  const nativeLedger = input.runRef && output?.derivativeSha256
+    ? await readNativeStageLedger(settings.root, { projectId: plan.projectId, runRef: input.runRef }, {
+        planId: plan.planId,
+        planVersion: plan.version,
+        compositionId: output.compositionId,
+        derivativeSha256: output.derivativeSha256,
+      }).catch(() => null)
+    : null;
+  const requiresRevision = plan.derivedFrom?.purpose === 'manuscript-revision';
+  const nativeLayoutVerified = hasVerifiedNativeLayout(nativeLedger, requiresRevision);
   return {
-    ...key, sourceDigest, layout, selection, next, approval: 'paired-editor-only',
+    ...key, sourceDigest, layout, selection, next,
+    localMode: automaticLocal ? 'auto' : 'manual',
+    approval: automaticLocal ? 'automatic-local-coordinated' : 'paired-editor-only',
     counts: {
       articles: plan.articles.length, otherProjectManuscripts: unselected.length,
       plannedImages: plan.plannedImages?.length ?? 0, pending: requests.length, structuralOutputs: complete.length,
@@ -332,7 +356,16 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
     schedule: { complete: schedule.complete, scenario: policy.scenario, unplaced: schedule.unplaced, estimatedOnly: true },
     structural, ranking, decisions: windowOf(decisions, input, [sourceDigest, policy, selection, ranking?.snapshot]),
     decisionGroups: groupIssueDecisions(decisions, input.offset, 12),
+    ...(nativeLedger
+      ? {
+          nativeStages: Object.fromEntries(
+            Object.entries(nativeLedger.stages).map(([stage, rec]) => [stage, rec?.status ?? 'pending']),
+          ),
+        }
+      : {}),
     scope: 'source-identity-and-structural-records', textEquivalenceVerified: false,
-    nativeLayoutVerified: false, overset: 'not-measured', printReady: false, publicationApproved: false,
+    nativeLayoutVerified,
+    overset: currentNativeOverset(nativeLedger, requiresRevision),
+    printReady: false, publicationApproved: false,
   };
 }

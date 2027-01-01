@@ -104,6 +104,33 @@ function resolveContinuationType(
   return { continuationType, pageSpanCount: Math.max(1, pagesTouched.size) };
 }
 
+export function estimateFrameCapacity(
+  frames: readonly IdmlTextFrameRecord[],
+  typography?: ThreadingTypographyHint | null,
+): { wordCapacity: number | null; characterCapacity: number | null } {
+  const measuredAreaPt2 = computeStoryAreaPt2(frames);
+  if (measuredAreaPt2 <= 0) {
+    return {
+      wordCapacity: null,
+      characterCapacity: null,
+    };
+  }
+
+  const wordsPerPt2 = computeWordsPerPt2(typography);
+  const wordCapacity = Math.round(measuredAreaPt2 * wordsPerPt2);
+  if (wordCapacity <= 0) {
+    return {
+      wordCapacity: null,
+      characterCapacity: null,
+    };
+  }
+
+  return {
+    wordCapacity,
+    characterCapacity: wordCapacity * 6,
+  };
+}
+
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
   textFrames: IdmlTextFrameRecord[],
@@ -118,7 +145,6 @@ export function extractStoryThreading(
     framesByStoryId.set(frame.parentStoryId, bucket);
   }
 
-  const wordsPerPt2 = computeWordsPerPt2(typography);
   const results: ExtractedStoryThreading[] = [];
 
   for (const story of stories) {
@@ -128,8 +154,10 @@ export function extractStoryThreading(
 
     const { orderedFrames, hasCycle, isReciprocal } = traverseStoryThread(storyFrames, frameMap);
     const { continuationType, pageSpanCount } = resolveContinuationType(orderedFrames);
-    const totalAreaPt2 = computeStoryAreaPt2(orderedFrames);
-    const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordsPerPt2) : 0;
+    const {
+      wordCapacity: estimatedWordCapacity,
+      characterCapacity: estimatedCharacterCapacity,
+    } = estimateFrameCapacity(orderedFrames, typography);
 
     results.push({
       storyId: story.storyId,
@@ -142,7 +170,7 @@ export function extractStoryThreading(
       hasCycle,
       isReciprocal,
       estimatedWordCapacity,
-      estimatedCharacterCapacity: estimatedWordCapacity * 6,
+      estimatedCharacterCapacity,
     });
   }
 
