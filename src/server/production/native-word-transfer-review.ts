@@ -1,3 +1,4 @@
+import {buildDocxContentLedger} from '../../../packages/docx-core/src/index.ts';
 import type { ComposeMultiArticleBlockInput, NativeWordEmphasis } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import { IssueError } from './issue.ts';
@@ -52,6 +53,15 @@ export async function reviewNativeTransfer(bytes: Buffer, artifact: CompiledArti
     if (!(error instanceof IssueError)) throw error;
     const reason = error.message.startsWith('NATIVE_WORD_TEXT_BOX_')
       ? 'NATIVE_WORD_TEXT_BOX_REQUIRES_REVIEW' : 'NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW';
-    return { summary: { ...basis, state: 'blocked-review', reason }, items: [] };
+    const ledger=await buildDocxContentLedger(bytes);
+    const cells=ledger.blocks.flatMap(block=>block.table?.rows.flatMap(row=>row.cells)??[]);
+    const review={
+      representationSha256:ledger.fingerprints.representationSha256,
+      endnotes:ledger.notes.filter(note=>note.kind==='endnote').length,
+      nestedTables:cells.reduce((total,cell)=>total+cell.nestedTables.length,0),
+      ...ledger.accounting,
+      next:'inspect_word_objects',
+    };
+    return { summary: { ...basis, state: 'blocked-review', reason, review }, items: [] };
   }
 }

@@ -124,6 +124,7 @@ export interface NativeWordEmphasis {
 
 export interface ComposeMultiArticleBlockInput {
   readonly emphasis?: readonly NativeWordEmphasis[];
+  readonly headerRows?: number;
   readonly cellEmphasis?: ReadonlyArray<{
     readonly row: number;
     readonly column: number;

@@ -65,7 +65,7 @@ function collection<T>(values: T[]) {
 function createTable(rows: number, columns: number, split: (text: string) => string[], storyOffset: { index: number }) {
   const data = Array.from({ length: rows }, () => Array.from({ length: columns }, () => textRange(split)));
   return {
-    storyOffset, data, columns: { length: columns },
+    storyOffset, data, headerRowCount: 0, columns: { length: columns },
     rows: collection(data.map(row => ({
       cells: collection(row.map(text => ({
         texts: collection([text]), set contents(value: string) { text.contents = value; },
@@ -109,8 +109,9 @@ export function wordHost(byScalar = true) {
         boxes.push(frame);
         return frame;
       } },
-      tables: { add(options: { bodyRowCount: number; columnCount: number }) {
-        const table = createTable(options.bodyRowCount, options.columnCount, split, insertMarker(index, '\u0016'));
+      tables: { add(options: { bodyRowCount: number; headerRowCount: number; columnCount: number }) {
+        const table = createTable(options.bodyRowCount + options.headerRowCount, options.columnCount, split, insertMarker(index, '\u0016'));
+        table.headerRowCount = options.headerRowCount;
         tables.push(table);
         return table;
       } },
