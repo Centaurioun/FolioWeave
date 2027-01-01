@@ -19,7 +19,7 @@ export function inspectInboxLinks(report:Pick<IdmlInspectionReport,'sha256'|'ima
   const expectedFolder = JSON.stringify([...layout.folders,'Links'].map(key));
   const byName = new Map<string,Source[]>();
   for (const row of inventory) {
-    if (!/\.(?:png|jpe?g|pdf|ai|psd|tiff?)$/i.test(row.name)) continue;
+    if (!/\.(?:png|jpe?g|pdf|ai|eps|psd|tiff?)$/i.test(row.name)) continue;
     const name = key(row.name);
     const list = byName.get(name) ?? [];
     list.push(row);

@@ -6,8 +6,8 @@ import {
   type ClassifiedSourceBlobEntries,
 } from '../project-store-contract.ts';
 import {
-  APP_DISPOSITIONS,
-  APP_STORE_ROOTS,
+  applicationDispositions,
+  applicationStoreRoots,
   APPLICATION_MANIFEST,
   ApplicationManifestSchema,
   BACKUP_MANIFEST,
@@ -188,12 +188,13 @@ export async function validateLocalBackupInventory(
   return manifest;
 }
 
-async function verifyApplicationPayloadDirectories(payload: string): Promise<void> {
+async function verifyApplicationPayloadDirectories(payload: string, manifest: ApplicationManifest): Promise<void> {
+  const roots = applicationStoreRoots(manifest.files);
   await requirePrivateDirectory(payload, 'application backup payload');
-  if (!hasExactSortedEntries(await readdir(payload), APP_STORE_ROOTS)) {
+  if (!hasExactSortedEntries(await readdir(payload), roots)) {
     throw new Error('Application backup payload has missing or unexpected store roots');
   }
-  for (const storeRoot of APP_STORE_ROOTS) {
+  for (const storeRoot of roots) {
     await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
   }
 }
@@ -207,7 +208,7 @@ function assertValidApplicationManifest(request: {
   if (!hasMatchingManifestCounts({ manifest, maxBytes, maxFiles })) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
-  if (JSON.stringify(manifest.stores) !== JSON.stringify(APP_DISPOSITIONS)) {
+  if (JSON.stringify(manifest.stores) !== JSON.stringify(applicationDispositions(manifest.productionRecovery))) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
 }
@@ -246,7 +247,7 @@ export async function validateApplicationBackupInventory(
     throw new Error('Application backup has inconsistent size metadata');
   }
   const payload = join(backup, 'payload');
-  await verifyApplicationPayloadDirectories(payload);
+  await verifyApplicationPayloadDirectories(payload, manifest);
   const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
   if (!hasExactManifestPathParity({ onDiskPaths, manifestedPaths: seen, expectedCount: manifest.files.length })) {
     throw new Error('Application backup payload is incomplete or contains unmanifested files');
