@@ -86,29 +86,41 @@ export function serializeOptimizePreviewInputs(inputs: OptimizePreviewDraftInput
   );
 }
 
+function isLockedArticlePinnedAtPosition(
+  currentItem: IssuePlanArticleItem,
+  candidateArticles: ReadonlyArray<IssuePlanArticleItem>
+): boolean {
+  // Staging assigns ordinals by array order, independently of the declared position.
+  const atPosition = candidateArticles[currentItem.position - 1];
+  if (!atPosition) {
+    return false;
+  }
+  return atPosition.articleId === currentItem.articleId && atPosition.locked;
+}
+
 function checkLockedArticles(
   currentItems: ReadonlyArray<IssuePlanArticleItem>,
   candidateArticles: ReadonlyArray<IssuePlanArticleItem>
 ): { missingLockedArticleIds: string[]; issues: string[] } {
-  const missingLockedArticleIds: string[] = [];
-  const issues: string[] = [];
-
   const keptArticleIds = new Set(candidateArticles.map((item) => item.articleId));
-  for (const currentItem of currentItems) {
-    if (!currentItem.locked) continue;
-    if (keptArticleIds.has(currentItem.articleId)) {
-      // Staging assigns ordinals by array order, independently of the declared position.
-      const atPosition = candidateArticles[currentItem.position - 1];
-      if (atPosition?.articleId !== currentItem.articleId || !atPosition.locked) {
-        issues.push(`Kilitli makale "${currentItem.articleId}" için ${currentItem.position}. sıra ve kilit korunmalıdır.`);
-      }
-      continue;
-    }
-    missingLockedArticleIds.push(currentItem.articleId);
-    issues.push(
-      `Kilitli makale "${currentItem.articleId}" seçili aday planda eksik; kilitli makaleler ertelenemez.`
-    );
-  }
+  const lockedItems = currentItems.filter((item) => item.locked);
+  const missingLockedItems = lockedItems.filter((item) => !keptArticleIds.has(item.articleId));
+  const unpinnedLockedItems = lockedItems.filter(
+    (item) =>
+      keptArticleIds.has(item.articleId) && !isLockedArticlePinnedAtPosition(item, candidateArticles)
+  );
+
+  const missingLockedArticleIds = missingLockedItems.map((item) => item.articleId);
+  const issues = [
+    ...missingLockedItems.map(
+      (item) =>
+        `Kilitli makale "${item.articleId}" seçili aday planda eksik; kilitli makaleler ertelenemez.`
+    ),
+    ...unpinnedLockedItems.map(
+      (item) =>
+        `Kilitli makale "${item.articleId}" için ${item.position}. sıra ve kilit korunmalıdır.`
+    ),
+  ];
 
   return { missingLockedArticleIds, issues };
 }
