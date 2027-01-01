@@ -30,7 +30,7 @@ type Mapping = {
 };
 type ComposeAction = Extract<Awaited<ReturnType<typeof loadProposal>>['action'], { kind: 'compose_idml' }>;
 type Receipt = Awaited<ReturnType<typeof proposalStatus>>;
-type AppliedReceipt = ProposalReceipt & { state: 'applied'; compositionId: string };
+type AppliedReceipt = ProposalReceipt & { state: 'applied'; compositionId: string; derivativeSha256: string };
 type VoteContext = {
   priorStyles: ReadonlyMap<string, Style | null>;
   current: ReadonlyMap<string, string[]>;
@@ -63,15 +63,17 @@ function indexUniqueReportStyles(report: IdmlInspectionReport): Map<string, Styl
 function isAppliedReceipt(receipt: Receipt, projectId: string): receipt is AppliedReceipt {
   if (receipt.state !== 'applied') return false;
   if (receipt.projectId !== projectId) return false;
-  return Boolean(receipt.compositionId);
+  return Boolean(receipt.compositionId && receipt.derivativeSha256);
 }
 
 function isIndependentHistoryAction(
   action: Awaited<ReturnType<typeof loadProposal>>['action'],
   selection: Selection,
   seenPlans: ReadonlySet<string>,
+  receipt: AppliedReceipt,
 ): action is ComposeAction {
   if (action.kind !== 'compose_idml') return false;
+  if (receipt.planId !== action.planId || receipt.planVersion !== action.expectedVersion) return false;
   if (action.projectId !== selection.projectId || action.planId === selection.planId) return false;
   return !seenPlans.has(action.planId);
 }
@@ -170,6 +172,25 @@ function recordActionVotes(
   }
 }
 
+async function verifiedHistoryEntry(
+  root: string,
+  repo: ProjectRepository,
+  selection: Selection,
+  prior: { id: string; plans: ReadonlySet<string> },
+) {
+  const receipt = await proposalStatus(root, prior.id);
+  if (!isAppliedReceipt(receipt, selection.projectId)) throw new IssueError('APPLIED_STYLE_HISTORY_REQUIRED');
+  const { action } = await loadProposal(root, prior.id);
+  if (!isIndependentHistoryAction(action, selection, prior.plans, receipt)) {
+    throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+  }
+  const record = repo.getIssueComposition(receipt.compositionId);
+  if (!matchesCompositionRecord(record, action, receipt, selection.projectId)) {
+    throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
+  }
+  return { action, derivative: receipt.derivativeSha256 };
+}
+
 async function collectHistoryEvidence(
   root: string,
   repo: ProjectRepository,
@@ -182,28 +203,15 @@ async function collectHistoryEvidence(
   const derivativeDigests = new Set<string>();
   const evidence = new Map<string, (string | null)[]>();
   for (const id of input.history) {
-    if (requestIds.has(id)) {
-      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
-    }
+    if (requestIds.has(id)) throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
     requestIds.add(id);
-    const receipt = await proposalStatus(root, id);
-    if (!isAppliedReceipt(receipt, selection.projectId)) {
-      throw new IssueError('APPLIED_STYLE_HISTORY_REQUIRED');
-    }
-    if (receipt.derivativeSha256 && derivativeDigests.has(receipt.derivativeSha256)) {
-      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
-    }
-    const { action } = await loadProposal(root, id);
-    const record = repo.getIssueComposition(receipt.compositionId);
-    if (!isIndependentHistoryAction(action, selection, plans) || actionDigests.has(action.digest)) {
-      throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
-    }
-    if (!matchesCompositionRecord(record, action, receipt, selection.projectId)) {
+    const { action, derivative } = await verifiedHistoryEntry(root, repo, selection, { id, plans });
+    if (actionDigests.has(action.digest) || derivativeDigests.has(derivative)) {
       throw new IssueError('INDEPENDENT_COMPOSITIONS_REQUIRED');
     }
     plans.add(action.planId);
     actionDigests.add(action.digest);
-    if (receipt.derivativeSha256) derivativeDigests.add(receipt.derivativeSha256);
+    derivativeDigests.add(derivative);
     const report = loadVerifiedHistoryReport(repo, selection.projectId, action.layoutFileId, action.layoutSha256);
     recordActionVotes(action, indexUniqueReportStyles(report), input.current, evidence);
   }
@@ -319,7 +327,7 @@ function resolveConsensusRow(
 }
 
 function buildConsensusOverrides(items: readonly Mapping[], manual?: ManualOverrides) {
-  if (items.some((row) => !row.target)) return null;
+  if (!items.some(row => row.kind === 'paragraph') || items.some(row => !row.target)) return null;
   return AutomaticStyles.shape.overrides.parse({
     styles: items.flatMap((r) => (r.kind === 'paragraph' ? [{ sourceRef: r.key, paragraphRef: r.target }] : [])),
     characterStyles: items.flatMap((r) =>
@@ -347,6 +355,8 @@ function collectArticleConsensusRows(
   manual?: ManualOverrides,
 ): void {
   for (const row of transfer.styles) {
+    // Table and note segments are structural objects, never body paragraph targets.
+    if (row.role && ['table', 'footnote', 'endnote'].includes(row.role)) continue;
     const explicit = findExplicitStyleRef(row, manual);
     resolveConsensusRow(evidence, rows, {
       kind: row.kind,

@@ -9,6 +9,7 @@ import {
 } from './backup-verifier.ts';
 import {
   APP_STORE_ROOTS,
+  applicationStoreRoots,
   APPLICATION_RESTORE_STATE,
   MAX_MANIFEST_BYTES,
   RestorePostPublishVerificationError,
@@ -82,6 +83,7 @@ interface VerifySealedFileListParams {
 }
 
 interface CollectStorePathsParams {
+  stores: readonly string[];
   root: string;
   maxFiles: number;
   labelPrefix: string;
@@ -322,7 +324,7 @@ async function visitApplicationStoreEntry(params: VisitStoreEntryParams): Promis
 
 async function collectApplicationStorePaths(params: CollectStorePathsParams): Promise<Set<string>> {
   const onDiskPaths = new Set<string>();
-  for (const storeRoot of APP_STORE_ROOTS) {
+  for (const storeRoot of params.stores) {
     await visitApplicationStoreEntry({
       current: join(params.root, storeRoot),
       relativePath: storeRoot,
@@ -384,13 +386,15 @@ export async function sealApplicationRestoreTree(
     ? 'Application restore final pre-publication integrity check failed — Application restore pre-publication seal failed'
     : 'Application restore post-rename re-seal failed';
 
+  const stores = applicationStoreRoots(params.expectedFiles);
   await requirePrivateDirectoryStat(params.root, 'application restore root');
   await requireExactDirectoryEntries(
     params.root,
-    [...APP_STORE_ROOTS, APPLICATION_RESTORE_STATE],
+    [...stores, APPLICATION_RESTORE_STATE],
     `${labelPrefix}: unexpected root entries`,
   );
   const onDiskPaths = await collectApplicationStorePaths({
+    stores,
     root: params.root,
     maxFiles: params.maxFiles,
     labelPrefix,
