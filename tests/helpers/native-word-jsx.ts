@@ -29,6 +29,7 @@ type Glyph = ReturnType<typeof glyph>;
 function characterView(glyphs: Glyph[]) {
   return {
     get length() { return glyphs.length; },
+    item(index: number) { return glyphs[index]; },
     itemByRange(start: number, end: number) {
       if (start < 0 || end >= glyphs.length) throw new Error('range out of bounds');
       if (start > end) throw new Error('inverted range');

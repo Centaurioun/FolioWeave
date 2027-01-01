@@ -6,8 +6,8 @@ import { inspectNativeWordProjection } from './native-word-structures.ts';
 
 type Location =
   | { container: 'body' }
-  | { container: 'footnote' | 'text-box'; ordinal: number }
-  | { container: 'table-cell'; row: number; column: number };
+  | { container: 'footnote' | 'endnote' | 'text-box'; ordinal: number }
+  | { container: 'table-cell'; tablePath?: number[]; row: number; column: number };
 
 function emphasisRows(block: ComposeMultiArticleBlockInput, index: number) {
   const rows: Array<NativeWordEmphasis & Location & { kind: 'emphasis'; blockPosition: number }> = [];
@@ -18,11 +18,16 @@ function emphasisRows(block: ComposeMultiArticleBlockInput, index: number) {
     }
   }
   add({ container: 'body' }, block.emphasis);
-  block.footnotes?.forEach((note, i) => add({ container: 'footnote', ordinal: i + 1 }, note.emphasis));
+  block.footnotes?.forEach((note, i) => add({ container: note.kind ?? 'footnote', ordinal: i + 1 }, note.emphasis));
   block.textBoxes?.forEach((box, i) => add({ container: 'text-box', ordinal: i + 1 }, box.emphasis));
-  for (const cell of block.cellEmphasis ?? []) {
-    add({ container: 'table-cell', row: cell.row + 1, column: cell.column + 1 }, cell.emphasis);
+  function visitTable(table: ComposeMultiArticleBlockInput, path: number[]) {
+    for (const cell of table.cellEmphasis ?? []) {
+      add({ container: 'table-cell', ...(path.length && { tablePath: path }),
+        row: cell.row + 1, column: cell.column + 1 }, cell.emphasis);
+    }
+    table.nested?.forEach((child, i) => visitTable(child.table, [...path, i + 1]));
   }
+  visitTable(block, []);
   return rows;
 }
 
