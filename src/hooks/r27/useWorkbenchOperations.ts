@@ -10,6 +10,7 @@ import type {
   EditOperation,
   IssueCompositionRequest,
   IssuePlanArticleItem,
+  IssuePlanTransitionAuditRecord,
   ReviewedSectionTransition,
   UploadedFileRecord,
   VersionedIssuePlan,
@@ -22,7 +23,12 @@ import type {
   IssuePlanOptimizePreviewPayload,
   WorkspaceSnapshot,
 } from '../../lib/api.ts';
-import type { StatusBannerState } from './workbenchMetadata.ts';
+import {
+  DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE,
+  evaluateIssuePlanSwitch,
+  reconcileActiveIssuePlanSelection,
+} from '../workbenchIssuePlanState.ts';
+import type { NavSectionId, StatusBannerState } from './workbenchMetadata.ts';
 import type {
   WorkspaceOperationHandle,
   WorkspaceSessionController,
@@ -201,6 +207,7 @@ async function importSingleFolderItem(
 export interface UseWorkbenchOperationsOptions {
   apiClient: typeof api;
   sessionController: WorkspaceSessionController;
+  activeNav: NavSectionId;
   selectedProjectId: string;
   activeSnapshot: WorkspaceSnapshot | null;
   health: HealthResponse | null;
@@ -228,6 +235,7 @@ export interface UseWorkbenchOperationsOptions {
 export function useWorkbenchOperations({
   apiClient,
   sessionController,
+  activeNav,
   selectedProjectId,
   activeSnapshot,
   health,
@@ -403,25 +411,115 @@ export function useWorkbenchOperations({
     selectedProjectId,
     issueStorageKey
   );
+  const resolvedPlanId = reconcileActiveIssuePlanSelection(
+    activeSnapshot?.issuePlans ?? [],
+    preferredId
+  );
   const activeIssuePlan =
-    activeSnapshot?.issuePlans.find((plan) => plan.planId === preferredId) ??
-    activeSnapshot?.issuePlans[0] ??
-    null;
+    (resolvedPlanId
+      ? activeSnapshot?.issuePlans.find((plan) => plan.planId === resolvedPlanId)
+      : null) ?? null;
 
-  function selectIssuePlan(planId: string) {
-    if (hasUnsavedIssuePlanChanges || isBusy || activeIssuePlan?.planId === planId) return;
+  function selectIssuePlan(planId: string): boolean {
+    const outcome = evaluateIssuePlanSwitch({
+      activeNav,
+      currentPlanId: activeIssuePlan?.planId ?? null,
+      nextPlanId: planId,
+      hasUnsavedIssuePlanChanges,
+    });
+    if (!outcome.allowed) {
+      setStatusBanner({ type: 'info', text: outcome.blockedMessage });
+      return false;
+    }
+    if (isBusy) return false;
+    if (outcome.nextPlanId === activeIssuePlan?.planId) return true;
     const plan = activeSnapshot?.issuePlans.find(
-      (p) => p.planId === planId && p.projectId === selectedProjectId
+      (p) => p.planId === outcome.nextPlanId && p.projectId === selectedProjectId
     );
-    if (!plan) return;
-    setIssueSelection({ projectId: selectedProjectId, planId });
-    persistIssuePlanId(issueStorageKey, planId);
+    if (!plan) return false;
+    setIssueSelection({ projectId: selectedProjectId, planId: outcome.nextPlanId });
+    persistIssuePlanId(issueStorageKey, outcome.nextPlanId);
+    setStatusBanner(null);
     setDesignerSelection(null);
     setSelectedArticleId(findFirstPlanArticleId(plan));
     const singleLayout = resolveSingleTargetLayout(plan, activeSnapshot);
     if (singleLayout) setSelectedIdmlFileId(singleLayout);
     setSelectedPdfFileId('');
+    return true;
   }
+
+  const handleCreateIssuePlan = useCallback(
+    async (payload: {
+      issueTitle: string;
+      issueNumber: string;
+      targetPageBudget: number;
+    }): Promise<{ plan: VersionedIssuePlan; warnings: string[] } | null> => {
+      if (!activeSnapshot || activeSnapshot.project.isSampleData) {
+        const message =
+          'Örnek projede yeni sayı planı oluşturulamaz; önce gerçek bir yayın projesi seçin.';
+        setStatusBanner({ type: 'error', text: message });
+        throw new Error(message);
+      }
+      if (activeNav === 'sayi-planlayici' && hasUnsavedIssuePlanChanges) {
+        setStatusBanner({ type: 'info', text: DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE });
+        return null;
+      }
+      const op = sessionController.beginOperation({ trackBusy: true });
+      setStatusBanner(null);
+      try {
+        const targetProjectId = op.session.projectId;
+        const res = await apiClient.createIssuePlan({
+          projectId: targetProjectId,
+          publicationId: activeIssuePlan?.publicationId ?? `pub-${targetProjectId}`,
+          issueTitle: payload.issueTitle.trim(),
+          issueNumber: payload.issueNumber.trim(),
+          targetPageBudget: payload.targetPageBudget,
+        });
+        if (!op.isCurrent()) return null;
+        setIssueSelection({ projectId: targetProjectId, planId: res.plan.planId });
+        persistIssuePlanId('folioweave.activeIssue.' + targetProjectId, res.plan.planId);
+        await refreshWorkspace(targetProjectId, op.session);
+        if (!op.isCurrent()) return null;
+        setStatusBanner({
+          type: 'success',
+          text: `Yeni sayı planı oluşturuldu: Sayı ${res.plan.issueNumber} — ${res.plan.issueTitle} (${res.plan.planId}).`,
+        });
+        return res;
+      } catch (err) {
+        if (op.isCurrent()) {
+          setStatusBanner({ type: 'error', text: (err as Error).message });
+        }
+        throw err;
+      } finally {
+        op.finish();
+      }
+    },
+    [
+      activeIssuePlan?.publicationId,
+      activeNav,
+      activeSnapshot,
+      apiClient,
+      hasUnsavedIssuePlanChanges,
+      refreshWorkspace,
+      sessionController,
+      setStatusBanner,
+    ]
+  );
+
+  const handleLoadIssuePlanTransitions = useCallback(
+    async (planId: string): Promise<IssuePlanTransitionAuditRecord[] | null> => {
+      if (!planId) return [];
+      const op = sessionController.beginOperation({ trackBusy: false });
+      try {
+        const res = await apiClient.listIssuePlanTransitions(planId);
+        if (!op.isCurrent()) return null;
+        return res.transitions;
+      } finally {
+        op.finish();
+      }
+    },
+    [apiClient, sessionController]
+  );
 
   const handleSaveIssuePlan = async (
     planId: string,
@@ -537,12 +635,15 @@ export function useWorkbenchOperations({
     (await apiClient.listRenderJobs(projectId)).jobs;
 
   return {
+    selectedPlanId: resolvedPlanId,
     activeIssuePlan,
     selectIssuePlan,
     handleUploadFile,
     handleImportFolder,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
+    handleLoadIssuePlanTransitions,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
