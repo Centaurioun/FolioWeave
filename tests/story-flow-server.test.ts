@@ -11,6 +11,7 @@ import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
+import type { IssuePlanOptimizePreviewResult } from '../src/server/issue-plan-optimizer-preview.ts';
 
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
@@ -543,4 +544,68 @@ test('continuation succeeds on UI-authored edited plans with custom unlocked ord
   assert.equal(tamperedPayload.result.status, 'refused');
   assert.deepEqual(tamperedPayload.result.alternatives, []);
   assert.ok(tamperedPayload.result.diagnostics.some((d) => d.code === 'whole-issue-schedule-mismatch'));
+});
+
+test('Story Flow and optimization preserve saved order across a locked middle article and stable sections', async (t) => {
+  const context = await makeContext(t);
+  const { repository, project, plan } = context;
+  const middle = await repository.ingestBuffer(
+    project.projectId, 'middle.docx', await buildSyntheticDocxBuffer('simple-article'), false,
+  );
+  const first = await repository.ingestBuffer(
+    project.projectId, 'first.docx', await buildSyntheticDocxBuffer('turkish-multipage-article'), false,
+  );
+  assert.ok(middle.article && first.article);
+  const articles = [first.article, middle.article, context.article];
+  const snapshot = repository.getWorkspaceSnapshot(project.projectId)!;
+  const archetypeCandidates = [snapshot.archetypes[0]!.archetypeId];
+  const estimates = planWholeIssue({
+    ...plan,
+    articles,
+    fallbackArchetypes: snapshot.archetypes,
+    editorialOverrides: articles.map(({ articleId }) => ({ articleId, archetypeCandidates })),
+  });
+  // Section defaults are the reverse of the saved editorial order.
+  const sectionConstraints = ['Işık Dosyası', 'Şiir', 'İşık Dosyası'].map((sectionLabel, index) => ({
+    sectionId: `stable-${index}`, sectionLabel, orderIndex: 2 - index,
+  }));
+  const edited: VersionedIssuePlan = {
+    ...plan,
+    version: plan.version + 1,
+    sectionConstraints,
+    articles: articles.map(({ articleId }, index) => ({
+      ...estimates.plan.articles.find((item) => item.articleId === articleId)!,
+      position: index + 1,
+      sectionId: sectionConstraints[index]!.sectionId,
+      sectionLabel: sectionConstraints[index]!.sectionLabel,
+      locked: index === 1,
+      bindingStatus: articleId === context.article.articleId ? 'confirmed' : 'unassigned',
+      targetIssueFileId: articleId === context.article.articleId ? context.idml.fileId : null,
+      targetStoryId: articleId === context.article.articleId ? context.storyId : null,
+    })),
+  };
+  repository.saveIssuePlan(edited);
+  const before = structuredClone(repository.getIssuePlan(plan.planId));
+  const preview = await fetch(`${context.baseUrl}/api/projects/${project.projectId}/issue-plans/optimize-preview`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: context.baseUrl, 'X-FolioWeave-Local-Token': context.localToken },
+    body: JSON.stringify({
+      planId: plan.planId, expectedVersion: edited.version, targetPageBudget: plan.targetPageBudget,
+      articles: edited.articles, sectionConstraints,
+    }),
+  });
+  assert.equal(preview.status, 200, await preview.clone().text());
+  const { placements, budgetReport } = await preview.json() as IssuePlanOptimizePreviewResult;
+  assert.deepEqual(
+    placements.map((p) => [p.articleId, p.position, p.locked, p.sectionId, p.sectionLabel, p.archetypeCandidates]),
+    edited.articles.map((a) => [a.articleId, a.position, a.locked, a.sectionId, a.sectionLabel, archetypeCandidates]),
+  );
+  const continuation = await postContinuation({ ...context, plan: edited });
+  assert.equal(continuation.status, 200, await continuation.clone().text());
+  const { result } = await continuation.json() as {
+    result: { status: string; diagnostics: unknown[]; alternatives: { budgetImpact: { projectedTotalMaxPages: number } }[] };
+  };
+  assert.equal(result.status, 'proposed', JSON.stringify(result.diagnostics));
+  assert.equal(result.alternatives[0]!.budgetImpact.projectedTotalMaxPages, budgetReport.totalMaxPages);
+  assert.deepEqual(repository.getIssuePlan(plan.planId), before);
 });

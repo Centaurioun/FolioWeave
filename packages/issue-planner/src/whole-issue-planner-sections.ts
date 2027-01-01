@@ -205,11 +205,6 @@ function compareUnscheduledEntries(
   b: UnscheduledEntry,
   sectionConstraintById: ReadonlyMap<string, IssueSectionConstraint>,
 ): number {
-  const aEditorialPos = a.editorialOverride?.position;
-  const bEditorialPos = b.editorialOverride?.position;
-  if (aEditorialPos !== undefined && bEditorialPos !== undefined && aEditorialPos !== bEditorialPos) {
-    return aEditorialPos - bEditorialPos;
-  }
   const secStartDiff = compareStartPage(
     sectionConstraintById.get(a.sectionId)?.lockedStartPage,
     sectionConstraintById.get(b.sectionId)?.lockedStartPage,
@@ -223,22 +218,22 @@ function compareUnscheduledEntries(
   return a.article.articleId.localeCompare(b.article.articleId);
 }
 
-function placePinnedEntries(
-  sorted: readonly UnscheduledEntry[],
-  totalCount: number,
-): { slots: Array<UnscheduledEntry | undefined>; floating: UnscheduledEntry[] } {
-  const slots = Array.from<UnscheduledEntry | undefined>({ length: totalCount });
+function reservePositions(
+  entries: readonly UnscheduledEntry[],
+  slots: Array<UnscheduledEntry | undefined>,
+  positionFor: (entry: UnscheduledEntry) => number | undefined,
+): UnscheduledEntry[] {
   const floating: UnscheduledEntry[] = [];
-  for (const entry of sorted) {
-    const pos = entry.articleLock?.lockedPosition;
-    const isBoundedPin = pos !== undefined && pos >= 1 && pos <= totalCount;
-    if (isBoundedPin && !slots[pos - 1]) {
+  for (const entry of entries) {
+    const pos = positionFor(entry);
+    const inRange = pos !== undefined && pos >= 1 && pos <= slots.length;
+    if (inRange && !slots[pos - 1]) {
       slots[pos - 1] = entry;
     } else {
       floating.push(entry);
     }
   }
-  return { slots, floating };
+  return floating;
 }
 
 function fillFloatingEntries(
@@ -253,9 +248,10 @@ export function orderUnscheduledEntries(
   unscheduledEntries: readonly UnscheduledEntry[],
   sectionConstraintById: ReadonlyMap<string, IssueSectionConstraint>,
 ): UnscheduledEntry[] {
-  const sorted = [...unscheduledEntries].sort((a, b) =>
-    compareUnscheduledEntries(a, b, sectionConstraintById),
-  );
-  const { slots, floating } = placePinnedEntries(sorted, unscheduledEntries.length);
+  // Reserve hard locks first. Editorial positions claim only free slots and never create locks.
+  const slots = Array.from<UnscheduledEntry | undefined>({ length: unscheduledEntries.length });
+  const unpinned = reservePositions(unscheduledEntries, slots, (entry) => entry.articleLock?.lockedPosition);
+  const floating = reservePositions(unpinned, slots, (entry) => entry.editorialOverride?.position);
+  floating.sort((a, b) => compareUnscheduledEntries(a, b, sectionConstraintById));
   return fillFloatingEntries(slots, floating);
 }

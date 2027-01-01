@@ -480,3 +480,31 @@ test('Whole-Issue Planner editorialOverrides rejects unknown or rejected archety
     ],
   }), /UNKNOWN_EDITORIAL_OVERRIDE/);
 });
+
+test('Whole-Issue Planner fills gaps in partial editorial order around locked positions', () => {
+  const corpus = buildTwentyArticleCorpus();
+  const [editorial, essay, poetry, colophon] = [corpus[1]!, corpus[5]!, corpus[11]!, corpus[19]!];
+  const input = {
+    planId: 'partial-editorial-order',
+    projectId: 'project',
+    publicationId: 'publication',
+    issueTitle: 'Sayı',
+    issueNumber: '1',
+    targetPageBudget: 64,
+    lockedArticles: [{ articleId: poetry.articleId, lockedPosition: 3, lockedSectionLabel: 'Şiir' }],
+    editorialOverrides: [
+      { articleId: colophon.articleId, position: 1 },
+      { articleId: essay.articleId, sectionLabel: 'Işık Dosyası' },
+      { articleId: editorial.articleId, position: 4 },
+    ],
+  };
+  for (const articles of [[editorial, essay, poetry, colophon], [colophon, poetry, essay, editorial]]) {
+    const result = planWholeIssue({ ...input, articles });
+    assert.deepEqual(
+      result.plan.articles.map((item) => [item.articleId, item.position, item.locked]),
+      [[colophon.articleId, 1, false], [essay.articleId, 2, false], [poetry.articleId, 3, true], [editorial.articleId, 4, false]],
+    );
+    assert.equal(result.placements[1]!.sectionLabel, 'Işık Dosyası');
+    assert.equal(result.placements[2]!.sectionLabel, 'Şiir');
+  }
+});
