@@ -9,6 +9,7 @@ import {
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { loadLayout, prepareComposition, storyRef } from '../agent-layout.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
+import { templateRemainders } from '../template-remainders.ts';
 import { previewTransfer } from '../issue-transfer-preview.ts';
 import { prepareImagePlan } from '../issue-image-plan.ts';
 import type { ProjectRepository } from '../repository.ts';
@@ -120,6 +121,7 @@ export const ImageBatch = LayoutSelection.extend({
           position: z.number().int().positive(),
           fileId: ProposalId,
           sourceSha256: ProposalHash,
+          editorial: ImagePlanDraft.shape.assignments.element.shape.editorial,
         })
         .strict(),
     )
@@ -157,15 +159,18 @@ export function imageBatch(repo: ProjectRepository, input: z.infer<typeof ImageB
   const owner = assignAugmentingFrames(candidates);
   const rows = candidates.map(({ row, fits }, index) => {
     const fit = fits.find((f) => owner.get(f.frameRef) === index);
+    const { editorial, ...source } = row;
     return {
-      ...row,
+      ...source,
+      ...(editorial ? { rightsStatus: editorial.rightsStatus ?? 'unreported',
+        hasCaption: !!editorial.captionText, hasCredit: !!editorial.creditText } : {}),
       match: fit ?? null,
       eligibleFrames: fits.length,
       reason: fit ? null : !row.frameRef && !pool.size ? 'SELECT_REPLACEMENT_FRAME' : 'REVIEW_FRAME_OR_FIT',
     };
   });
-  const assignments = rows.flatMap(({ position, fileId, sourceSha256, match }) =>
-    match ? [{ position, fileId, sourceSha256, frameRef: match.frameRef, fit: 'contain' as const }] : [],
+  const assignments = rows.flatMap(({ match }, index) =>
+    match ? [{ ...candidates[index].row, frameRef: match.frameRef, fit: 'contain' as const }] : [],
   );
   const draft = assignments.length === sources.length ? ImagePlanDraft.parse({ ...selection, assignments, remove: [] }) : null;
   const digest = draft ? prepareImagePlan(repo, draft).digest : null;
@@ -178,9 +183,47 @@ export const OrderedLayout = LayoutSelection.extend({
   excludedStories: z.array(ProposalHash).max(200).default([]),
 });
 
+function layoutPins(
+  { fixedStarts, reservedPages }: z.infer<typeof OrderedLayout>,
+  plan: ReturnType<typeof loadLayout>['plan'],
+  pageCount: number,
+) {
+  const pins = new Map(fixedStarts.map((p) => [p.position, p.page]));
+  if (pins.size !== fixedStarts.length || new Set(reservedPages).size !== reservedPages.length || reservedPages.some((p) => p > pageCount)) {
+    throw new IssueError('INVALID_PAGE_RULES');
+  }
+  for (const [position, page] of pins) {
+    if (reservedPages.includes(page) || page > pageCount || !plan.articles.some((a) => a.position === position)) {
+      throw new IssueError('INVALID_FIXED_START');
+    }
+  }
+
+  return pins;
+}
+
+function projectedRemainderConflicts(
+  layout: ReturnType<typeof loadLayout>,
+  assignments: { storyRef: string }[],
+) {
+  const { plan, report } = layout;
+  const refs = new Set(assignments.map(row => row.storyRef));
+  const existing = plan.articles.flatMap(item =>
+    item.targetIssueFileId === report.fileId && item.bindingStatus === 'confirmed' && item.targetStoryId
+      ? [item.targetStoryId] : []);
+  const projected = report.stories.filter(story => refs.has(storyRef(report, story.storyId)));
+  const inventory = templateRemainders(report, [...existing, ...projected.map(story => story.storyId)]);
+  // Eligible linked images may still be replaced by the next image planning step.
+  const conflicts = inventory.summary.blockingReasons.filter(code => !code.startsWith('UNEXPLAINED_IMAGE_LEFTOVERS:'));
+  if (inventory.imageRemainders.some(image => image.requiresReview && !image.assignable)) {
+    conflicts.push('UNASSIGNABLE_IMAGE_LEFTOVERS');
+  }
+  return conflicts;
+}
+
 export function orderedLayout(repo: ProjectRepository, input: z.infer<typeof OrderedLayout>) {
   const { reservedPages, excludedStories, fixedStarts, ...selection } = input;
-  const { report, plan } = loadLayout(repo, selection);
+  const layout = loadLayout(repo, selection);
+  const { report, plan } = layout;
   const pages = report.spreads.filter((s) => s.spreadType === 'document-spread').flatMap((s) => s.pages);
   const pageIndex = new Map(pages.map((p, i) => [p.pageId, i + 1]));
   if (pageIndex.size !== pages.length) throw new IssueError('AMBIGUOUS_LAYOUT_PAGES');
@@ -194,18 +237,9 @@ export function orderedLayout(repo: ProjectRepository, input: z.infer<typeof Ord
   }
 
   const slots = collectOrderedStorySlots({ report, plan, pageIndex, reserved, excluded });
-  if (!slots.length || slots.length > 200) throw new IssueError('SELECT_STORY_SUBSET');
+  if (slots.length > 200) throw new IssueError('SELECT_STORY_SUBSET');
 
-  const pins = new Map(fixedStarts.map((p) => [p.position, p.page]));
-  if (pins.size !== fixedStarts.length || reserved.size !== reservedPages.length || reservedPages.some((p) => p > pages.length)) {
-    throw new IssueError('INVALID_PAGE_RULES');
-  }
-  for (const [position, page] of pins) {
-    if (reserved.has(page) || page > pages.length || !plan.articles.some((a) => a.position === position)) {
-      throw new IssueError('INVALID_FIXED_START');
-    }
-  }
-
+  const pins = layoutPins(input, plan, pages.length);
   const existing = collectConfirmedArticlePages(plan, report, pageIndex, pins);
   const allowed = buildAllowedStoriesMap(plan, slots, pins, existing);
   const { first, items } = collectAllocatedItems({
@@ -219,8 +253,9 @@ export function orderedLayout(repo: ProjectRepository, input: z.infer<typeof Ord
   const candidate = { ...selection, assignments };
   const conflicts =
     !first.unmatched && assignments.length
-      ? checkProjectedBindingsConflicts({ repo, report, candidate, reservedPages })
-      : [];
+      ? [...checkProjectedBindingsConflicts({ repo, report, candidate, reservedPages }),
+          ...projectedRemainderConflicts(layout, assignments)]
+      : [...new Set(items.flatMap(item => item.reason ? [item.reason] : []))];
   return {
     items,
     snapshot: first.snapshot,

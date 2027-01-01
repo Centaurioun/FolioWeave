@@ -317,6 +317,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     requestNavigation('mizanpaj-calisma-alani');
   };
 
+  const session = sessionController.getCurrentSession();
   return {
     activeNav,
     hasUnsavedIssuePlanChanges,
@@ -338,7 +339,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     loadMoreFiles,
     loadMoreArticles,
     loadMoreIdmlReports,
-    refreshAfterProposal: () => refreshWorkspace(selectedProjectId),
+    refreshAfterProposal: () => refreshWorkspace(selectedProjectId, session),
     selectedFileId,
     setSelectedFileId,
     selectArchiveFile,

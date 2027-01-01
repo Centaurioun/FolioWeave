@@ -177,7 +177,7 @@ function attachAutoPairedSession(
   return true;
 }
 
-function isApiRequestPath(req: express.Request): boolean {
+export function isApiRequestPath(req: express.Request): boolean {
   const normalizedPath = req.path.toLowerCase();
   return normalizedPath === '/api' || normalizedPath.startsWith('/api/');
 }
@@ -292,7 +292,7 @@ export function installWriterRouteWrapper(
 
 export function createReadOnlyApiGate(): express.RequestHandler {
   return (req, res, next) => {
-    if (!req.path.startsWith('/api/')) return next();
+    if (!isApiRequestPath(req)) return next();
     if (READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path))) {
       return next();
     }

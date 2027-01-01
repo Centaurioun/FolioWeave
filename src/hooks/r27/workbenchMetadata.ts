@@ -1,5 +1,5 @@
 import { isIssueCompositionRecordComplete } from '../../../packages/contracts/src/index.ts';
-import type { VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
+import type { IssueCompositionRecordV2, VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
 import type { ProjectOverviewCountsDto, WorkspaceSnapshot } from '../../lib/api.ts';
 
 export type NavSectionId =
@@ -76,7 +76,7 @@ export const TOP_NAV_LINKS: readonly TopNavLinkMeta[] = [
 export const SYNTHETIC_FIXTURES: readonly SyntheticFixtureMeta[] = [
   {
     key: 'two-stories.idml',
-    label: 'two-stories.idml (Aktif u310/u320 + Yetim uc29)',
+    label: 'two-stories.idml (İki metin alanı ve bir bağlantısız metin)',
     desc: 'Yetim öykü (Self="uc29") tespiti ve aktif çerçeve çözümleme testi.',
   },
   {
@@ -162,55 +162,77 @@ export function evaluateProjectSwitch(input: {
   };
 }
 
+export function publicationSources(snapshot: WorkspaceSnapshot) {
+  const { projectId, isSampleData } = snapshot.project;
+  const sources = snapshot.files.filter(f => f.projectId === projectId && (isSampleData || !f.isSampleData));
+  const files = sources.filter(f => f.status === 'parsed');
+  const references = new Set(files.filter(f => f.kind === 'idml').map(f => f.sha256));
+  const manuscripts = files.filter(f => f.kind === 'docx');
+  const images = files.filter(f => f.kind === 'image');
+  return { sources, files, references, manuscripts, images };
+}
+
+function sameCompositionSources(
+  snapshot: WorkspaceSnapshot, plan: VersionedIssuePlan, record: IssueCompositionRecordV2
+) {
+  if (record.articles.length !== plan.articles.length) return false;
+  const layout = snapshot.files.find(f => f.fileId === record.idmlSourceFileId);
+  if (!layout || layout.sha256 !== record.idmlSourceSha256) return false;
+  const articles = new Map(snapshot.articles.map(article => [article.articleId, article]));
+  return record.articles.every(row => {
+    const article = articles.get(row.articleId);
+    const target = plan.articles.find(item => item.articleId === row.articleId);
+    return article?.sourceFileId === row.docxFileId && article.sourceSha256 === row.docxSha256 &&
+      target?.targetIssueFileId === layout.fileId && target.targetStoryId === row.targetStoryId;
+  });
+}
+
+export function issueOutputState(snapshot: WorkspaceSnapshot, plan: VersionedIssuePlan | null) {
+  if (!plan || plan.projectId !== snapshot.project.projectId) return 'none';
+  if (plan.status === 'processing') return 'review';
+  const records = snapshot.issueCompositions.filter(record =>
+    'planId' in record && record.projectId === plan.projectId &&
+    record.planId === plan.planId && record.planVersion === plan.version
+  );
+  if (!records.length) return 'none';
+  return records.every(record => isIssueCompositionRecordComplete(record) && sameCompositionSources(snapshot, plan, record))
+    ? 'structural' : 'review';
+}
+
 export function buildProductionSteps(
   snapshot: WorkspaceSnapshot,
   activeIssuePlan: VersionedIssuePlan | null,
-  overviewCounts?: ProjectOverviewCountsDto | null
+  _overviewCounts?: ProjectOverviewCountsDto | null
 ): ProductionStepItem[] {
-  const idmlFileCount =
-    overviewCounts?.idmlFiles ?? snapshot.files.filter((file) => file.kind === 'idml').length;
-  const fileCount = overviewCounts?.files ?? snapshot.files.length;
-  const articleCount = overviewCounts?.articles ?? snapshot.articles.length;
-  const idmlReportCount =
-    overviewCounts?.idmlReports ?? Object.keys(snapshot.idmlReports).length;
-  const hasCompleteComposition = Boolean(
-    activeIssuePlan &&
-      snapshot.issueCompositions.some(
-        (record) =>
-          isIssueCompositionRecordComplete(record) &&
-          record.planId === activeIssuePlan.planId &&
-          record.planVersion === activeIssuePlan.version
-      )
-  );
+  const output = issueOutputState(snapshot, activeIssuePlan);
+  const { references, manuscripts, images } = publicationSources(snapshot);
 
   return [
     {
-      label: '1 · Kaynakları içe aktar',
-      detail: `${idmlFileCount} IDML · ${articleCount} DOCX`,
-      section: 'dergi-arsivi',
-      ready: fileCount > 0,
+      label: 'Klasör ve yazılar',
+      detail: `${manuscripts.length} Word · ${images.length} görsel`,
+      section: 'icerik-kutuphanesi',
+      ready: manuscripts.length > 0 || references.size > 0,
     },
     {
-      label: '2 · Yapıyı ve içeriği incele',
-      detail: `${idmlReportCount} mizanpaj raporu · ${articleCount} yazma`,
-      section: 'tasarim-dnasi',
-      ready: idmlReportCount > 0 && articleCount > 0,
+      label: 'Referans sayılar',
+      detail: `${references.size} farklı IDML · ${references.size < 2 ? 'Arşivi aç' : 'Tasarımı incele'}`,
+      section: references.size < 2 ? 'dergi-arsivi' : 'tasarim-dnasi',
+      ready: references.size >= 2,
     },
     {
-      label: '3 · Sayıyı planla ve bağla',
+      label: 'Sayı planı',
       detail: `${activeIssuePlan?.articles.length ?? 0} makale · v${activeIssuePlan?.version ?? '—'}`,
       section: 'sayi-planlayici',
       ready: Boolean(activeIssuePlan?.articles.length),
     },
     {
-      label: '4 · Kontrol et ve çıktı al',
+      label: 'InDesign ve teslim',
       detail: !activeIssuePlan
         ? 'Plan oluşturulmadı'
-        : hasCompleteComposition
-          ? 'Yapısal çıktı kaydı var'
-          : 'Güncel çıktı bekleniyor',
+        : { structural: 'Yapısal çıktı kaydı var', review: 'Kaydı inceleyin', none: 'Güncel çıktı bekleniyor' }[output],
       section: 'disa-aktarim',
-      ready: hasCompleteComposition,
+      ready: output === 'structural',
     },
   ];
 }
