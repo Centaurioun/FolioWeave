@@ -1,4 +1,4 @@
-import {linearEquation} from '../linear-equation.ts';
+import {scriptEquation} from '../script-equation.ts';
 import type { DocxTrackedRevision } from '../../../contracts/src/index.ts';
 import {
   assertXmlTraversalDepth,
@@ -274,7 +274,7 @@ function tryWalkParagraphAnnotationChild(
 }
 
 function captureLiteralMath(node: OrderedXmlNode, state: TraversalState) {
-  const literal = linearEquation(node);
+  const literal = getTagName(node)==='m:oMath' ? scriptEquation(node,0)?.text ?? null : null;
   if (literal !== null) captureInlineText(literal, state.acc, state.ctx);
 }
 

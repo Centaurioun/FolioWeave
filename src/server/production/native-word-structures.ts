@@ -82,6 +82,7 @@ function assertSupportedStructure(artifact: CompiledArticleArtifact, ctx: Projec
   const { boxes } = ctx;
   if (boxes && artifact.compilation.ir.mediaLibrary.assets.length) reviewRequired();
   const equations = new Set(artifact.lossReport.findings.filter(f=>f.construct==='m:oMath').map(f=>f.sourcePath));
+  const frozen = ctx.typography.properties.includes('metadata/frozen-field');
   const boxIndex = boxFindingIndex(artifact, boxes);
   for (const finding of artifact.lossReport.findings) {
     if (ctx.typography.equations && equations.has(finding.sourcePath)) {
@@ -89,6 +90,7 @@ function assertSupportedStructure(artifact: CompiledArticleArtifact, ctx: Projec
       // The loss report repeats an unsupported paragraph's classification on its note references.
       if (finding.blockId && ['endnote-reference','footnote-reference'].includes(finding.construct)) continue;
     }
+    if (frozen && ['simple-field-instruction','unsupported-field-instruction','field:unknown'].includes(finding.construct)) continue;
     if (isReplacedFolio(finding, ctx)) continue;
     if (isAccountedBoxFinding(finding, boxIndex)) continue;
     if (finding.disposition === 'unsupported' || !isAccountedProperty(finding.construct, ctx)) reviewRequired();
@@ -221,7 +223,8 @@ function projectFootnote(
   if (!paragraphs || paragraphs.join('\n') !== note.text || !note.text.trim()) return reviewRequired();
   const emphasis = projectWordRuns(paragraphs, note.runs, ctx.templateTypography, note.fieldReferences);
   ctx.notes.delete(note.kind+':'+note.id);
-  return { ...(note.kind==='endnote' && {kind:'endnote' as const}), text: nativeParagraphText(paragraphs), anchorUtf16: reference.anchorUtf16, ...(emphasis.length && { emphasis }) };
+  const startAt = ctx.typography.starts.get('w:'+note.kind+'Pr');
+  return { ...(startAt && {startAt}), ...(note.kind==='endnote' && {kind:'endnote' as const}), text: nativeParagraphText(paragraphs), anchorUtf16: reference.anchorUtf16, ...(emphasis.length && { emphasis }) };
 }
 
 function paragraphFootnotes(block: SourceParagraph, source: ContentLedgerBlock, ctx: Projection) {
@@ -246,6 +249,8 @@ function assignParagraphBoxes(block: SourceParagraph, ctx: Projection) {
 function projectParagraph(block: SourceParagraph, source: ContentLedgerBlock, ctx: Projection): ComposeMultiArticleBlockInput {
   if (ctx.typography.bodyText.get(block.sourceOrder) !== block.text || source.text !== block.text) return reviewRequired();
   const emphasis = projectWordRuns([block.text], source.runs, ctx.templateTypography, source.fieldReferences);
+  emphasis.push(...(ctx.typography.scripts.get(block.sourceOrder) ?? []));
+  emphasis.sort((a,b)=>a.startUtf16-b.startUtf16);
   const footnotes = paragraphFootnotes(block, source, ctx);
   const textBoxes = assignParagraphBoxes(block, ctx);
   return {

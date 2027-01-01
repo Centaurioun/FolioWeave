@@ -171,6 +171,7 @@ function printHelp() {
   print({
     usage: [
       'folioweave issue restore-reference - (local editor, path, sha256, referenceRoot and manifestSha256)',
+      'folioweave word pages -  (path, sourceSha256, outputDirectory, local static review only)',
       'folioweave issue restore -  (local path, sha256, optional manifestSha256, verifyNative and allowLaunch)',
       'folioweave tools',
       'folioweave describe TOOL',
@@ -197,6 +198,11 @@ function printHelp() {
 }
 
 async function handleOfflineRestoreCommand(joined: string): Promise<boolean> {
+  if (joined === 'word pages -') {
+    const {wordPrint}=await import('../src/server/production/word-print.ts');
+    print(await wordPrint(await readJsonInput('-')));
+    return true;
+  }
   if (joined === 'issue restore-reference -') {
     const { restoreReferenceCopy } = await import('../src/server/production/restore-reference.ts');
     print(await restoreReferenceCopy(await readJsonInput('-')));

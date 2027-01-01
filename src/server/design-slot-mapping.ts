@@ -1,4 +1,7 @@
-import { collapseStyleName } from '../../packages/contracts/src/index.ts';
+import {
+  classifyEditorialSlotRole,
+  collapseStyleName,
+} from '../../packages/contracts/src/index.ts';
 
 export type EditorialSlotRole =
   | 'title'
@@ -11,16 +14,6 @@ export type EditorialSlotRole =
   | 'folio'
   | 'fixed'
   | 'ad';
-
-const PARAGRAPH_STYLE_SLOT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/headline|title|başlık|baslik/, 'headline'],
-  [/subtitle|dek|spot|altbaşlık|altbaslik/, 'subtitle'],
-  [/byline|author|yazar|imza/, 'byline'],
-  [/quote|alıntı|alinti/, 'pullQuote'],
-  [/caption|altyazı|altyazi|resimalt/, 'caption'],
-  [/heading|arabaşlık|arabaslik/, 'heading'],
-  [/body|text|metin|gövde|govde/, 'body'],
-];
 
 const EDITORIAL_SLOT_ROLE_PATTERNS: ReadonlyArray<readonly [RegExp, EditorialSlotRole]> = [
   [/ustbaslik|üstbaşlık|kicker|rubric|eyebrow|bolum|bölüm/, 'kicker'],
@@ -36,17 +29,11 @@ const EDITORIAL_SLOT_ROLE_PATTERNS: ReadonlyArray<readonly [RegExp, EditorialSlo
 ];
 
 export function normalizeSlotName(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  return collapseStyleName(value);
 }
 
 export function inferSlotFromParagraphStyle(styleName: string): string | null {
-  const normalized = normalizeSlotName(styleName);
-  for (const [pattern, slot] of PARAGRAPH_STYLE_SLOT_PATTERNS) {
-    if (pattern.test(normalized)) {
-      return slot;
-    }
-  }
-  return null;
+  return classifyEditorialSlotRole(styleName);
 }
 
 export function inferEditorialSlotRole(styleName: string): EditorialSlotRole | null {
