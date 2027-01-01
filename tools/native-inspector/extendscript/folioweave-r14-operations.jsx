@@ -28,12 +28,10 @@
     try { doc.close(SAVE_OPTIONS_NO); } catch (_eClose) {}
   }
 
-  function findFitStoryById(stories, storyId) {
-    var targetId = String(storyId);
-    for (var j = 0; j < stories.length; j++) {
-      if (rt.numericId(stories[j].id) === targetId) return stories[j];
-    }
-    return null;
+  function recomposeFit(ctx) {
+    ctx.doc.recompose();
+    if (ctx.doc.pages.length !== ctx.pageCount) throw new Error("adjust-fit-page-count-changed");
+    if (String(ctx.story.contents) !== ctx.origText) throw new Error("adjust-fit-text-mutated");
   }
 
   function buildFitAdjustment(spec) {
@@ -55,11 +53,11 @@
     var prevTrk = 0;
     for (var trk = -5; trk >= -ctx.maxTrackingReduction; trk -= 5) {
       ctx.attempts += 1;
-      ctx.story.texts[0].tracking = trk;
       ctx.undoStack.push({ kind: "tracking", target: ctx.story, prev: prevTrk });
+      ctx.story.texts[0].tracking = trk;
       prevTrk = trk;
-      ctx.doc.recompose();
-      if (String(ctx.story.contents) !== ctx.origText) throw new Error("adjust-fit-text-mutated");
+      recomposeFit(ctx);
+      if (rt.readUniformTracking(ctx.story) !== trk) throw new Error("adjust-fit-tracking-rejected");
       if (ctx.story.overflows === false) {
         ctx.adjustments.push(buildFitAdjustment({
           adjustmentId: "adj-" + ctx.targetIndex + "-trk",
@@ -102,8 +100,7 @@
     for (var ls = 1; ls <= steps; ls++) {
       ctx.attempts += 1;
       if (!reduceParagraphLeadingStep(ctx.story, stepLead, ctx.undoStack)) break;
-      ctx.doc.recompose();
-      if (String(ctx.story.contents) !== ctx.origText) throw new Error("adjust-fit-text-mutated");
+      recomposeFit(ctx);
       if (ctx.story.overflows === false) {
         ctx.adjustments.push(buildFitAdjustment({
           adjustmentId: "adj-" + ctx.targetIndex + "-lead",
@@ -129,18 +126,23 @@
     return { fb: fb, delta: delta };
   }
 
+  function fitFrameEditable(frame) {
+    if (!frame || frame.locked !== false) return false;
+    if (!frame.itemLayer || frame.itemLayer.locked !== false) return false;
+    return isTextFrameVisibleOnLayer(frame) && !isTextFrameOnMaster(frame.parentPage);
+  }
+
   function tryAdjustFitFrameHeight(ctx) {
     if (ctx.maxFrameHeightIncreasePt <= 0) return false;
     var containers = ctx.story.textContainers;
     var lastFrame = containers[containers.length - 1];
-    if (!lastFrame || lastFrame.locked !== false) return false;
+    if (!fitFrameEditable(lastFrame)) return false;
     var info = computeLastFrameDelta(lastFrame, ctx.maxFrameHeightIncreasePt);
     if (!info) return false;
     ctx.attempts += 1;
     ctx.undoStack.push({ kind: "frameBounds", target: lastFrame, prev: lastFrame.geometricBounds });
     lastFrame.geometricBounds = [info.fb[0], info.fb[1], info.fb[2] + info.delta, info.fb[3]];
-    ctx.doc.recompose();
-    if (String(ctx.story.contents) !== ctx.origText) throw new Error("adjust-fit-text-mutated");
+    recomposeFit(ctx);
     if (ctx.story.overflows !== false) return false;
     ctx.adjustments.push(buildFitAdjustment({
       adjustmentId: "adj-" + ctx.targetIndex + "-frm",
@@ -152,27 +154,50 @@
     return true;
   }
 
-  function revertFitUndoStack(doc, undoStack) {
-    for (var ui = undoStack.length - 1; ui >= 0; ui--) {
-      var u = undoStack[ui];
-      if (u.kind === "tracking") u.target.texts[0].tracking = u.prev;
-      else if (u.kind === "leading") u.target.leading = u.prev;
-      else if (u.kind === "frameBounds") u.target.geometricBounds = u.prev;
+  function restoreFitProperty(edit) {
+    if (edit.kind === "tracking") {
+      edit.target.texts[0].tracking = edit.prev;
+      return rt.readUniformTracking(edit.target) === edit.prev;
     }
+    if (edit.kind === "leading") {
+      edit.target.leading = edit.prev;
+      return edit.target.leading === edit.prev;
+    }
+    edit.target.geometricBounds = edit.prev;
+    return String(rt.roundBounds(edit.target.geometricBounds)) === String(rt.roundBounds(edit.prev));
+  }
+
+  function revertFitUndoStack(doc, undoStack, start) {
+    if (start === undoStack.length) return;
+    var restored = true;
+    for (var ui = undoStack.length - 1; ui >= start; ui--) {
+      try {
+        if (!restoreFitProperty(undoStack[ui])) restored = false;
+      } catch (_restoreFailed) { restored = false; }
+    }
+    if (!restored) throw new Error("adjust-fit-restore-failed");
+    undoStack.length = start;
     doc.recompose();
   }
 
   function tryRunFitStrategies(ctx) {
+    // Each receipt names exactly one correction. Keep earlier targets in the
+    // batch undo stack, but undo failed strategies on the current story.
+    var start = ctx.undoStack.length;
     if (tryAdjustFitTracking(ctx)) return true;
+    revertFitUndoStack(ctx.doc, ctx.undoStack, start);
     if (tryAdjustFitLeading(ctx)) return true;
+    revertFitUndoStack(ctx.doc, ctx.undoStack, start);
     return tryAdjustFitFrameHeight(ctx);
   }
 
   function buildFitTargetContext(fitEnv, targetSpec, targetIndex, story) {
     return {
       doc: fitEnv.doc,
+      pageCount: fitEnv.pageCount,
       story: story,
       origText: String(story.contents),
+      origOverset: story.overflows,
       targetIndex: targetIndex,
       articlePosition: rt.isSafeInt(targetSpec.position) ? targetSpec.position : (targetIndex + 1),
       maxTrackingReduction: fitEnv.maxTrackingReduction,
@@ -184,38 +209,53 @@
     };
   }
 
-  function requireFitStory(stories, storyId) {
-    var story = findFitStoryById(stories, storyId);
-    if (!story || !story.textContainers) throw new Error("adjust-fit-story-missing");
-    if (story.textContainers.length === 0) throw new Error("adjust-fit-story-missing");
-    return story;
+  function snapshotFitTargets(fitEnv, targets) {
+    for (var i = 0; i < targets.length; i++) {
+      var result = evaluateStoryActiveVisibleCheck(fitEnv.doc, targets[i].storyId);
+      if (!result.check.isActiveVisible || rt.numericId(result.story.id) !== targets[i].storyId) throw new Error("adjust-fit-story-inactive");
+      if (typeof result.story.overflows !== "boolean") throw new Error("adjust-fit-overset-unmeasured");
+      fitEnv.snapshots.push(buildFitTargetContext(fitEnv, targets[i], i, result.story));
+    }
   }
 
-  function fitSingleTarget(fitEnv, targetSpec, targetIndex) {
-    var story = requireFitStory(fitEnv.stories, targetSpec.storyId);
-    var ctx = buildFitTargetContext(fitEnv, targetSpec, targetIndex, story);
-    fitEnv.snapshots.push({ story: story, originalText: ctx.origText });
-    if (story.overflows !== true) return;
-    var resolved = tryRunFitStrategies(ctx);
-    if (!resolved && story.overflows === true) {
+  function fitSingleTarget(ctx) {
+    if (!ctx.origOverset || ctx.story.overflows === false) return;
+    if (!tryRunFitStrategies(ctx)) {
       throw new Error("adjust-fit-limit-reached:" + ctx.articlePosition);
     }
   }
 
   function resolveFitLimit(val, cap) {
-    if (typeof val !== "number" || !rt.isFiniteNum(val)) return 0;
-    if (val < 0) return 0;
+    if (typeof val === "undefined") return 0;
+    if (!rt.isFiniteNum(val) || val < 0) throw new Error("adjust-fit-limit-invalid");
     return Math.min(val, cap);
   }
 
   function resolveTrackingLimit(val) {
-    if (!rt.isSafeInt(val) || val < 0) return 10;
+    if (typeof val === "undefined") return 10;
+    if (!rt.isSafeInt(val) || val < 0) throw new Error("adjust-fit-limit-invalid");
     return Math.min(val, 15);
+  }
+
+  function validFitStoryId(t) {
+    if (!t || typeof t.storyId !== "string") return false;
+    return /^[1-9][0-9]*$/.test(t.storyId) && rt.isSafeInt(Number(t.storyId));
+  }
+
+  function registerFitTarget(t, index, seen) {
+    if (!validFitStoryId(t)) throw new Error("adjust-fit-scope-invalid");
+    var position = typeof t.position === "undefined" ? index + 1 : t.position;
+    if (!rt.isSafeInt(position) || position < 1) throw new Error("adjust-fit-scope-invalid");
+    if (seen["s" + t.storyId] || seen["p" + position]) throw new Error("adjust-fit-scope-invalid");
+    seen["s" + t.storyId] = true;
+    seen["p" + position] = true;
   }
 
   function assertValidFitTargetArray(targets) {
     if (!rt.isArray(targets) || targets.length < 1) throw new Error("adjust-fit-scope-invalid");
-    if (targets.length > 64) throw new Error("adjust-fit-scope-invalid");
+    if (targets.length > 100) throw new Error("adjust-fit-scope-invalid");
+    var seen = {};
+    for (var i = 0; i < targets.length; i++) registerFitTarget(targets[i], i, seen);
   }
 
   function validateAdjustFitScope(params) {
@@ -228,11 +268,12 @@
     return doc;
   }
 
-  function verifyFitSnapshots(snapshots) {
-    for (var si = 0; si < snapshots.length; si++) {
-      if (String(snapshots[si].story.contents) !== snapshots[si].originalText) {
-        throw new Error("adjust-fit-text-mutated");
-      }
+  function verifyFitSnapshots(env, restored) {
+    if (env.doc.pages.length !== env.pageCount) throw new Error("adjust-fit-page-count-changed");
+    for (var si = 0; si < env.snapshots.length; si++) {
+      var ctx = env.snapshots[si];
+      if (String(ctx.story.contents) !== ctx.origText) throw new Error("adjust-fit-text-mutated");
+      if (ctx.story.overflows !== (restored ? ctx.origOverset : false)) throw new Error("adjust-fit-overset-changed");
     }
   }
 
@@ -242,7 +283,7 @@
     var savedUnit = app.scriptPreferences.measurementUnit;
     var fitEnv = {
       doc: doc,
-      stories: rt.readCollection(doc.stories, "story", { totalItems: 0 }),
+      pageCount: doc.pages.length,
       maxTrackingReduction: resolveTrackingLimit(params.maxTrackingReduction),
       maxLeadingReductionPt: resolveFitLimit(params.maxLeadingReductionPt, 1.5),
       maxFrameHeightIncreasePt: resolveFitLimit(params.maxFrameHeightIncreasePt, 18),
@@ -250,13 +291,15 @@
       snapshots: [],
       adjustments: []
     };
+    snapshotFitTargets(fitEnv, params.targets);
     try {
       app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
-      for (var i = 0; i < params.targets.length; i++) fitSingleTarget(fitEnv, params.targets[i], i);
-      verifyFitSnapshots(fitEnv.snapshots);
+      for (var i = 0; i < fitEnv.snapshots.length; i++) fitSingleTarget(fitEnv.snapshots[i]);
+      verifyFitSnapshots(fitEnv, false);
       return { ok: true, operation: "adjust-story-fit", capturedAt: rt.isoNow(), documentId: docId, rolledBack: false, adjustments: fitEnv.adjustments };
     } catch (err) {
-      revertFitUndoStack(doc, fitEnv.undoStack);
+      revertFitUndoStack(doc, fitEnv.undoStack, 0);
+      verifyFitSnapshots(fitEnv, true);
       return {
         ok: true, operation: "adjust-story-fit", capturedAt: rt.isoNow(), documentId: docId, rolledBack: true,
         rollbackReason: err && err.message ? String(err.message) : String(err), adjustments: []
@@ -1162,235 +1205,18 @@
     };
   }
 
-  function matchTocLabelPage(tocEntries, label) {
-    var actual = null;
-    for (var tei = 0; tei < tocEntries.length; tei++) {
-      var tocLine = tocEntries[tei];
-      var tabIdx = tocLine.lastIndexOf("\t");
-      var split = tabIdx >= 0 ? tabIdx : tocLine.lastIndexOf(" ");
-      if (split < 0 || tocLine.slice(0, split).replace(/\s+$/g, "") !== label) continue;
-      var tail = tocLine.slice(split + 1).replace(/^\s+|\s+$/g, "");
-      if (actual !== null || !tail || tail.length > 64) return null;
-      actual = tail;
-    }
-    return actual;
-  }
-
-  function collectPageFolioStats(doc) {
-    var pagesOut = [], blankUnexpectedPages = [], pageSigParts = [], pageLabelMap = {};
-    for (var pi = 0; pi < doc.pages.length; pi++) {
-      var pg = doc.pages.item(pi), pLabel = rt.boundedText(pg.name);
-      if (!pLabel) throw new Error("toc-page-label-unavailable");
-      var itemCount = pg.allPageItems ? pg.allPageItems.length : 0;
-      pagesOut.push({ pageIndex: pi, pageNumber: pi + 1, pageLabel: pLabel, itemCount: itemCount });
-      pageSigParts.push(pLabel.length + ":" + pLabel + ":" + itemCount);
-      var key = "$" + pLabel;
-      pageLabelMap[key] = (pageLabelMap[key] || 0) + 1;
-      if (itemCount === 0) blankUnexpectedPages.push(pi + 1);
-    }
-    return { pagesOut: pagesOut, blankUnexpectedPages: blankUnexpectedPages, pageSigParts: pageSigParts, pageLabelMap: pageLabelMap };
-  }
-
-  function requireTocStory(doc, id) {
-    var result = evaluateStoryActiveVisibleCheck(doc, id);
-    if (!result.check.isActiveVisible) throw new Error("toc-story-not-active");
-    return result.story;
-  }
-
-  function validateArticleStoryIds(ids) {
-    if (ids === undefined) return [];
-    if (!rt.isArray(ids) || !ids.length || ids.length > 500) throw new Error("toc-invalid-article-story-ids");
-    var seen = {};
-    for (var i = 0; i < ids.length; i++) {
-      var id = ids[i];
-      if (typeof id !== "string" || rt.numericId(Number(id)) !== id || seen["$" + id]) {
-        throw new Error("toc-invalid-article-story-id:" + i);
-      }
-      seen["$" + id] = true;
-    }
-    return ids;
-  }
-
-  function requireArticleStartFrame(story, id) {
-    var points = story.insertionPoints;
-    var point = points && points.item(0);
-    if (!point || !point.isValid || point.index !== 0) throw new Error("toc-article-start-unavailable:" + id);
-    var frames = point.parentTextFrames;
-    if (!frames || frames.length !== 1) throw new Error("toc-article-start-frame-ambiguous:" + id);
-    var frame = frames[0];
-    if (!frame || !frame.isValid || frame.visible !== true || !frame.itemLayer || frame.itemLayer.visible !== true) {
-      throw new Error("toc-article-start-frame-hidden:" + id);
-    }
-    if (!frame.parentStory || rt.numericId(frame.parentStory.id) !== id) throw new Error("toc-article-frame-story-mismatch:" + id);
-    return frame;
-  }
-
-  function readArticleStart(doc, id) {
-    var result = evaluateStoryActiveVisibleCheck(doc, id);
-    if (!result.check.isActiveVisible || rt.numericId(result.story.id) !== id) throw new Error("toc-article-story-not-active:" + id);
-    var page = requireArticleStartFrame(result.story, id).parentPage;
-    if (!page || !page.isValid || isTextFrameOnMaster(page)) throw new Error("toc-article-page-unavailable:" + id);
-    var index = page.documentOffset;
-    if (!rt.isSafeInt(index) || index < 0 || index >= doc.pages.length) throw new Error("toc-article-page-index-invalid:" + id);
-    var actual = doc.pages.item(index);
-    if (!actual || !actual.isValid || !rt.numericId(page.id) || actual.id !== page.id || actual.documentOffset !== index) {
-      throw new Error("toc-article-page-identity-mismatch:" + id);
-    }
-    var label = page.name;
-    if (typeof label !== "string" || !/\S/.test(label) || label.length > 64 || actual.name !== label) {
-      throw new Error("toc-article-page-label-mismatch:" + id);
-    }
-    return { storyId: id, pageIndex: index, pageLabel: label };
-  }
-
-  function measureArticleStarts(doc, ids, pageStats) {
-    var starts = [];
-    for (var i = 0; i < ids.length; i++) {
-      var start = readArticleStart(doc, ids[i]);
-      starts.push(start);
-      if (!pageStats) continue;
-      var page = pageStats.pagesOut[start.pageIndex];
-      if (!page || page.pageLabel !== start.pageLabel) throw new Error("toc-article-page-changed:" + ids[i]);
-      pageStats.pageSigParts.push("story:" + start.storyId + ":" + start.pageIndex + ":" + start.pageLabel.length + ":" + start.pageLabel);
-    }
-    return starts;
-  }
-
-  function collectTocLines(tocStory) {
-    var tocEntries = [];
-    if (!tocStory) return tocEntries;
-    if (!tocStory.paragraphs || tocStory.overflows !== false) throw new Error("toc-story-unreadable-or-overset");
-    for (var tpi = 0; tpi < tocStory.paragraphs.length; tpi++) {
-      var line = String(tocStory.paragraphs.item(tpi).contents || "").replace(/[\r\n]+$/g, "");
-      if (line.length > 256) throw new Error("toc-entry-too-long");
-      if (/\S/.test(line)) tocEntries.push(line);
-    }
-    return tocEntries;
-  }
-
-  function resolveActualTocPage(exp, pageStats, tocEntries) {
-    var observed = matchTocLabelPage(tocEntries, exp.label);
-    if (observed !== exp.expectedPage) return observed;
-    if (exp.pageIndex === undefined) return pageStats.pageLabelMap["$" + observed] === 1 ? observed : null;
-    var page = pageStats.pagesOut[exp.pageIndex];
-    return page ? page.pageLabel : null;
-  }
-
-  function validateTocTargets(expectedEntries, tocStoryId) {
-    var targets = 0, seen = {};
-    for (var i = 0; i < expectedEntries.length; i++) {
-      var entry = expectedEntries[i];
-      if (!entry || typeof entry.label !== "string" || !/\S/.test(entry.label)) throw new Error("toc-invalid-label");
-      if (entry.expectedPage === undefined && entry.pageIndex === undefined) continue;
-      if (typeof entry.expectedPage !== "string" || !/\S/.test(entry.expectedPage) || entry.expectedPage.length > 64) throw new Error("toc-invalid-expected-page");
-      if (entry.pageIndex !== undefined && (!rt.isSafeInt(entry.pageIndex) || entry.pageIndex < 0)) throw new Error("toc-invalid-page-index");
-      if (seen["$" + entry.label]) throw new Error("toc-ambiguous-label");
-      seen["$" + entry.label] = true;
-      targets++;
-    }
-    if ((targets || tocStoryId) && targets !== expectedEntries.length) throw new Error("toc-incomplete-targets");
-    return targets > 0;
-  }
-
-  function collectMismatchedFolios(expectedEntries, pageStats, tocEntries) {
-    var mismatchedFolios = [];
-    for (var ei = 0; ei < expectedEntries.length; ei++) {
-      var exp = expectedEntries[ei];
-      var expPage = exp.expectedPage;
-      var actualFound = resolveActualTocPage(exp, pageStats, tocEntries);
-      if (actualFound !== expPage) {
-        mismatchedFolios.push({
-          label: rt.boundedTextSafe(exp.label, 160) || "entry",
-          expectedPage: expPage,
-          actualPage: actualFound
-        });
-      }
-    }
-    return mismatchedFolios;
-  }
-
-  function evaluateTocIteration(doc, tocStory, expectedEntries, articleStoryIds) {
-    var pageStats = collectPageFolioStats(doc);
-    var tocEntries = collectTocLines(tocStory);
-    var articleStarts = measureArticleStarts(doc, articleStoryIds, pageStats);
-    return {
-      pagesOut: pageStats.pagesOut,
-      articleStarts: articleStarts,
-      blankUnexpectedPages: pageStats.blankUnexpectedPages,
-      tocEntries: tocEntries,
-      mismatchedFolios: collectMismatchedFolios(expectedEntries, pageStats, tocEntries),
-      layoutSignature: pageStats.pageSigParts.join("|"),
-      contentSignature: tocEntries.join("\r")
-    };
-  }
-
-  function resolveTocStyle(doc, tocStyleName) {
-    if (!tocStyleName || typeof tocStyleName !== "string") return null;
-    try {
-      var candidateToc = doc.tocStyles.itemByName(tocStyleName);
-      if (candidateToc && candidateToc.isValid) return candidateToc;
-    } catch (_eTocStyle) {}
-    throw new Error("toc-style-not-found");
-  }
-
-  function runTocUpdatePass(doc, tocStyle) {
-    if (tocStyle) doc.createTOC(tocStyle, true);
-    try {
-      if (doc.crossReferenceSources && doc.crossReferenceSources.length > 0) doc.crossReferenceSources.everyItem().update();
-    } catch (_eXref) {}
-    doc.recompose();
-  }
-
-  function resolveTocMaxIterations(rawMax) {
-    if (!rt.isSafeInt(rawMax) || rawMax < 1) return 3;
-    return Math.min(rawMax, 5);
-  }
-
   function handleUpdateTocAndFolios(params, heartbeatPath) {
-    var doc = requireSingleDocTarget(params, "missing-toc-params");
-    var maxIterations = resolveTocMaxIterations(params.maxIterations);
-    var tocStyle = resolveTocStyle(doc, params.tocStyleName);
-    if (params.tocStoryId) requireTocStory(doc, params.tocStoryId);
-    if (params.expectedEntries !== undefined && !rt.isArray(params.expectedEntries)) throw new Error("toc-invalid-targets");
-    var expectedEntries = params.expectedEntries || [];
-    var hasTargets = validateTocTargets(expectedEntries, params.tocStoryId);
-    var articleStoryIds = validateArticleStoryIds(params.articleStoryIds);
-    // Reject unmeasurable targets before any TOC or cross-reference update.
-    measureArticleStarts(doc, articleStoryIds, null);
-    var previous = null, snapshot, iterations = 0;
-    var layoutConverged = false, tocContentVerified = false, converged = false;
-
-    for (var iter = 1; iter <= maxIterations; iter++) {
-      iterations = iter;
-      rt.writeHeartbeat(heartbeatPath, "updating-toc-and-folios", { iteration: iter });
-      runTocUpdatePass(doc, tocStyle);
-      var tocStory = params.tocStoryId ? requireTocStory(doc, params.tocStoryId) : null;
-      snapshot = evaluateTocIteration(doc, tocStory, hasTargets ? expectedEntries : [], articleStoryIds);
-      layoutConverged = previous !== null && snapshot.pagesOut.length > 0 && previous.layoutSignature === snapshot.layoutSignature;
-      tocContentVerified = hasTargets && snapshot.mismatchedFolios.length === 0;
-      converged = layoutConverged && previous.contentSignature === snapshot.contentSignature &&
-        (!hasTargets || tocContentVerified) && (!tocStory || snapshot.tocEntries.length > 0);
-      if (converged) break;
-      previous = snapshot;
-    }
-
-    return {
-      ok: true,
-      operation: "update-toc-and-folios",
-      capturedAt: rt.isoNow(),
-      documentId: rt.numericId(doc.id),
-      converged: converged,
-      layoutConverged: layoutConverged,
-      tocContentVerified: tocContentVerified,
-      iterations: iterations,
-      maxIterations: maxIterations,
-      tocEntriesCount: snapshot.tocEntries.length,
-      tocEntries: snapshot.tocEntries,
-      pages: snapshot.pagesOut,
-      articleStarts: snapshot.articleStarts,
-      mismatchedFolios: snapshot.mismatchedFolios,
-      blankUnexpectedPages: snapshot.blankUnexpectedPages
+    if (typeof __FW_TOC_PATH !== "string" || !__FW_TOC_PATH) throw new Error("toc-module-unavailable");
+    var tocFile = new File(__FW_TOC_PATH);
+    if (!tocFile.exists) throw new Error("toc-module-unavailable");
+    rt.tocHost = {
+      evaluateStoryActiveVisibleCheck: evaluateStoryActiveVisibleCheck,
+      isTextFrameOnMaster: isTextFrameOnMaster,
+      requireSingleDocTarget: requireSingleDocTarget,
+      resolveNativeStoryAnchor: resolveNativeStoryAnchor
     };
+    $.evalFile(tocFile);
+    return rt.handleUpdateTocAndFolios(params, heartbeatPath);
   }
 
   function assertRevisionIndexInRange(ed, pCount) {

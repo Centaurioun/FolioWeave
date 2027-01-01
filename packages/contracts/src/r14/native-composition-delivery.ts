@@ -208,6 +208,8 @@ export const NativeCompositionReportSchema = z.object({
   ]),
   proofClassification: z.enum([
     'native-app-verified',
+    'rendered-unverified-origin',
+    'unverified-origin',
     'approximate-structural-idml',
     'source-proof-pdf',
   ]),
