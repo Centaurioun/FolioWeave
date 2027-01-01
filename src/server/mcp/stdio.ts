@@ -99,37 +99,54 @@ const PROPOSAL_GATED_READ_TOOLS = new Set([
   'inspect_proposal_effects',
 ]);
 
-function alignNextIssueStepReply(
-  reply: Awaited<ReturnType<Client['callTool']>>,
-  clientAutomatic: boolean,
-): Awaited<ReturnType<Client['callTool']>> {
-  if (reply.isError || !Array.isArray(reply.content) || reply.content.length !== 1) return reply;
+type ToolCallReply = Awaited<ReturnType<Client['callTool']>>;
+
+function parseNextIssueStepReply(reply: ToolCallReply): Record<string, unknown> | null {
+  if (reply.isError || !Array.isArray(reply.content)) return null;
+  if (reply.content.length !== 1) return null;
   const first = reply.content[0] as { type?: string; text?: string };
-  if (first?.type !== 'text' || typeof first.text !== 'string') return reply;
+  if (first?.type !== 'text' || typeof first.text !== 'string') return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(first.text) as Record<string, unknown>;
-    const features = parsed.features as Record<string, unknown> | undefined;
-    if (!features || typeof features.automaticLocal !== 'boolean' || features.automaticLocal === clientAutomatic) {
-      return reply;
-    }
-    features.automaticLocal = clientAutomatic;
-    const pending = Array.isArray(parsed.pending) ? parsed.pending as Array<{ state?: string }> : [];
-    if (pending.length > 0) {
-      const hasProject = typeof parsed.projectId === 'string';
-      if (hasProject) {
-        parsed.step = clientAutomatic ? 'reconcile-request' : 'await-editor';
-      } else {
-        const uncertain = clientAutomatic || pending.some((item) => item.state !== 'pending');
-        parsed.step = uncertain ? 'reconcile-creation' : 'await-editor';
-        const tools = uncertain ? ['get_proposal_status', 'inspect_proposal_effects'] : ['get_proposal_status'];
-        if (typeof parsed.publications === 'number' && parsed.publications > 0) tools.push('list_project_page');
-        parsed.tools = tools;
-      }
-    }
-    return { ...reply, content: [{ type: 'text', text: JSON.stringify(parsed) }] };
+    parsed = JSON.parse(first.text);
   } catch {
-    return reply;
+    return null;
   }
+  return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+}
+
+function alignPendingCreationStep(
+  parsed: Record<string, unknown>,
+  pending: Array<{ state?: string }>,
+  clientAutomatic: boolean,
+): void {
+  const uncertain = clientAutomatic || pending.some((item) => item.state !== 'pending');
+  parsed.step = uncertain ? 'reconcile-creation' : 'await-editor';
+  const tools = uncertain ? ['get_proposal_status', 'inspect_proposal_effects'] : ['get_proposal_status'];
+  if (typeof parsed.publications === 'number' && parsed.publications > 0) {
+    tools.push('list_project_page');
+  }
+  parsed.tools = tools;
+}
+
+function alignPendingIssueStep(parsed: Record<string, unknown>, clientAutomatic: boolean): void {
+  if (!Array.isArray(parsed.pending) || parsed.pending.length === 0) return;
+  if (typeof parsed.projectId === 'string') {
+    parsed.step = clientAutomatic ? 'reconcile-request' : 'await-editor';
+    return;
+  }
+  alignPendingCreationStep(parsed, parsed.pending as Array<{ state?: string }>, clientAutomatic);
+}
+
+function alignNextIssueStepReply(reply: ToolCallReply, clientAutomatic: boolean): ToolCallReply {
+  const parsed = parseNextIssueStepReply(reply);
+  if (!parsed) return reply;
+  const features = parsed.features as Record<string, unknown> | undefined;
+  if (!features || typeof features.automaticLocal !== 'boolean') return reply;
+  if (features.automaticLocal === clientAutomatic) return reply;
+  features.automaticLocal = clientAutomatic;
+  alignPendingIssueStep(parsed, clientAutomatic);
+  return { ...reply, content: [{ type: 'text', text: JSON.stringify(parsed) }] };
 }
 
 async function listAllTools(client: Client): Promise<Tool[]> {
