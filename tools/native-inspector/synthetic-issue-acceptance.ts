@@ -33,30 +33,34 @@ async function manuscript() {
     '<a:ln w="9525"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln></wps:spPr>' +
     '<wps:txbx><w:txbxContent><w:p><w:r><w:t>Kutu</w:t></w:r></w:p></w:txbxContent></wps:txbx>' +
     '<wps:bodyPr rot="0" lIns="91440" rIns="91440" tIns="45720" bIns="45720"/></wps:wsp></wp:inline></w:drawing>';
-  doc.file('word/document.xml', '<w:document xmlns:w="' + ns + '" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ' +
+  doc.file('word/document.xml', '<w:document xmlns:w="' + ns + '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" ' +
     'xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body>' +
     '<w:p><w:r><w:t>Kutu başlığı</w:t>' + box + '</w:r></w:p>' +
     '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Kalın</w:t></w:r><w:r><w:t xml:space="preserve"> ve </w:t></w:r>' +
     '<w:r><w:rPr><w:i/></w:rPr><w:t>italik</w:t><w:endnoteReference w:id="2"/></w:r></w:p>' +
-    '<w:p><w:r><w:t>Yeni</w:t><w:endnoteReference w:id="3"/><w:t xml:space="preserve">  kaynak</w:t></w:r></w:p>' +
-    '<w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r></w:p>' +
-    '<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Başlık</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Hücre</w:t></w:r></w:p>' +
+    '<w:p><w:r><w:t>Yeni</w:t><w:endnoteReference w:id="3"/><w:t xml:space="preserve">  </w:t></w:r><w:hyperlink r:id="rId3"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>kaynak</w:t></w:r></w:hyperlink></w:p>' +
+    '<w:p><w:fldSimple w:instr="DATE" w:fldLock="true"><w:r><w:t>Ocak</w:t></w:r></w:fldSimple></w:p><w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></w:p>' +
+    '<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Başlık</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Hücre</w:t></w:r></w:p>' +
     '<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>İç tablo</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
-    '<w:p><w:r><w:t>Alt satır</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>', dated);
+    '<w:p><w:r><w:t>Alt satır</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr>' +
+    '<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>Deniz</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>', dated);
   doc.file('word/footnotes.xml', '<w:footnotes xmlns:w="' + ns + '"><w:footnote w:id="2">' +
-    '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r></w:p></w:footnote></w:footnotes>', dated);
-  doc.file('word/endnotes.xml', '<w:endnotes xmlns:w="' + ns + '"><w:endnote w:id="2">' +
+    '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r><w:fldSimple w:instr="HYPERLINK &quot;https://example.org/note&quot;"><w:r><w:t>W</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>eb</w:t></w:r></w:fldSimple></w:p></w:footnote></w:footnotes>', dated);
+  doc.file('word/settings.xml','<w:settings xmlns:w="'+ns+'"><w:endnotePr><w:numStart w:val="7"/></w:endnotePr></w:settings>', dated);
+  doc.file('word/endnotes.xml', '<w:endnotes xmlns:w="' + ns + '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:endnote w:id="2">' +
     '<w:p><w:r><w:endnoteRef/><w:t>Sonnot.</w:t></w:r></w:p>' +
     '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>İkinci paragraf.</w:t></w:r></w:p></w:endnote>' +
-    '<w:endnote w:id="3"><w:p><w:r><w:endnoteRef/><w:t>Ek bilgi.</w:t></w:r></w:p></w:endnote></w:endnotes>', dated);
+    '<w:endnote w:id="3"><w:p><w:r><w:endnoteRef/></w:r><w:hyperlink r:id="rId4"><w:r><w:t>Ek bilgi.</w:t></w:r></w:hyperlink></w:p></w:endnote></w:endnotes>', dated);
   const relationships = [['_rels/.rels', 'officeDocument', 'word/document.xml'], ['word/_rels/document.xml.rels', 'footnotes', 'footnotes.xml']];
   for (const [name, kind, target] of relationships) {
     doc.file(name, '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" ' +
       'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/' + kind + '" Target="' + target + '"/></Relationships>', dated);
   }
+  doc.file('word/_rels/endnotes.xml.rels','<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/note" TargetMode="External"/></Relationships>',dated);
   const rels='word/_rels/document.xml.rels';
   doc.file(rels,(await doc.file(rels)!.async('string')).replace('</Relationships>',
-    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/></Relationships>'),dated);
+    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes" Target="endnotes.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.org/article" TargetMode="External"/></Relationships>'),dated);
   const types = '[Content_Types].xml';
   doc.file(types, (await doc.file(types)!.async('string')).replace('</Types>',
     '<Override PartName="/word/endnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml"/>' +

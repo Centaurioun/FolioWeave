@@ -127,3 +127,46 @@ Başarısız bir komutta `issue recover-native -` (`reconcile_failed_native_draf
 ### Özel dergi dosyaları gerektirmeyen kabul denemesi
 
 Depo kökünde `node --import tsx tools/native-inspector/synthetic-issue-acceptance.ts` sentetik girdileri ve yerel çalışma alanını hazırlar. `--native` seçeneği InDesign'da gerçek dizgi, yeniden açma, prova, paketleme ve yerel geri yükleme adımlarını da çalıştırır. Bu denemede InDesign'da başka belge veya iletişim kutusu açık olmamalıdır. `--multi --native` üç sentetik tasarım referansından iki yazı için şablon seçer, ayrılmış içindekiler alanını doldurur ve dört sayfalık provada içindekiler satırlarını yazı metninden ayrı denetler. İlk JSON satırındaki `root` geçici deneme klasörüdür. `acceptance.json` dosyası bu klasörde, yerel çıktılar `data/.local/artifacts/` altında bulunur. Arşiv çıkarma denetiminden sonra taşıma için asıl bağlantılar erişilemezken InDesign'da ayrıca açıp bağlantıların yeni klasörü kullandığını denetleyin.
+
+### Yerel teslim kopyasını InDesign ile doğrulama
+
+`npm run fw -- issue restore -` için güvenilir yerel teslim kaydındaki
+`path`, `sha256` ve mevcutsa `manifestSha256` değerlerine
+`"verifyNative":true` ekleyin. Otomatik yerel mod, hazır veri klasörü ve
+1.1.0 yerleşim envanteri gerekir. InDesign kapalıysa başlatmaya izin vermek
+için ayrıca `"allowLaunch":true` gönderin. Varsayılan işlem yalnızca çıkarır.
+
+`recovered.path` ayrı bir çalışma kopyasıdır. Bağlantılar bu kopyanın
+Links klasörüne yönlendirilir. InDesign kaydından sonra belge yeniden açılır,
+sayfalar, bağlantılar ve taşma denetlenir. `recovered.validationStatus`
+yalnızca bu kopyaya aittir. Uygulama veritabanı, yayın onayı ve baskı
+hazırlığı ayrı değerlendirilir. Özgün ZIP ve çıkarılmış kaynak korunur.
+
+Word aktarımında dikdörtgen birleşimler, görünür metinli HTTP(S) bağlantıları,
+çok parçalı sabit HYPERLINK alanları, açık not başlangıç numaraları, yalın OMML metni ve basit üst/alt indisler
+desteklenir. Dinamik alanlar çalıştırılmaz. Yapısal denklemler, etkin gömülü
+nesneler, özel not imleri ve not içi medya otomatik yerleştirme öncesi inceleme
+gerektirir. Kaynak korunur. İçeriği eksik taslak başarılı sayılmaz.
+
+### Karmaşık Word sayfalarını sabit içerik olarak yerleştirme
+
+Mac üzerinde LibreOffice ve Homebrew Poppler kuruluysa
+`npm run fw -- word pages -` komutuna standart girdiden
+`{"path":"/.../article.docx","sourceSha256":"...","outputDirectory":"/.../review"}`
+gönderin. Kaynak özetini içe aktarma kaydından alın. Çıktı klasörü önceden var
+olmalıdır. Her çalıştırma ayrı bir dizinde tek sayfalık PDF dosyaları ve
+`manifest.json` üretir. Kaynak DOCX'i ayrıca saklayın.
+
+Bu yol düzenlenebilir Word aktarımından ayrı bir statik seçenektir.
+Denklemler ve not görselleri LibreOffice tarafından çizilir. Excel/OLE
+için yalnızca Word'de saklı görsel kullanılır. Çalışma kitabı çalıştırılmaz
+ve güncellenmez. Önbellekteki görsel eski olabilir. Dinamik alanlar
+kaynak belge kapsamında işlenir. `sourcePagination` varsa sayfa alanları
+derginin folyosuyla karşılaştırılmalıdır. Dış bağlantılar ve desteklenmeyen
+alanlar inceleme gerektirir.
+
+Görsel karşılaştırmadan sonra onaylanan PDF'leri gelen kutusuna aktarın.
+Sayı planında her sayfayı kendi dosya özetiyle `fixedPageAssets` içine ekleyin.
+Aynı yazıyı ayrıca akan metin olarak dizmeyin. Sayfa içeriği InDesign'da
+bağlı PDF olarak değiştirilir. Metin ve görsel sayımları tek başına kayıpsız
+aktarım kanıtı oluşturmaz. Son INDD ve PDF provasını ayrıca inceleyin.
