@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -98,7 +98,7 @@ test('Durable Host Lock: ignores TMPDIR and FOLIOWEAVE_HOST_LOCK_PATH for defaul
 test('Durable Host Lock: default NativeHostLock.inspect, recovery helpers, and experiment CLI observe COORDINATED_HOST_LOCK_PATH', async () => {
   const previousTmpDir = process.env.TMPDIR;
   const previousHostLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  const tempRoot = await mkdtemp(path.join(tmpdir(), 'fw-default-lock-verify-'));
+  const tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), 'fw-default-lock-verify-'));
   const expRunId = `default-lock-conflict-${Date.now().toString(16)}`;
   const expOutputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', expRunId);
 
