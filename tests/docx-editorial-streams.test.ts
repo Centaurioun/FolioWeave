@@ -94,7 +94,8 @@ test('Word note paragraphs preserve leading, internal and trailing blank lines f
       const [body] = await projectNativeWordStructures(bytes, compiled);
       assert.deepEqual(body?.footnotes, [{ text: expected, anchorUtf16: 3 }]);
     } else {
-      await assert.rejects(projectNativeWordStructures(bytes, compiled), /REQUIRES_REVIEW/);
+      const [body] = await projectNativeWordStructures(bytes, compiled);
+      assert.deepEqual(body?.footnotes, [{ kind: 'endnote', text: expected, anchorUtf16: 3 }]);
     }
   }
 });

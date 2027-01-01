@@ -196,3 +196,19 @@ test('native selection compares measured image evidence to the planned fit and e
       /IMAGE_RIGHTS_|IMAGE_CREDIT_|IMAGE_CAPTION_/);
   }
 });
+
+test('vector links require explicit frame selection and never claim a raster measurement', async t => {
+  const {repo,input}=await syntheticIssue(t);
+  const bytes=Buffer.from('%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 72 72\n%%EOF\n');
+  const {file}=await repo.ingestBuffer(input.projectId,'figure.eps',bytes,false);
+  const source={...input.sources[0],fileId:file.fileId,sourceSha256:file.sha256};
+  const pinned={...input,sources:[source],maximumEmptyPercent:100};
+  assert.equal(imageBatch(repo,{...pinned,maximumEmptyPercent:0}).unmatched,1);
+  assert.equal(imageBatch(repo,{...pinned,sources:[{...source,frameRef:undefined}]}).unmatched,1);
+  const batch=imageBatch(repo,pinned);
+  assert.equal(batch.unmatched,0);
+  assert.equal(batch.rows[0].match?.requiresNativeFit,true);
+  assert.equal(batch.rows[0].match?.ppi,null);
+  assert.equal(batch.rows[0].match?.empty,null);
+  assert.ok(batch.draft);
+});

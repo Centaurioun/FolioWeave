@@ -144,3 +144,22 @@ test('Word JSX keeps a leading soft break distinct from the preceding text-box p
   text.glyphs[3].fontStyle = 'Regular';
   assert.throws(() => host.reopen(source), /native-word-emphasis-mismatch/);
 });
+
+test('Word JSX verifies header rows after reopening without adding body rows',()=>{
+  const host=wordHost(true);
+  const story=[{kind:'paragraph',text:'Intro'},{kind:'table',headerRows:1,rows:[['Label'],['Body']]}];
+  host.compose(story);
+  assert.equal(host.tables[0].data.length,2);
+  assert.equal(host.reopen(story).verified,1);
+  host.tables[0].headerRowCount=0;
+  assert.throws(()=>host.reopen(story),/native-reopened-header-mismatch/);
+});
+
+test('nested cell anchors must be ordered UTF-16 boundaries before the first native write', () => {
+  const host = wordHost();
+  const child = (anchorUtf16: number) => ({ row: 0, column: 0, anchorUtf16, table: { kind: 'table', rows: [['inside']] } });
+  for (const nested of [[child(2)], [child(3), child(1)], [child(3), child(3)], [{ ...child(1), row: 1 }]]) {
+    assert.throws(() => host.compose([{ text: 'new' }, { kind: 'table', rows: [['A😀B']], nested }]), /native-nested-anchor/);
+    assert.equal(host.story.contents, 'initial');
+  }
+});
