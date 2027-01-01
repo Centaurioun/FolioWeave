@@ -29,6 +29,7 @@ type Glyph = ReturnType<typeof glyph>;
 function characterView(glyphs: Glyph[]) {
   return {
     get length() { return glyphs.length; },
+    item(index: number) { return glyphs[index]; },
     itemByRange(start: number, end: number) {
       if (start < 0 || end >= glyphs.length) throw new Error('range out of bounds');
       if (start > end) throw new Error('inverted range');
@@ -65,7 +66,7 @@ function collection<T>(values: T[]) {
 function createTable(rows: number, columns: number, split: (text: string) => string[], storyOffset: { index: number }) {
   const data = Array.from({ length: rows }, () => Array.from({ length: columns }, () => textRange(split)));
   return {
-    storyOffset, data, columns: { length: columns },
+    storyOffset, data, headerRowCount: 0, columns: { length: columns },
     rows: collection(data.map(row => ({
       cells: collection(row.map(text => ({
         texts: collection([text]), set contents(value: string) { text.contents = value; },
@@ -109,8 +110,9 @@ export function wordHost(byScalar = true) {
         boxes.push(frame);
         return frame;
       } },
-      tables: { add(options: { bodyRowCount: number; columnCount: number }) {
-        const table = createTable(options.bodyRowCount, options.columnCount, split, insertMarker(index, '\u0016'));
+      tables: { add(options: { bodyRowCount: number; headerRowCount: number; columnCount: number }) {
+        const table = createTable(options.bodyRowCount + options.headerRowCount, options.columnCount, split, insertMarker(index, '\u0016'));
+        table.headerRowCount = options.headerRowCount;
         tables.push(table);
         return table;
       } },

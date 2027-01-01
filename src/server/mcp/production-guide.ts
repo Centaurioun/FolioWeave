@@ -13,7 +13,7 @@ const stages: Record<string, readonly string[]> = {
     'inspect_inbox_manuscript', 'propose_inbox_import', 'get_proposal_status',
   ],
   references: [
-    'review_inbox_references', 'inspect_design_recurrence', 'compare_layout_references',
+    'review_inbox_references', 'prepare_inbox_template', 'inspect_design_recurrence', 'compare_layout_references',
     'get_publication_design', 'inspect_publication_profile', 'export_publication_profile', 'import_publication_profile',
     'recommend_issue_template', 'rank_issue_templates', 'preview_issue_style_history',
   ],
@@ -24,7 +24,7 @@ const stages: Record<string, readonly string[]> = {
   production: [
     'list_issue_runs', 'run_controlled_issue', 'review_issue_run', 'inspect_issue_run',
     'inspect_native_stages', 'resume_issue_run', 'advance_issue_run', 'advance_native_stage',
-    'inspect_native_draft', 'package_native_draft',
+    'inspect_issue_checkpoint', 'inspect_native_draft', 'package_native_draft',
   ],
   exceptions: [
     'preview_issue_adjustment', 'adjust_issue_run', 'preview_ordered_bindings',
@@ -36,7 +36,7 @@ const stages: Record<string, readonly string[]> = {
     'inspect_proposal_effects', 'get_proposal_status', 'reconcile_failed_native_draft',
   ],
   revision: [
-    'preview_revision_impact', 'preview_retouch_revision', 'propose_issue_revision',
+    'preview_revision_impact', 'preview_retouch_revision', 'export_retouch_copy', 'propose_issue_revision',
     'preview_revision_reuse', 'propose_revision_reuse', 'reconcile_issue_text',
     'inspect_three_way_revision',
   ],
@@ -57,7 +57,7 @@ const rules = [
 ];
 
 const NATIVE_ACTIONS = new Set([
-  'advance_native_stage', 'inspect_native_draft', 'package_native_draft', 'reconcile_failed_native_draft',
+  'advance_native_stage', 'inspect_issue_checkpoint', 'inspect_native_draft', 'package_native_draft', 'reconcile_failed_native_draft',
 ]);
 
 function buildWorkflowLines(settings: Settings, automatic: boolean, native: boolean): string[] {
@@ -83,7 +83,11 @@ function buildWorkflowLines(settings: Settings, automatic: boolean, native: bool
     workflow.push('Read-only session. Use prepare_issue and inspect_native_stages. Do not submit proposals or report changes.');
   }
   workflow.push('Inspect intermediate artifacts with inspect_native_stages, get_issue_content_ledger, inspect_native_image_qc, inspect_native_toc_and_folios, and inspect_three_way_revision.');
+  if (native && settings.inbox) {
+    workflow.push('Use prepare_inbox_template to inspect a source, convert INDD, then mark ordered article and contents slots in a new IDML. Retain only reviewed fixed material. Use export_retouch_copy after preview_retouch_revision for structural changes.');
+  }
   if (native) {
+    workflow.push('After interruption use inspect_issue_checkpoint. Never replay an uncertain command. Recheck drafts before reuse.');
     workflow.push(
       'Only use allowLaunch: true with permission to launch InDesign. Pin the current PDF hash from inspect_native_stages with inspect_native_draft. Use package_native_draft with both verified hashes. Keep the archive local.',
     );

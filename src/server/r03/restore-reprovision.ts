@@ -74,7 +74,7 @@ function parseRestoreStateMarker(bytes: Buffer): z.infer<typeof RestoreStateMark
   }
 }
 
-async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
+export async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
   const markerPath = join(dataRoot, APPLICATION_RESTORE_STATE);
   let bytes: Buffer;
   try {
@@ -154,7 +154,9 @@ async function ensureAndVerifyFreshAuthority(params: {
   }
   const inspection = inspectVerifiedAuthority(resolved);
   if (inspection.totalStateRows > 0) {
-    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority database must be empty before removing restore marker');
+    throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority database must be empty before removing restore marker', {
+      cause: new Error('RESTORED_AUTHORITY_NOT_FRESH'),
+    });
   }
   if (params.priorAuthorityGeneration && inspection.generation === params.priorAuthorityGeneration) {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority generation matches pre-restore authority');
