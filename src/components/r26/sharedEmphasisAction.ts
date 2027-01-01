@@ -36,6 +36,18 @@ function matchesArticle(contract: CompiledManuscriptCompositionContract | null, 
     contract.docxFileId === article.sourceFileId && contract.docxSha256 === article.sourceSha256;
 }
 
+function protectRoleOverrides(
+  { groups, mapping, requirements }: NonNullable<ReturnType<typeof readArticleEmphasis>>,
+  protectedKeys: Set<BlockDirectEmphasisKey>,
+) {
+  for (const group of groups) {
+    if (!getMappingForStyleGroup(mapping, group)?.characterStyleId) continue;
+    for (const key of requirements.directKeysByStyleGroup[group.groupKey] ?? group.distinctEmphasisKeys) {
+      protectedKeys.add(key);
+    }
+  }
+}
+
 /** A shared default takes precedence over a role fallback in the compiled manuscript. */
 function collectSharedEmphasisGuards(input: SharedEmphasisInputs) {
   const selected = new Set(input.selectedArticleIds);
@@ -46,14 +58,9 @@ function collectSharedEmphasisGuards(input: SharedEmphasisInputs) {
     const item = readArticleEmphasis(input, article, selected);
     if (item === null) return null;
     if (!item) continue;
-    const { id, mapping, requirements, groups } = item;
+    const { id, requirements } = item;
     if (id === input.currentArticleId && selected.has(id)) current = requirements;
-    for (const group of groups) {
-      if (!getMappingForStyleGroup(mapping, group)?.characterStyleId) continue;
-      for (const key of requirements.directKeysByStyleGroup[group.groupKey] ?? group.distinctEmphasisKeys) {
-        protectedKeys.add(key);
-      }
-    }
+    protectRoleOverrides(item, protectedKeys);
     for (const key of requirements.combinedRunKeys) combined.add(key);
   }
   return current && { current, protectedKeys, combined };

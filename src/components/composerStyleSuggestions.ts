@@ -75,11 +75,19 @@ export function suggestEmphasisStyleMappings(input: {
     addExactStyleSuggestion(suggestion, candidates, { kind: 'direct', key }, EXACT_DIRECT_STYLE_NAMES[key]);
   }
 
+  suggestNamedStyles(input, candidates, suggestion);
+  return suggestion;
+}
+
+function suggestNamedStyles(
+  input: Parameters<typeof suggestEmphasisStyleMappings>[0],
+  candidates: ReturnType<typeof styleCandidates>,
+  suggestion: EmphasisStyleSuggestion,
+) {
   for (const sourceName of input.requirements.characterStyles) {
     if (input.existing.characterStyles[sourceName] || input.requirements.combinedRunKeys?.has(`character:${sourceName}`)) continue;
     const target = normalizeSuggestionName(sourceName);
     if (!target) continue;
     addExactStyleSuggestion(suggestion, candidates, { kind: 'character', key: sourceName }, new Set([target]));
   }
-  return suggestion;
 }
