@@ -18,7 +18,7 @@ import type {
 } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import type { ApprovalClaimJournal } from './approval-claim-journal.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
-import type { NativeJobStore } from './native-job-store.ts';
+import { reloadNativeJobStore, type NativeJobStore } from './native-job-store.ts';
 
 export type DurableAdmissionErrorCode =
   | 'ERR_DURABLE_CLAIM_NOT_FOUND'
@@ -347,7 +347,7 @@ export function createDurableAdmissionClaimVerifier(
         'native job store is poisoned and requires reconciliation',
       );
     }
-    await jobStore.reload();
+    await reloadNativeJobStore(jobStore, 'fail-closed');
     const job = await jobStore.get(binding.jobId);
     if (!job) {
       throw new DurableAdmissionVerificationError(
@@ -380,6 +380,22 @@ export function createDurableAdmissionClaimVerifier(
   };
 }
 
+async function transitionWithPostAppendConfirmation(
+  jobStore: NativeJobStore,
+  jobId: string,
+  targetState: 'succeeded' | 'failed' | 'unknown-outcome',
+  details?: { failureCode?: string },
+): Promise<void> {
+  try {
+    await jobStore.transition(jobId, targetState, details);
+  } catch (error) {
+    await reloadNativeJobStore(jobStore, 'reconcile');
+    const committed = await jobStore.get(jobId);
+    if (committed !== null && committed.state === targetState) return;
+    throw error;
+  }
+}
+
 /**
  * Creates durable `NativeJobLifecycleHooks` backed by `NativeJobStore`.
  * Transitions:
@@ -391,7 +407,7 @@ export function createDurableAdmissionClaimVerifier(
 export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): NativeJobLifecycleHooks {
   return {
     async onBeforeDispatch({ jobId, hostLockId }): Promise<NativeJobDispatchTransitionReceipt> {
-      await jobStore.reload();
+      await reloadNativeJobStore(jobStore, 'fail-closed');
       const job = await jobStore.get(jobId);
       if (!job || job.state !== 'queued') {
         throw new DurableAdmissionVerificationError(
@@ -425,24 +441,24 @@ export function createDurableJobLifecycleHooks(jobStore: NativeJobStore): Native
       };
     },
     async onSucceeded({ jobId }) {
-      await jobStore.reloadAndReconcile();
+      await reloadNativeJobStore(jobStore, 'reconcile');
       const job = await jobStore.get(jobId);
       if (job && job.state === 'running') {
-        await jobStore.transition(jobId, 'succeeded');
+        await transitionWithPostAppendConfirmation(jobStore, jobId, 'succeeded');
       }
     },
     async onFailed({ jobId, stage }) {
-      await jobStore.reloadAndReconcile();
+      await reloadNativeJobStore(jobStore, 'reconcile');
       const job = await jobStore.get(jobId);
       if (job && (job.state === 'queued' || (job.state === 'running' && stage === 'dispatch-preflight'))) {
-        await jobStore.transition(jobId, 'failed', { failureCode: stage });
+        await transitionWithPostAppendConfirmation(jobStore, jobId, 'failed', { failureCode: stage });
       }
     },
     async onUnknownOutcome({ jobId, stage }) {
-      await jobStore.reloadAndReconcile();
+      await reloadNativeJobStore(jobStore, 'reconcile');
       const job = await jobStore.get(jobId);
       if (job && (job.state === 'running' || (job.state === 'queued' && stage === 'host-preflight'))) {
-        await jobStore.transition(jobId, 'unknown-outcome', { failureCode: stage });
+        await transitionWithPostAppendConfirmation(jobStore, jobId, 'unknown-outcome', { failureCode: stage });
       }
     },
   };
