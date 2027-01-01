@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { acquireLocalDataLease, LocalDataLeaseConflictError, type LocalDataLease } from './local-backup.ts';
+import { assertNotRestoreQuarantined, isRestoreQuarantineError } from './restore-quarantine.ts';
 
 type LeaseState = 'active' | 'draining' | 'released' | 'invalidated';
 
@@ -94,9 +95,11 @@ export async function acquireProjectWriterLease(
   options: { createRoot?: boolean; adjustRootPermissions?: boolean } = {},
 ): Promise<ProjectWriterLease> {
   if (!path.isAbsolute(appDataRoot)) throw new Error('PROJECT_WRITER_DATA_ROOT_MUST_BE_ABSOLUTE');
+  assertNotRestoreQuarantined(appDataRoot);
   const lease = await acquireLocalDataLease(appDataRoot, options);
   try {
     const canonicalRoot = realpathSync(path.resolve(appDataRoot));
+    assertNotRestoreQuarantined(canonicalRoot);
     const lock = lstatSync(lease.lockPath);
     if (!lock.isFile() || lock.isSymbolicLink()) throw new Error('PROJECT_WRITER_LOCK_IDENTITY_INVALID');
 
@@ -261,6 +264,7 @@ export async function tryAcquireProjectWriterLease(
     const lease = await acquireProjectWriterLease(appDataRoot, options);
     return { acquired: true, lease };
   } catch (error) {
+    if (isRestoreQuarantineError(error)) throw error;
     const message = error instanceof Error ? error.message : String(error);
     const isHeld = error instanceof LocalDataLeaseConflictError || /active|held|lease/i.test(message);
     return {

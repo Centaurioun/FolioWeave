@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFil
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { resolveStartupRestoreQuarantine } from '../r01/server-startup-helpers.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import {
@@ -283,22 +284,19 @@ test('createAppServer enforces strict restore quarantine on read-write startup a
     else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY_FILE = prevKeyFileEnv;
   });
 
-  // 1. Read-write startup fails closed with RESTORE_REPROVISION_REQUIRED even with external authority + HMAC key
-  const rwRepo = await createLeasedTestProjectRepository(restoredRoot);
-  try {
-    await assert.rejects(
-      createAppServer({
-        dataRoot: restoredRoot,
-        projectRepository: rwRepo,
-        executionAuthorityRoot: externalAuthorityRoot,
-        approvalHmacKey: 'b'.repeat(64),
-        automaticLocal: true,
-      }),
-      /RESTORE_REPROVISION_REQUIRED/,
-    );
-  } finally {
-    await releaseLeasedTestProjectRepository(rwRepo);
-  }
+  // 1. Read-write lease acquisition and startup quarantine resolution both fail closed with RESTORE_REPROVISION_REQUIRED
+  await assert.rejects(
+    createLeasedTestProjectRepository(restoredRoot),
+    /RESTORE_REPROVISION_REQUIRED/,
+  );
+  assert.throws(
+    () => resolveStartupRestoreQuarantine({
+      dataRoot: restoredRoot,
+      readOnly: false,
+      explicitExecutionAuthorityRoot: externalAuthorityRoot,
+    }),
+    /RESTORE_REPROVISION_REQUIRED/,
+  );
 
   // Must NOT have created approval-records-restored-*.json
   const entriesAfterFailedRw = await readdir(restoredRoot);

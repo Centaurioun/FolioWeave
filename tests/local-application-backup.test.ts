@@ -7,7 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { RestorePostPublishSyncError, acquireLocalDataLease, createApplicationBackup as createApplicationBackupWithoutProjectLease, restoreApplicationBackup } from '../src/server/local-backup.ts';
 import { STREAM_CHUNK_BYTES, verifyAndNormalizeApplicationPayload, verifyProjectStore, type RepositoryDryRunResult } from '../src/server/backup-verifier.ts';
-import type { ProjectRepository } from '../src/server/repository.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
@@ -184,7 +184,7 @@ test('application backup includes durable content and restores uncertain jobs on
   assert.deepEqual(await restoredArtifacts.read(source.artifactId), Buffer.from('synthetic source'));
   assert.deepEqual(await restoredArtifacts.read(derivative.artifactId), Buffer.from('synthetic derivative'));
   assert.equal((await restoredArtifacts.get(derivative.artifactId))?.materializations, undefined);
-  const restoredRepository = await createLeasedTestProjectRepository(target);
+  const restoredRepository = new ProjectRepository(path.join(target, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await restoredRepository.ensureInitialized();
   assert.deepEqual(restoredRepository.getFileBuffer(sourceFile.file.fileId), docx);
   const restoredPlan = restoredRepository.getIssuePlan(issuePlan.planId)!;
@@ -1292,7 +1292,7 @@ test('application backup and restore support unsupported INDD, rejected uploads,
   });
   assert.equal(dryRunEvents.length, 1);
   assert.equal(dryRunEvents[0]!.executed, true);
-  const restoredRepo = await createLeasedTestProjectRepository(restored);
+  const restoredRepo = new ProjectRepository(path.join(restored, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await restoredRepo.ensureInitialized();
   const snapshot = restoredRepo.getWorkspaceSnapshot(project.projectId)!;
   assert.equal(snapshot.files.find((f) => f.fileId === inddIngest.file.fileId)?.status, 'unsupported');
@@ -1303,7 +1303,6 @@ test('application backup and restore support unsupported INDD, rejected uploads,
     await readFile(path.join(restored, 'projects-v1', 'source-bytes', `${rejectedDocx.fileId}.blob`)),
     malformedDocxBytes,
   );
-  await releaseLeasedTestProjectRepository(restoredRepo);
 
   // Restore above maxDryRunBlobBytes skips dry-run without failing.
   const skippedEvents: RepositoryDryRunResult[] = [];
@@ -1499,10 +1498,9 @@ test('application restore succeeds when all workspace files are blobless unsuppo
   const restoreResult = await restoreApplicationBackup(bundle, restored);
   assert.equal(restoreResult.projectStoreVerification?.repositoryDryRun.executed, true);
   assert.ok((await lstat(path.join(restored, 'projects-v1', 'source-bytes'))).isDirectory());
-  const reopened = await createLeasedTestProjectRepository(restored);
+  const reopened = new ProjectRepository(path.join(restored, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(unsupported.file.fileId)?.status, 'unsupported');
-  await releaseLeasedTestProjectRepository(reopened);
 });
 
 test('restored approval marker accepts enriched fingerprints and rejects malformed optional fields', async (t) => {
