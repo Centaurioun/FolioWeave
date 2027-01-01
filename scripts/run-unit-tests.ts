@@ -66,6 +66,130 @@ export function discoverUnitTestFiles(repositoryRoot: string): string[] {
   return candidates;
 }
 
+export interface UnitTestShard {
+  index: number;
+  total: number;
+}
+
+export interface UnitTestRunnerOptions {
+  shard?: UnitTestShard;
+  concurrency: number;
+}
+
+export function validateShard(shard: UnitTestShard): UnitTestShard {
+  if (!Number.isSafeInteger(shard.total) || shard.total < 1) {
+    throw new Error(`Invalid shard total "${shard.total}": expected a positive integer >= 1.`);
+  }
+  if (!Number.isSafeInteger(shard.index) || shard.index < 1 || shard.index > shard.total) {
+    throw new Error(
+      `Invalid shard index "${shard.index}" for total ${shard.total}: expected an integer between 1 and ${shard.total}.`,
+    );
+  }
+  return shard;
+}
+
+export function parseShardSpec(raw: string): UnitTestShard {
+  const match = /^(\d+)\/(\d+)$/.exec(raw);
+  if (!match) {
+    throw new Error(`Invalid shard specification "${raw}": expected "<index>/<total>" with positive integers (e.g. "1/4").`);
+  }
+  const index = Number.parseInt(match[1], 10);
+  const total = Number.parseInt(match[2], 10);
+  return validateShard({ index, total });
+}
+
+export function parseConcurrency(raw: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid concurrency "${raw}": expected a positive integer >= 1.`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`Invalid concurrency "${raw}": expected a positive integer >= 1.`);
+  }
+  return value;
+}
+
+export function parseRunnerOptions(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): UnitTestRunnerOptions {
+  let shardRaw: string | undefined;
+  let concurrencyRaw: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--') {
+      continue;
+    }
+    if (arg === '--shard') {
+      if (shardRaw !== undefined) {
+        throw new Error('Duplicate --shard argument is not allowed.');
+      }
+      const next = argv[i + 1];
+      if (next === undefined) {
+        throw new Error('Missing value for --shard: expected "<index>/<total>".');
+      }
+      shardRaw = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--shard=')) {
+      if (shardRaw !== undefined) {
+        throw new Error('Duplicate --shard argument is not allowed.');
+      }
+      shardRaw = arg.slice('--shard='.length);
+      continue;
+    }
+    if (arg === '--concurrency') {
+      if (concurrencyRaw !== undefined) {
+        throw new Error('Duplicate --concurrency argument is not allowed.');
+      }
+      const next = argv[i + 1];
+      if (next === undefined) {
+        throw new Error('Missing value for --concurrency: expected a positive integer.');
+      }
+      concurrencyRaw = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--concurrency=')) {
+      if (concurrencyRaw !== undefined) {
+        throw new Error('Duplicate --concurrency argument is not allowed.');
+      }
+      concurrencyRaw = arg.slice('--concurrency='.length);
+      continue;
+    }
+    throw new Error(`Unknown unit test runner argument: "${arg}". Supported flags: --shard=<index>/<total>, --concurrency=<n>.`);
+  }
+
+  const effectiveShardRaw = shardRaw !== undefined
+    ? shardRaw
+    : (env.UNIT_TEST_SHARD !== undefined && env.UNIT_TEST_SHARD !== '' ? env.UNIT_TEST_SHARD : undefined);
+  const effectiveConcurrencyRaw = concurrencyRaw !== undefined
+    ? concurrencyRaw
+    : (env.UNIT_TEST_CONCURRENCY !== undefined && env.UNIT_TEST_CONCURRENCY !== '' ? env.UNIT_TEST_CONCURRENCY : undefined);
+
+  return {
+    shard: effectiveShardRaw !== undefined ? parseShardSpec(effectiveShardRaw) : undefined,
+    concurrency: effectiveConcurrencyRaw !== undefined ? parseConcurrency(effectiveConcurrencyRaw) : 1,
+  };
+}
+
+export function selectShardFiles(testFiles: string[], shard?: UnitTestShard): string[] {
+  if (!shard) {
+    return [...testFiles];
+  }
+  const validated = validateShard(shard);
+  return testFiles.filter((_, fileIndex) => fileIndex % validated.total === validated.index - 1);
+}
+
+export function getProcessIsolationFlag(nodeVersion: string = process.versions.node): string {
+  const major = Number.parseInt(nodeVersion.split('.')[0] ?? '22', 10);
+  return Number.isFinite(major) && major >= 23
+    ? '--test-isolation=process'
+    : '--experimental-test-isolation=process';
+}
+
 export function runTestProcess(command: string, args: string[], cwd: string): number {
   const result = spawnSync(command, args, { cwd, stdio: 'inherit' });
   return result.status ?? 1;
@@ -74,18 +198,46 @@ export function runTestProcess(command: string, args: string[], cwd: string): nu
 export function runDiscoveredTests(
   repositoryRoot: string,
   launch = runTestProcess,
+  options: Partial<UnitTestRunnerOptions> = {},
 ): number {
+  const shard = options.shard !== undefined ? validateShard(options.shard) : undefined;
+  const concurrency = options.concurrency ?? 1;
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new Error(`Invalid concurrency "${concurrency}": expected a positive integer >= 1.`);
+  }
+
   const testFiles = discoverUnitTestFiles(repositoryRoot);
   if (testFiles.length === 0) {
     console.error('No unit test files were discovered.');
     return 1;
   }
-  return launch(process.execPath, ['--import', 'tsx', '--test', ...testFiles], repositoryRoot);
+
+  const selectedFiles = selectShardFiles(testFiles, shard);
+  if (selectedFiles.length === 0) {
+    console.log(
+      `Shard ${shard!.index}/${shard!.total} has 0 assigned unit test files out of ${testFiles.length} discovered; skipping execution.`,
+    );
+    return 0;
+  }
+
+  return launch(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      getProcessIsolationFlag(),
+      `--test-concurrency=${concurrency}`,
+      '--test',
+      ...selectedFiles,
+    ],
+    repositoryRoot,
+  );
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === runnerPath) {
   try {
-    process.exitCode = runDiscoveredTests(root);
+    const options = parseRunnerOptions(process.argv.slice(2), process.env);
+    process.exitCode = runDiscoveredTests(root, runTestProcess, options);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
