@@ -161,3 +161,12 @@ test('native template excludes only verified Word PAGE caches and holds authored
   await assert.rejects(projectSource(body, extras, false), /REQUIRES_REVIEW/);
   await assert.rejects(projectSource(body, { ...extras, 'word/footer1.xml': footer.replace('5', 'Künye') }), /REQUIRES_REVIEW/);
 });
+
+test('Word repeating header rows retain their cell order and require a body',async()=>{
+  const head='<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>'+paragraph('Başlık')+'</w:tc></w:tr>';
+  const row='<w:tr><w:tc>'+paragraph('Metin')+'</w:tc></w:tr>';
+  const [table]=await projectSource('<w:tbl>'+head+row+'</w:tbl>');
+  assert.equal(table.headerRows,1);
+  assert.deepEqual(table.rows,[['Başlık'],['Metin']]);
+  await assert.rejects(projectSource('<w:tbl>'+row+head+'</w:tbl>'),/REQUIRES_REVIEW/);
+});

@@ -15,3 +15,7 @@ description: Extract, compare, and apply general-purpose magazine Design DNA con
 8. Before binding, verify active visible story targets (`Self="uc29"` guard), `inspect_template_remainders`, `inspect_layout_dependencies`, and signature-vs-byline duplication without silently deleting content.
 
 Report coverage, tie/exclusion diagnostics, and unresolved editorial choices concisely. Structural profile matching never substitutes for native InDesign fit or print readiness (`publicationApproved: false`).
+
+## Preparing a prior issue
+
+Use `prepare_inbox_template` (`folioweave inbox template -`) when advertised. Inspect the exact inbox snapshot and reference. For INDD, use convert with the inspected expectedSha256, then inspect the separate IDML using the returned snapshot and reference. Page through stories in groups of 32. Bind the template request to the IDML hash and list ordered article IDs, one optional dedicated contents ID and every intentionally retained ID. Contents candidates are hints. Resolve ambiguity before treatment as fixed material. Never retain an old article as a workaround for unsupported objects. Check remaining text and links in the new derivative before use.
