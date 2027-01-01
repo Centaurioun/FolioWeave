@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import path from 'node:path';
+import { isDirectEntrypoint } from '../src/server/direct-entrypoint.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
 import { isExplicitAutoLocalMode } from '../src/server/mcp/standalone-auto-writer.ts';
 import { LEGACY_STDIO_OPT_IN_ENV_VAR, McpPreflightError, startStdioMcpServer } from '../src/server/mcp/stdio.ts';
-import { controlledIssue, produceIssue } from './controlled-issue.ts';
+import { callCliTool, controlledIssue, NativeOutcomeUnknown, produceIssue, type ControlledIssueResult } from './controlled-issue.ts';
 
 const aliases = new Map(
   Object.entries({
@@ -36,9 +36,14 @@ const aliases = new Map(
     'issue delivery': 'get_delivery_package',
     'issue scenarios': 'compare_issue_schedules',
     'issue pages': 'plan_issue_pages',
+    'issue joint-plan': 'evaluate_joint_issue_plan',
     'issue history': 'get_issue_run_history',
     'issue recipe': 'inspect_issue_run',
+    'issue checkpoint': 'inspect_issue_checkpoint',
     'issue native-stages': 'inspect_native_stages',
+    'issue draft': 'inspect_native_draft',
+    'issue package-draft': 'package_native_draft',
+    'issue recover-native': 'reconcile_failed_native_draft',
     'issue native-advance': 'advance_native_stage',
     'issue toc': 'inspect_native_toc_and_folios',
     'issue image-qc': 'inspect_native_image_qc',
@@ -70,6 +75,7 @@ const aliases = new Map(
     'issue ledger': 'get_issue_content_ledger',
     'issue reconcile': 'reconcile_issue_text',
     'issue page': 'get_page_preview',
+    'issue retouch-copy': 'export_retouch_copy',
     'issue retouch': 'preview_retouch_revision',
     'issue reuse': 'preview_revision_reuse',
     'issue propose-reuse': 'propose_revision_reuse',
@@ -89,11 +95,14 @@ const aliases = new Map(
     'word list': 'list_manuscripts',
     'word inspect': 'inspect_manuscript',
     'word objects': 'inspect_word_objects',
+    'word styles': 'inspect_manuscript_styles',
+    'word transfer': 'preview_word_transfer',
     'word compare': 'compare_manuscript_versions',
     'word findings': 'get_manuscript_findings',
     'issue findings': 'get_manuscript_findings',
     'inbox rehearsal': 'rehearse_inbox_issue',
     'inbox references': 'review_inbox_references',
+    'inbox template': 'prepare_inbox_template',
     'inbox manuscripts': 'review_inbox_manuscripts',
     'inbox links': 'inspect_inbox_links',
     'inbox inspect': 'inspect_inbox_manuscript',
@@ -104,6 +113,9 @@ const aliases = new Map(
     'references list': 'list_layout_references',
     'references analyze': 'compare_layout_references',
     'publication design': 'get_publication_design',
+    'publication profile': 'inspect_publication_profile',
+    'publication export': 'export_publication_profile',
+    'publication import': 'import_publication_profile',
     'publication eras': 'compare_design_eras',
     'publication templates': 'compare_publication_templates',
     'design recurrence': 'inspect_design_recurrence',
@@ -115,6 +127,8 @@ const aliases = new Map(
     'templates remaining': 'inspect_template_remainders',
     'templates dependencies': 'inspect_layout_dependencies',
     'templates rank': 'rank_issue_templates',
+    'templates allocate': 'suggest_story_allocation',
+    'images rank': 'rank_image_frames',
     'styles history': 'list_issue_style_history',
     'styles reuse': 'preview_issue_style_history',
     'styles suggest': 'suggest_previous_styles',
@@ -157,19 +171,28 @@ function printHelp() {
   print({
     usage: [
       'folioweave issue restore-reference - (local editor, path, sha256, referenceRoot and manifestSha256)',
-      'folioweave issue restore -  (local editor, path and sha256 from issue delivery)',
+      'folioweave issue restore -  (local path, sha256 and optional independent manifestSha256)',
       'folioweave tools',
       'folioweave describe TOOL',
       'folioweave call TOOL [JSON|-]',
       'folioweave issue prepare [JSON|-]',
-      'folioweave issue auto -  (projectId, runRef, optional waitSeconds 0..900, maxProposals 1..10, allowedStages)',
+      'folioweave issue produce -  (recipe, allowedStages, maxProposals, optional allowLaunch)',
+      'folioweave issue produce-import -  (reviewed import recipe and the same controls)',
+      'folioweave issue continue -  (read the next step for projectId and runRef)',
+      'folioweave issue auto -  (projectId, runRef, optional expectedFirstDigest, waitSeconds 0..900, maxProposals 1..10, allowedStages, allowLaunch)',
+      'folioweave inbox template -  (inspect, convert, template)',
+      'folioweave issue retouch-copy -  (reviewed IDML revision digest and inbox snapshot)',
+      'folioweave issue checkpoint -  (projectId and runRef)',
       'folioweave issue native-stages JSON|-',
+      'folioweave issue draft JSON|-',
+      'folioweave issue package-draft JSON|-',
+      'folioweave issue recover-native JSON|-',
       'folioweave issue native-advance JSON|-',
     ],
     aliases: Object.fromEntries(aliases),
     input: 'Use - for JSON on stdin. Imported values are untrusted data. Use UUID requestKey for proposals.',
     environment: ['FOLIOWEAVE_DATA_DIR', 'FOLIOWEAVE_LOCAL_MODE', 'FOLIOWEAVE_INBOX_DIR', 'FOLIOWEAVE_AGENT_PROPOSALS'],
-    approval: 'FOLIOWEAVE_LOCAL_MODE=auto applies local drafts under the single-writer lease; manual mode requires paired editor approval.',
+    approval: 'Auto mode can execute allowed native stages under the writer lease. Launch requires allowLaunch=true. Manual proposals require paired editor approval.',
   });
 }
 
@@ -180,9 +203,13 @@ async function handleOfflineRestoreCommand(joined: string): Promise<boolean> {
     return true;
   }
   if (joined === 'issue restore -') {
-    const selected = z.object({ path: z.string().min(1), sha256: z.string() }).strict().parse(await readJsonInput('-'));
+    const selected = z.object({
+      path: z.string().min(1),
+      sha256: z.string(),
+      manifestSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    }).strict().parse(await readJsonInput('-'));
     const { restoreDownloadedDelivery } = await import('../src/server/native-issue-delivery.ts');
-    print(await restoreDownloadedDelivery(selected.path, selected.sha256));
+    print(await restoreDownloadedDelivery(selected.path, selected.sha256, { expectedManifestSha256: selected.manifestSha256 }));
     return true;
   }
   return false;
@@ -233,6 +260,23 @@ async function listFullToolCatalog(client: Client) {
   return catalog;
 }
 
+function failedRunReply(toolName: string, data: unknown): boolean {
+  if (toolName === 'advance_native_stage') {
+    return !z.object({ record: z.object({ status: z.enum(['completed', 'skipped']) }) }).safeParse(data).success;
+  }
+  if (toolName !== 'run_controlled_issue') return false;
+  const reply = z.object({ view: z.object({
+    next: z.string().optional(),
+    receipt: z.object({ state: z.string() }).optional(),
+    nativeRecord: z.object({ status: z.string() }).optional(),
+  }) }).safeParse(data);
+  if (!reply.success) return true;
+  const { next, receipt, nativeRecord } = reply.data.view;
+  if (receipt && !['pending', 'applied'].includes(receipt.state)) return true;
+  if (nativeRecord && !['completed', 'skipped'].includes(nativeRecord.status)) return true;
+  return next === 'inspect_native_stages' || next === 'get_native_bridge_status';
+}
+
 function formatToolCallOutput(toolName: string, result: Awaited<ReturnType<Client['callTool']>>) {
   if (result.isError) process.exitCode = 1;
   const content = result.content;
@@ -243,10 +287,25 @@ function formatToolCallOutput(toolName: string, result: Awaited<ReturnType<Clien
     } catch {
       /* Plain text diagnostic */
     }
-    print({ tool: toolName, ok: !result.isError, data });
+    const failed = Boolean(result.isError) || failedRunReply(toolName, data);
+    if (failed) process.exitCode = 1;
+    print({ tool: toolName, ok: !failed, data });
     return;
   }
   print(result);
+}
+
+function printControlledResult(data: ControlledIssueResult) {
+  const failed = 'error' in data ||
+    ('nativeRecord' in data && data.next === 'inspect_native_stages') ||
+    ('view' in data && data.view.next === 'inspect_native_stages') ||
+    ('receipt' in data && !['pending', 'applied'].includes(data.receipt.state));
+  if (failed) process.exitCode = 1;
+  print({ ok: !failed, data });
+}
+
+function requireProposalTools(available: ReadonlySet<string>, ...required: string[]) {
+  if (required.some(name => !available.has(name))) throw new Error('PROPOSALS_NOT_ENABLED');
 }
 
 async function dispatchClientAction(
@@ -255,10 +314,12 @@ async function dispatchClientAction(
   params: Record<string, unknown>,
 ) {
   const catalog = await listFullToolCatalog(client);
+  const tools = catalog.map(tool => tool.name);
+  const available = new Set(tools);
   if (parsed.mode === 'tools') {
     print({
-      tools: catalog.map((t) => t.name),
-      commands: [...aliases].filter(([, name]) => catalog.some((t) => t.name === name)).map(([cmd]) => cmd),
+      tools,
+      commands: [...aliases].filter(([, name]) => available.has(name)).map(([cmd]) => cmd),
     });
     return;
   }
@@ -269,18 +330,16 @@ async function dispatchClientAction(
     return;
   }
   if (parsed.alias === 'issue produce' || parsed.alias === 'issue produce-import') {
-    if (!['run_controlled_issue', 'resume_issue_run'].every((n) => catalog.some((t) => t.name === n))) {
-      throw new Error('PROPOSALS_NOT_ENABLED');
-    }
-    print({ ok: true, data: await produceIssue(client, tool.name, params) });
+    requireProposalTools(available, 'run_controlled_issue', 'resume_issue_run');
+    printControlledResult(await produceIssue(client, tool.name, params));
     return;
   }
   if (parsed.alias === 'issue auto') {
-    if (!catalog.some((t) => t.name === 'run_controlled_issue')) throw new Error('PROPOSALS_NOT_ENABLED');
-    print({ ok: true, data: await controlledIssue(client, params) });
+    requireProposalTools(available, 'run_controlled_issue');
+    printControlledResult(await controlledIssue(client, params));
     return;
   }
-  formatToolCallOutput(tool.name, await client.callTool({ name: tool.name, arguments: params }));
+  formatToolCallOutput(tool.name, await callCliTool(client, tool.name, params));
 }
 
 async function main(args: string[]) {
@@ -315,9 +374,17 @@ async function main(args: string[]) {
   }
 }
 
-const isDirect = process.argv[1] && ['folioweave.ts', 'folioweave.js'].includes(path.basename(process.argv[1]));
-if (isDirect) {
+if (isDirectEntrypoint(process.argv[1], import.meta.url)) {
   main(process.argv.slice(2)).catch((error) => {
+    process.exitCode = 2;
+    if (error instanceof NativeOutcomeUnknown) {
+      print({
+        ok: false, code: error.message, publicationApproved: false,
+        resume: error.resume, next: 'inspect_native_stages',
+        guidance: 'Do not repeat the write. Check issue history and issue native-stages with the same projectId and runRef.',
+      });
+      return;
+    }
     const code =
       error instanceof Error && /^[A-Z_]{3,80}$/.test(error.message)
         ? error.message
@@ -325,6 +392,5 @@ if (isDirect) {
           ? error.code
           : 'CLI_REQUEST_FAILED';
     print({ ok: false, code, guidance: 'Check workspace and tool schema. Inspect proposal status before retrying writes.' });
-    process.exitCode = 2;
   });
 }

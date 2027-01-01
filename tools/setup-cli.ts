@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { chmod, lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { createMacOSHostInventorySource } from '../packages/native-bridge/src/pilot-preflight.ts';
+import { LEGACY_STDIO_OPT_IN_ENV_VAR, preflightMcpDataDir } from '../src/server/mcp/stdio-preflight.ts';
+import { parsePersistedWorkspace } from '../src/server/project-store-contract.ts';
+import { resolveLocalExecutionMode } from '../src/server/local-pairing.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import {
   getDefaultDataRoot,
@@ -38,6 +41,7 @@ import {
   removeFolioWeaveMcpEntry,
   removeManagedSkillDirs,
   resolveSupportedNode22Binary,
+  verifySafeDirectory,
   writeSpaceSafeWrapperScript,
 } from './client-setup.mjs';
 
@@ -59,6 +63,7 @@ export interface SetupCliOptions {
   purgeWorkspace: boolean;
   confirmDeleteWorkspace: boolean;
   mode: SetupLocalMode;
+  modeExplicit?: boolean;
   clients: ClientSelection[];
   dataDir?: string;
   inboxDir?: string;
@@ -96,7 +101,9 @@ export interface McpClientStatus {
   dataDirMatches: boolean;
   commandValid: boolean;
   spaceSafe: boolean;
-  mode: string | null;
+  mode: SetupLocalMode | null;
+  inboxDir: string | null;
+  inboxValid: boolean;
   error: string | null;
 }
 
@@ -173,6 +180,7 @@ const REQUIRED_BUILD_ARTIFACTS = [
   'dist/index.html',
   'dist-server/folioweave.js',
   'dist-server/server.js',
+  'dist-server/setup-cli.js',
   'dist-server/mcp-stdio.js',
   'dist-server/local-backup.js',
   'dist-server/provision-execution-authority.js',
@@ -216,6 +224,7 @@ const VALUE_FLAG_HANDLERS: Record<string, (opts: SetupCliOptions, val: string) =
   '--mode': (o, v) => {
     if (!MODE_SET.has(v)) throw new Error(`Unsupported --mode "${v}". Use auto, manual, or read-only.`);
     o.mode = v as SetupLocalMode;
+    o.modeExplicit = true;
   },
   '--client': (o, v) => {
     const items = v.split(',').map((item) => item.trim()).filter(Boolean);
@@ -277,21 +286,50 @@ export function parseSetupArgs(argv: string[]): SetupCliOptions {
 
 function resolveCanonicalTargetPath(rawPath: string): string {
   const resolved = path.resolve(rawPath);
-  const st = lstatSync(resolved, { throwIfNoEntry: false });
-  if (st?.isSymbolicLink()) return resolved;
-  let cursor = resolved;
-  const trailing: string[] = [];
-  while (true) {
-    try {
-      return path.join(realpathSync(cursor), ...trailing);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return resolved;
-      const parent = path.dirname(cursor);
-      if (parent === cursor) return resolved;
-      trailing.unshift(path.basename(cursor));
-      cursor = parent;
-    }
+  if (process.platform === 'darwin' && /^\/(?:tmp|var)\//.test(resolved)) return '/private' + resolved;
+  return resolved;
+}
+
+function setupPaths(opts: SetupCliOptions) {
+  const repoRoot = resolveCanonicalTargetPath(opts.repoRoot ?? DEFAULT_REPO_ROOT);
+  const homeDir = resolveCanonicalTargetPath(opts.homeDir ?? os.homedir());
+  // --home is an isolated installation, including when the calling shell has a live workspace.
+  const defaultData = opts.homeDir ? path.join(homeDir, '.local', 'share', 'folioweave') : getDefaultDataRoot();
+  const dataDir = resolveCanonicalTargetPath(opts.dataDir ?? defaultData);
+  const rawInbox = opts.inboxDir ?? (opts.homeDir ? undefined : process.env.FOLIOWEAVE_INBOX_DIR);
+  const inboxDir = rawInbox ? resolveCanonicalTargetPath(rawInbox) : undefined;
+  return { repoRoot, homeDir, dataDir, inboxDir };
+}
+
+function overlapsRepository(dir: string, repoRoot: string): boolean {
+  return isOverlappingDirectory(dir, repoRoot) || isOverlappingDirectory(dir, DEFAULT_REPO_ROOT);
+}
+
+function assertNoSymlinks(directory: string): void {
+  let cursor = directory;
+  while (cursor !== path.dirname(cursor)) {
+    if (lstatSync(cursor, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Unsafe directory symlink.');
+    cursor = path.dirname(cursor);
   }
+}
+
+function assertWorkspaceLocation(dataDir: string, homeDir: string, repoRoot: string): void {
+  const coversHome = dataDir === homeDir || homeDir.startsWith(dataDir + path.sep);
+  if (dataDir === path.parse(dataDir).root) throw new Error('Select a dedicated workspace directory.');
+  if (coversHome || overlapsRepository(dataDir, repoRoot)) {
+    throw new Error('Use a dedicated workspace outside the repository and separate from your home directory.');
+  }
+  assertNoSymlinks(dataDir);
+}
+
+async function checkInbox(dataDir: string, repoRoot: string, inboxDir?: string, mayCreate = false): Promise<void> {
+  if (!inboxDir) return;
+  if (isOverlappingDirectory(inboxDir, dataDir) || overlapsRepository(inboxDir, repoRoot)) {
+    throw new Error('Keep the inbox outside the workspace and repository.');
+  }
+  assertNoSymlinks(inboxDir);
+  if (mayCreate && !existsSync(inboxDir)) return;
+  await verifySafeDirectory(inboxDir, false);
 }
 
 function readPinFile(repoRoot: string, filename: string, fallback: string): string {
@@ -349,80 +387,58 @@ async function discoverInDesignInstallations(
   }
   const installations = await Promise.all(candidates.map((bundlePath) => readInDesignBundleInfo(source, bundlePath)));
   installations.sort((a, b) => compareVersionDesc(a.version, b.version));
-  const selectedDefault = installations.find((i) => i.meetsMinimum) ?? installations[0] ?? null;
+  const selectedDefault = installations.find((i) => i.meetsMinimum) ?? null;
   const note = installations.length === 0
     ? 'No Adobe InDesign installation detected under /Applications. Install Adobe InDesign 2026+ for native composition.'
-    : `${installations.length} Adobe InDesign installation(s) detected; newest eligible version selected by default.`;
+    : selectedDefault ? `${installations.length} Adobe InDesign installation(s) detected; newest eligible version selected by default.`
+      : 'No detected Adobe InDesign installation meets the minimum version (18.5.0).';
   return { platformSupported: true, ok: installations.some((i) => i.meetsMinimum), count: installations.length, selectedDefault, installations, note };
 }
 
 function checkRuntimeBuild(repoRoot: string): DoctorReport['runtimeBuild'] {
-  const missingArtifacts = REQUIRED_BUILD_ARTIFACTS.filter((rel) => !existsSync(path.join(repoRoot, rel)));
+  const missingArtifacts = REQUIRED_BUILD_ARTIFACTS.filter((rel) => !lstatSync(path.join(repoRoot, rel), { throwIfNoEntry: false })?.isFile());
   return { ok: missingArtifacts.length === 0, missingArtifacts, buildCommand: 'npm run build' };
 }
 
-function countWorkspaceProjects(manifestPath: string): { sampleProjectCount: number; realProjectCount: number } {
-  try {
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { projects?: Array<{ isSampleData?: boolean }> };
-    const list = Array.isArray(parsed.projects) ? parsed.projects : [];
-    const sampleProjectCount = list.filter((p) => p?.isSampleData === true).length;
-    return { sampleProjectCount, realProjectCount: list.length - sampleProjectCount };
-  } catch {
-    return { sampleProjectCount: 0, realProjectCount: 0 };
-  }
+function readWorkspaceProjects(dataDir: string) {
+  const { projectsRoot } = preflightMcpDataDir({
+    env: { FOLIOWEAVE_DATA_DIR: dataDir, [LEGACY_STDIO_OPT_IN_ENV_VAR]: '1' },
+  });
+  return parsePersistedWorkspace(readFileSync(path.join(projectsRoot, 'workspace-v1.json'))).projects;
 }
 
-async function checkDirectoryOwnership(dirPath: string): Promise<{ exists: boolean; permissionsOk: boolean; error: string | null }> {
-  try {
-    const st = await lstat(dirPath);
-    const canonical = await realpath(dirPath);
-    const ok = canonical === path.resolve(dirPath) && isSafeDirectoryStat(st, true);
-    return { exists: true, permissionsOk: ok, error: ok ? null : 'Workspace directory must be an owned non-symlink directory with 0700 permissions.' };
-  } catch (error) {
-    const notFound = (error as NodeJS.ErrnoException).code === 'ENOENT';
-    return { exists: false, permissionsOk: false, error: notFound ? 'Workspace directory does not exist yet.' : (error as Error).message };
-  }
+function inspectWorkspaceLocation(paths: ReturnType<typeof setupPaths>, state: DoctorReport['workspace']) {
+  const { dataDir, repoRoot, homeDir } = paths;
+  assertWorkspaceLocation(dataDir, homeDir, repoRoot);
+  const stat = lstatSync(dataDir, { throwIfNoEntry: false });
+  state.exists = Boolean(stat);
+  if (!stat) throw new Error('Workspace directory does not exist yet.');
+  state.permissionsOk = isSafeDirectoryStat(stat, true) && (stat.mode & 0o700) === 0o700;
+  if (!state.permissionsOk) throw new Error('Workspace requires an owned non-symlink directory with 0700 permissions.');
+  state.manifestExists = existsSync(path.join(dataDir, 'projects-v1', 'workspace-v1.json'));
+  if (!state.manifestExists) throw new Error('Workspace manifest (projects-v1/workspace-v1.json) is not initialized.');
 }
 
-function isInboxValidForDataDir(dataDir: string, inboxDir?: string): boolean {
-  if (!inboxDir) return true;
-  const resolved = path.resolve(inboxDir);
-  return existsSync(resolved) && !isOverlappingDirectory(resolved, dataDir);
-}
-
-function resolveWorkspaceError(dirError: string | null, manifestExists: boolean, inboxValid: boolean): string | null {
-  if (dirError) return dirError;
-  if (!manifestExists) return 'Workspace manifest (projects-v1/workspace-v1.json) is not initialized.';
-  if (!inboxValid) return 'FOLIOWEAVE_INBOX_DIR must exist and must not overlap FOLIOWEAVE_DATA_DIR.';
-  return null;
-}
-
-async function inspectWorkspaceHealth(dataDir: string, inboxDir?: string): Promise<DoctorReport['workspace']> {
-  const dirState = await checkDirectoryOwnership(dataDir);
-  if (!dirState.exists) {
-    return {
-      ok: false, exists: false, permissionsOk: false, manifestExists: false,
-      authorityExists: false, approvalKeyExists: false, sampleProjectCount: 0, realProjectCount: 0,
-      inboxValid: true, error: dirState.error,
-    };
-  }
-  const manifestPath = path.join(dataDir, 'projects-v1', 'workspace-v1.json');
-  const manifestExists = existsSync(manifestPath);
-  const counts = manifestExists ? countWorkspaceProjects(manifestPath) : { sampleProjectCount: 0, realProjectCount: 0 };
-  const inboxValid = isInboxValidForDataDir(dataDir, inboxDir);
-
-  return {
-    ok: dirState.permissionsOk && manifestExists && inboxValid,
-    exists: true,
-    permissionsOk: dirState.permissionsOk,
-    manifestExists,
-    authorityExists: inspectAuthorityStorage(path.join(dataDir, 'execution-authority-v1')) === 'present',
-    approvalKeyExists: existsSync(path.join(dataDir, 'native-approval-hmac.key')),
-    sampleProjectCount: counts.sampleProjectCount,
-    realProjectCount: counts.realProjectCount,
-    inboxValid,
-    error: resolveWorkspaceError(dirState.error, manifestExists, inboxValid),
+async function inspectWorkspaceHealth(paths: ReturnType<typeof setupPaths>): Promise<DoctorReport['workspace']> {
+  const { dataDir, inboxDir, repoRoot } = paths;
+  const inboxValid = await checkInbox(dataDir, repoRoot, inboxDir).then(() => true, () => false);
+  const state: DoctorReport['workspace'] = {
+    ok: false, exists: false, permissionsOk: false, manifestExists: false, authorityExists: false,
+    approvalKeyExists: false, sampleProjectCount: 0, realProjectCount: 0, inboxValid, error: null,
   };
+  try {
+    inspectWorkspaceLocation(paths, state);
+    const projects = readWorkspaceProjects(dataDir);
+    state.sampleProjectCount = projects.filter((p) => p.isSampleData).length;
+    state.realProjectCount = projects.length - state.sampleProjectCount;
+    state.authorityExists = inspectAuthorityStorage(path.join(dataDir, 'execution-authority-v1')) === 'present';
+    state.approvalKeyExists = existsSync(path.join(dataDir, 'native-approval-hmac.key'));
+    if (!inboxValid) throw new Error('Use an owned inbox outside the workspace and repository.');
+    state.ok = true;
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : 'Could not inspect workspace.';
+  }
+  return state;
 }
 
 export function resolveClientConfigPaths(opts: SetupCliOptions, homeDir: string): Record<ClientTarget, string> {
@@ -433,36 +449,55 @@ export function resolveClientConfigPaths(opts: SetupCliOptions, homeDir: string)
   };
 }
 
-function collectMcpIssues(clients: McpClientStatus[]): DoctorIssue[] {
-  return clients
-    .filter((c) => c.configured && (!c.commandValid || !c.dataDirMatches || !c.spaceSafe))
-    .map((c) => ({
-      id: `mcp-${c.client}-stale`,
-      severity: 'warn' as const,
-      message: `MCP config for ${c.client} needs update.`,
-      fixable: true,
-      remediation: `Run \`bun run folioweave-setup -- setup --client ${c.client}\`.`,
-    }));
+function mcpIssueKind(client: McpClientStatus, requested: boolean) {
+  if (client.error) return 'invalid';
+  if (!client.configured) return requested ? 'missing' : null;
+  const checks = [client.commandValid, client.dataDirMatches, client.spaceSafe, client.inboxValid];
+  return checks.every(Boolean) ? null : 'stale';
 }
 
-function collectDoctorIssues(report: Omit<DoctorReport, 'ok' | 'issues' | 'secondMacBoundary'>): DoctorIssue[] {
+function collectMcpIssues(clients: McpClientStatus[], targets: ClientTarget[]): DoctorIssue[] {
+  const issues: DoctorIssue[] = [];
+  for (const client of clients) {
+    const status = mcpIssueKind(client, targets.includes(client.client));
+    if (!status) continue;
+    issues.push({
+      id: `mcp-${client.client}-${status}`, severity: 'error',
+      message: `MCP config for ${client.client} is ${status}. ${client.error ?? ''}`.trim(),
+      fixable: !client.error,
+      remediation: client.error ? 'Review client settings before retrying.'
+        : `Run \`bun run folioweave-setup -- setup --client ${client.client}\`.`,
+    });
+  }
+  return issues;
+}
+
+function workspaceIssue(workspace: DoctorReport['workspace']): DoctorIssue {
+  const damaged = workspace.permissionsOk && workspace.manifestExists;
+  const fixable = workspace.inboxValid && !damaged;
+  return {
+    id: fixable ? 'workspace-uninitialized' : 'workspace-invalid',
+    severity: 'error', message: workspace.error ?? 'Workspace is not initialized.', fixable,
+    remediation: fixable ? 'Run `bun run folioweave-setup -- doctor --fix`.'
+      : 'Check the workspace and inbox paths. Restore damaged data to a fresh directory from a verified backup.',
+  };
+}
+
+function collectDoctorIssues(report: Omit<DoctorReport, 'ok' | 'issues' | 'secondMacBoundary'>, targets: ClientTarget[]): DoctorIssue[] {
   const checks: Array<[boolean, DoctorIssue]> = [
     [!report.node.ok, { id: 'node-22-missing', severity: 'error', message: `Compatible Node 22 (${report.node.requiredRange}) not found.`, fixable: false, remediation: report.node.installHint }],
     [!report.bun.ok, { id: 'bun-version-mismatch', severity: 'error', message: `Bun ${report.bun.requiredVersion} is required.`, fixable: false, remediation: report.bun.installHint }],
     [!report.poppler.ok, { id: 'poppler-missing', severity: 'error', message: `Missing Poppler PDF CLI tools: ${report.poppler.missing.join(', ')}.`, fixable: false, remediation: report.poppler.installHint }],
     [report.indesign.platformSupported && !report.indesign.ok, { id: 'indesign-not-detected', severity: 'warn', message: report.indesign.note, fixable: false, remediation: 'Install Adobe InDesign 2026+ in /Applications.' }],
     [!report.runtimeBuild.ok, { id: 'runtime-build-missing', severity: 'error', message: `Missing build artifacts: ${report.runtimeBuild.missingArtifacts.join(', ')}.`, fixable: true, remediation: 'Run `bun run folioweave-setup -- doctor --fix`.' }],
-    [!report.workspace.ok, { id: 'workspace-uninitialized', severity: 'error', message: report.workspace.error ?? 'Workspace is not initialized.', fixable: true, remediation: 'Run `bun run folioweave-setup -- doctor --fix`.' }],
+    [!report.workspace.ok, workspaceIssue(report.workspace)],
   ];
-  return [...checks.filter(([failed]) => failed).map(([, issue]) => issue), ...collectMcpIssues(report.mcpClients)];
+  return [...checks.filter(([failed]) => failed).map(([, issue]) => issue), ...collectMcpIssues(report.mcpClients, targets)];
 }
 
 export async function runDoctor(opts: SetupCliOptions): Promise<DoctorReport> {
-  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_REPO_ROOT);
-  const homeDir = resolveCanonicalTargetPath(opts.homeDir ?? os.homedir());
-  const dataDir = resolveCanonicalTargetPath(opts.dataDir ?? getDefaultDataRoot());
-  const rawInbox = opts.inboxDir ?? process.env.FOLIOWEAVE_INBOX_DIR;
-  const inboxDir = rawInbox ? resolveCanonicalTargetPath(rawInbox) : null;
+  const paths = setupPaths(opts);
+  const { repoRoot, homeDir, dataDir, inboxDir } = paths;
   const requiredNodePin = readPinFile(repoRoot, '.node-version', '22.23.3');
   const requiredBunPin = readPinFile(repoRoot, '.bun-version', '1.4.0');
 
@@ -471,19 +506,21 @@ export async function runDoctor(opts: SetupCliOptions): Promise<DoctorReport> {
     checkBunInstallation(requiredBunPin, homeDir),
     checkPopplerTools(opts.popplerSearchDirs),
     discoverInDesignInstallations(homeDir, opts.applicationRoots),
-    inspectWorkspaceHealth(dataDir, inboxDir ?? undefined),
+    inspectWorkspaceHealth(paths),
   ]);
 
   const clientPaths = resolveClientConfigPaths(opts, homeDir);
   const mcpClients = await Promise.all(
-    (['claude-desktop', 'claude-code', 'codex'] as const).map((c) => inspectMcpClientStatus(c, clientPaths[c], dataDir)),
+    (['claude-desktop', 'claude-code', 'codex'] as const).map((c) => inspectMcpClientStatus(c, clientPaths[c], dataDir, {
+      nodePath: resolvedNode?.nodePath, entryPath: path.join(repoRoot, 'dist-server', 'mcp-stdio.js'), inboxDir,
+    })),
   );
   const partial = {
     repoRoot,
     platform: process.platform,
     architecture: process.arch,
     dataDir,
-    inboxDir,
+    inboxDir: inboxDir ?? null,
     node: {
       ok: Boolean(resolvedNode),
       requiredRange: `>=${requiredNodePin} <23`,
@@ -505,7 +542,7 @@ export async function runDoctor(opts: SetupCliOptions): Promise<DoctorReport> {
     skills: inspectInstalledSkills(repoRoot, homeDir, opts.skillsTargets),
   };
 
-  const issues = collectDoctorIssues(partial);
+  const issues = collectDoctorIssues(partial, resolveTargetClients(opts.clients, clientPaths));
   return { ...partial, ok: !issues.some((i) => i.severity === 'error'), issues, secondMacBoundary: SECOND_MAC_BOUNDARY };
 }
 
@@ -529,7 +566,7 @@ async function ensurePrivateDirectory(dirPath: string): Promise<void> {
   const st = await lstat(dirPath);
   if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`Unsafe workspace directory: ${dirPath}`);
   if (typeof process.getuid === 'function' && st.uid !== process.getuid()) throw new Error(`Unowned workspace directory: ${dirPath}`);
-  if ((st.mode & 0o077) !== 0) await chmod(dirPath, 0o700);
+  if ((st.mode & 0o777) !== 0o700) await chmod(dirPath, 0o700);
 }
 
 async function seedSampleProjectIfMissing(repository: ProjectRepository): Promise<string> {
@@ -543,22 +580,27 @@ async function seedSampleProjectIfMissing(repository: ProjectRepository): Promis
 
 async function seedSampleInboxIfPresent(inboxDir: string): Promise<string[]> {
   const seeded: string[] = [];
-  await mkdir(inboxDir, { recursive: true, mode: 0o755 });
-  const idmlTarget = path.join(inboxDir, 'sample_reference_layout.idml');
-  const docxTarget = path.join(inboxDir, 'sample_editorial_article.docx');
-  if (!existsSync(idmlTarget)) {
-    await writeFile(idmlTarget, await buildSyntheticIdmlBuffer('threaded-story'));
-    seeded.push(idmlTarget);
-  }
-  if (!existsSync(docxTarget)) {
-    await writeFile(docxTarget, await buildSyntheticDocxBuffer('complex-article'));
-    seeded.push(docxTarget);
+  await mkdir(inboxDir, { recursive: true, mode: 0o700 });
+  await verifySafeDirectory(inboxDir, false);
+  const samples = [
+    { name: 'sample_reference_layout.idml', bytes: () => buildSyntheticIdmlBuffer('threaded-story') },
+    { name: 'sample_editorial_article.docx', bytes: () => buildSyntheticDocxBuffer('complex-article') },
+  ];
+  for (const sample of samples) {
+    const target = path.join(inboxDir, sample.name);
+    try {
+      await writeFile(target, await sample.bytes(), { mode: 0o600, flag: 'wx' });
+      seeded.push(target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
   }
   return seeded;
 }
 
 async function initializeWorkspaceOnDisk(params: { dataDir: string; mode: SetupLocalMode; withSample: boolean; inboxDir?: string }) {
   await ensurePrivateDirectory(params.dataDir);
+  preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: params.dataDir, [LEGACY_STDIO_OPT_IN_ENV_VAR]: '1' } });
   const lease = await acquireProjectWriterLease(params.dataDir, { createRoot: true, adjustRootPermissions: true });
   try {
     const repository = new ProjectRepository(path.join(params.dataDir, 'projects-v1'));
@@ -594,8 +636,10 @@ async function initializeWorkspaceOnDisk(params: { dataDir: string; mode: SetupL
   }
 }
 
-function isDetectedClientPath(configPath: string): boolean {
-  return existsSync(path.dirname(configPath)) || existsSync(configPath);
+function isDetectedClientPath(client: ClientTarget, configPath: string): boolean {
+  if (existsSync(configPath)) return true;
+  const parent = path.dirname(configPath);
+  return existsSync(client === 'claude-code' ? path.join(parent, '.claude') : parent);
 }
 
 function resolveTargetClients(selections: ClientSelection[], configPaths: Record<ClientTarget, string>): ClientTarget[] {
@@ -605,110 +649,169 @@ function resolveTargetClients(selections: ClientSelection[], configPaths: Record
   const targets = new Set<ClientTarget>();
   for (const item of selections) {
     if (item === 'detected') {
-      allClients.filter((c) => isDetectedClientPath(configPaths[c])).forEach((c) => targets.add(c));
-    } else if (item === 'claude-desktop' || item === 'claude-code' || item === 'codex') {
+      allClients.filter((c) => isDetectedClientPath(c, configPaths[c])).forEach((c) => targets.add(c));
+    } else if (item !== 'none' && item !== 'all') {
       targets.add(item);
     }
   }
   return [...targets];
 }
 
-async function configureSelectedClients(params: {
-  targets: ClientTarget[];
-  configPaths: Record<ClientTarget, string>;
-  node22Path: string;
-  mcpEntryPath: string;
-  dataDir: string;
-  env: Record<string, string>;
-  dryRun: boolean;
-}) {
-  if (!params.targets.length) return [];
-  const needsWrapper = /\s/.test(params.node22Path) || /\s/.test(params.mcpEntryPath);
-  const canWriteFileWrapper = needsWrapper && !/\s/.test(params.dataDir) && !params.dryRun;
-  const wrapperPath = canWriteFileWrapper
-    ? await writeSpaceSafeWrapperScript(path.join(params.dataDir, 'bin', 'folioweave-mcp'), params.node22Path, params.mcpEntryPath)
-    : undefined;
-  const launch = buildMcpLaunchSpec(params.node22Path, params.mcpEntryPath, { label: 'folioweave-mcp', wrapperPath });
+function requestedMode(opts: SetupCliOptions): boolean {
+  return Boolean(opts.modeExplicit) || opts.mode !== 'auto';
+}
 
-  return Promise.all(params.targets.map(async (client) => {
-    const configPath = params.configPaths[client];
-    const outcome = client === 'codex'
-      ? await mergeCodexTomlConfig({ configPath, launch, env: params.env, dryRun: params.dryRun })
-      : await mergeJsonMcpConfig({ configPath, launch, env: params.env, dryRun: params.dryRun });
-    return { client, configPath, changed: outcome.changed, backupPath: outcome.backupPath, command: launch.command };
-  }));
+function installationMode(opts: SetupCliOptions, clients: McpClientStatus[], repair: boolean): SetupLocalMode {
+  if (!repair && requestedMode(opts)) return opts.mode;
+  const previous = clients.filter((client) => client.dataDirMatches).map((client) => client.mode);
+  if (previous.length && !previous.includes('auto')) {
+    return previous.includes('manual') ? 'manual' : 'read-only';
+  }
+  if (requestedMode(opts) || opts.homeDir) return opts.mode;
+  return resolveLocalExecutionMode().mode;
+}
+
+function selectedClients(opts: SetupCliOptions, before: DoctorReport, repair: boolean) {
+  const paths = resolveClientConfigPaths(opts, setupPaths(opts).homeDir);
+  const requested = resolveTargetClients(opts.clients, paths);
+  if (!repair) return requested;
+  return before.mcpClients.filter((status) => {
+    if (opts.clients.length && !requested.includes(status.client)) return false;
+    const foreignWorkspace = status.configured && !status.dataDirMatches;
+    if (foreignWorkspace && !opts.dataDir) return false;
+    return before.issues.some((issue) => issue.fixable && issue.id.startsWith(`mcp-${status.client}-`));
+  }).map((c) => c.client);
+}
+
+async function plannedClientEnv(
+  before: DoctorReport, current: McpClientStatus, mode: SetupLocalMode, withSample: boolean,
+) {
+  const inbox = before.inboxDir ?? (current.dataDirMatches ? current.inboxDir : null);
+  const sampleInbox = withSample && inbox === before.inboxDir;
+  if (!inbox) return buildClientEnv(before.dataDir, mode, '');
+  if (sampleInbox && !existsSync(inbox)) {
+    const env = await buildClientEnv(before.dataDir, mode, '');
+    env.FOLIOWEAVE_INBOX_DIR = inbox;
+    return env;
+  }
+  return buildClientEnv(before.dataDir, mode, inbox);
+}
+
+interface ClientPlan {
+  client: ClientTarget;
+  configPath: string;
+  mode: SetupLocalMode;
+  env: Record<string, string>;
+}
+
+async function prepareClientPlans(opts: SetupCliOptions, before: DoctorReport, mode: SetupLocalMode, repair: boolean) {
+  const targets = selectedClients(opts, before, repair);
+  const plans: ClientPlan[] = [];
+  const preserveMode = repair || !requestedMode(opts);
+  for (const client of targets) {
+    const current = before.mcpClients.find((item) => item.client === client)!;
+    if (current.error) throw new Error(current.error);
+    if (plans.some((p) => p.configPath === current.configPath)) throw new Error('Clients require distinct config files.');
+    const clientMode = preserveMode ? current.mode ?? mode : mode;
+    const env = await plannedClientEnv(before, current, clientMode, opts.withSample);
+    plans.push({ client, configPath: current.configPath, mode: clientMode, env });
+  }
+  return plans;
+}
+
+async function configureClients(
+  plans: ClientPlan[], before: DoctorReport, nodePath: string, dryRun: boolean,
+) {
+  if (!plans.length) return [];
+  const entry = path.join(before.repoRoot, 'dist-server', 'mcp-stdio.js');
+  const needsWrapper = /\s/.test(nodePath + entry) && !/\s/.test(before.dataDir);
+  const wrapperPath = needsWrapper ? path.join(before.dataDir, 'bin', 'folioweave-mcp') : undefined;
+  if (wrapperPath && !dryRun) await writeSpaceSafeWrapperScript(wrapperPath, nodePath, entry);
+  const launch = buildMcpLaunchSpec(nodePath, entry, { wrapperPath });
+  const configured = [];
+  for (const { client, configPath, env, mode } of plans) {
+    const merge = client === 'codex' ? mergeCodexTomlConfig : mergeJsonMcpConfig;
+    const outcome = await merge({ configPath, launch, env, dryRun });
+    configured.push({ client, configPath, mode, ...outcome, command: launch.command });
+  }
+  return configured;
+}
+
+function needsWorkspaceInitialization(opts: SetupCliOptions, before: DoctorReport, repair: boolean): boolean {
+  if (opts.dryRun) return false;
+  if (!repair) return true;
+  return before.issues.some((issue) => issue.id === 'workspace-uninitialized');
+}
+
+async function setupPreflight(opts: SetupCliOptions) {
+  const { repoRoot, homeDir, dataDir, inboxDir } = setupPaths(opts);
+  assertWorkspaceLocation(dataDir, homeDir, repoRoot);
+  const sampleInbox = opts.withSample && Boolean(opts.inboxDir);
+  await checkInbox(dataDir, repoRoot, inboxDir, sampleInbox);
+  const before = await runDoctor(opts);
+  const workspace = before.workspace;
+  if (workspace.manifestExists && !workspace.ok) {
+    if (workspace.inboxValid || !sampleInbox) throw new Error(workspace.error ?? 'Invalid workspace.');
+    readWorkspaceProjects(dataDir);
+  }
+  return before;
+}
+
+async function applySetup(opts: SetupCliOptions, repair: boolean) {
+  const { repoRoot, homeDir, dataDir, inboxDir } = setupPaths(opts);
+  const before = await setupPreflight(opts);
+  const nodePath = before.node.resolvedNode22Path;
+  if (!nodePath) throw new Error(`Node >=22.23.3 <23 is required. ${before.node.installHint}`);
+  const mode = installationMode(opts, before.mcpClients, repair);
+  const plans = await prepareClientPlans(opts, before, mode, repair);
+  // Verify all selected merges before the first workspace, wrapper or client write.
+  const preview = await configureClients(plans, before, nodePath, true);
+  const build = opts.skipBuild ? { built: false, reason: 'skipped' } : buildRuntimeBuildIfNeeded(repoRoot, nodePath, opts.dryRun);
+  const initialize = needsWorkspaceInitialization(opts, before, repair);
+  const workspace = initialize
+    ? await initializeWorkspaceOnDisk({ dataDir, mode, withSample: opts.withSample, inboxDir: opts.inboxDir ? inboxDir : undefined })
+    : { dataDir, executionAuthorityRoot: resolveDefaultExecutionAuthorityRoot(dataDir), approvalKeyConfigured: false, sampleProjectId: null, seededInboxFiles: [] };
+  const configuredClients = opts.dryRun ? preview : await configureClients(plans, before, nodePath, false);
+  const skills = opts.installSkills
+    ? await installSkillsToClientDirs({ repoRoot, homeDir, skillsTargets: selectedSkillRoots(opts, homeDir), dryRun: opts.dryRun })
+    : { installed: [], targets: [] };
+  const doctor = opts.dryRun ? before : await runDoctor(opts);
+  const node22 = { nodePath, version: before.node.resolvedNode22Version, containsSpaces: before.node.resolvedContainsSpaces };
+  return { ok: doctor.ok, dryRun: opts.dryRun, mode, node22, build, workspace, configuredClients, skills, doctor, before, initialize };
 }
 
 export async function runSetup(opts: SetupCliOptions): Promise<Record<string, unknown>> {
-  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_REPO_ROOT);
-  const homeDir = resolveCanonicalTargetPath(opts.homeDir ?? os.homedir());
-  const dataDir = resolveCanonicalTargetPath(opts.dataDir ?? getDefaultDataRoot());
-  const inboxDir = opts.inboxDir ? resolveCanonicalTargetPath(opts.inboxDir) : undefined;
-  const nodeInfo = await resolveSupportedNode22Binary({ preferredPath: opts.preferredNode, homeDir });
-  const build = opts.skipBuild ? { built: false, reason: 'skipped' } : buildRuntimeBuildIfNeeded(repoRoot, nodeInfo.nodePath, opts.dryRun);
-  const workspace = opts.dryRun
-    ? { dataDir, executionAuthorityRoot: resolveDefaultExecutionAuthorityRoot(dataDir), approvalKeyConfigured: false, sampleProjectId: null, seededInboxFiles: [] }
-    : await initializeWorkspaceOnDisk({ dataDir, mode: opts.mode, withSample: opts.withSample, inboxDir });
-
-  const configPaths = resolveClientConfigPaths(opts, homeDir);
-  const targets = resolveTargetClients(opts.clients, configPaths);
-  const env = await buildClientEnv(dataDir, opts.mode, inboxDir);
-  const configuredClients = await configureSelectedClients({
-    targets, configPaths, node22Path: nodeInfo.nodePath,
-    mcpEntryPath: path.join(repoRoot, 'dist-server', 'mcp-stdio.js'), dataDir, env, dryRun: opts.dryRun,
-  });
-  const skills = opts.installSkills
-    ? await installSkillsToClientDirs({ repoRoot, homeDir, skillsTargets: opts.skillsTargets, dryRun: opts.dryRun })
-    : { installed: [], targets: [] };
-  const doctor = await runDoctor(opts);
-  return { ok: doctor.ok, command: 'setup', dryRun: opts.dryRun, mode: opts.mode, node22: nodeInfo, build, workspace, configuredClients, skills, doctor };
-}
-
-function listStaleMcpClients(clients: McpClientStatus[]): ClientTarget[] {
-  return clients
-    .filter((c) => c.configured && (!c.commandValid || !c.dataDirMatches || !c.spaceSafe))
-    .map((c) => c.client);
+  const { before, initialize, ...result } = await applySetup(opts, false);
+  return { command: 'setup', ...result };
 }
 
 export async function runDoctorFix(opts: SetupCliOptions): Promise<Record<string, unknown>> {
-  const before = await runDoctor(opts);
-  const node22Path = before.node.resolvedNode22Path;
-  if (!before.node.ok || !node22Path) throw new Error(`Node >=22.23.3 <23 is required before doctor --fix. ${before.node.installHint}`);
-
-  const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_REPO_ROOT);
-  const homeDir = resolveCanonicalTargetPath(opts.homeDir ?? os.homedir());
-  const dataDir = resolveCanonicalTargetPath(opts.dataDir ?? getDefaultDataRoot());
-  const inboxDir = opts.inboxDir ? resolveCanonicalTargetPath(opts.inboxDir) : undefined;
+  const result = await applySetup(opts, true);
   const actions: string[] = [];
-
-  if (!before.runtimeBuild.ok && !opts.skipBuild && !opts.dryRun) {
-    buildRuntimeBuildIfNeeded(repoRoot, node22Path, false);
-    actions.push('built-runtime-artifacts');
+  if (result.build.built) actions.push('built-runtime-artifacts');
+  if (result.initialize) actions.push('repaired-workspace');
+  if (result.configuredClients.length && !opts.dryRun) {
+    actions.push(`repaired-mcp:${result.configuredClients.map((c) => c.client).join(',')}`);
   }
-  if (!before.workspace.ok && !opts.dryRun) {
-    await initializeWorkspaceOnDisk({ dataDir, mode: opts.mode, withSample: opts.withSample, inboxDir });
-    actions.push('repaired-workspace');
-  }
-  const staleClients = listStaleMcpClients(before.mcpClients);
-  if (staleClients.length > 0 && !opts.dryRun) {
-    await configureSelectedClients({
-      targets: staleClients, configPaths: resolveClientConfigPaths(opts, homeDir), node22Path,
-      mcpEntryPath: path.join(repoRoot, 'dist-server', 'mcp-stdio.js'),
-      dataDir, env: await buildClientEnv(dataDir, opts.mode, inboxDir), dryRun: false,
-    });
-    actions.push(`repaired-mcp:${staleClients.join(',')}`);
-  }
-  if (opts.installSkills && !opts.dryRun) {
-    await installSkillsToClientDirs({ repoRoot, homeDir, skillsTargets: opts.skillsTargets, dryRun: false });
-    actions.push('installed-skills');
-  }
-  const after = await runDoctor(opts);
-  return { ok: after.ok, command: 'doctor --fix', actions, beforeOk: before.ok, doctor: after };
+  if (opts.installSkills && !opts.dryRun) actions.push('installed-skills');
+  return { ok: result.ok, command: 'doctor --fix', actions, beforeOk: result.before.ok, doctor: result.doctor };
 }
 
-async function removeAllMcpEntries(configPaths: Record<ClientTarget, string>, dryRun: boolean): Promise<string[]> {
+function selectedSkillRoots(opts: SetupCliOptions, homeDir: string): string[] {
+  if (opts.skillsTargets) return opts.skillsTargets;
+  const clients = resolveTargetClients(opts.clients.length ? opts.clients : ['all'], resolveClientConfigPaths(opts, homeDir));
+  const roots: string[] = [];
+  if (clients.some((client) => client.startsWith('claude-'))) roots.push(path.join(homeDir, '.claude', 'skills'));
+  if (clients.includes('codex')) roots.push(path.join(homeDir, '.codex', 'skills'));
+  return roots;
+}
+
+async function removeSelectedMcpEntries(opts: SetupCliOptions, homeDir: string): Promise<string[]> {
+  const configPaths = resolveClientConfigPaths(opts, homeDir);
+  const clients = resolveTargetClients(opts.clients.length ? opts.clients : ['all'], configPaths);
+  const dryRun = opts.dryRun;
   const removed: string[] = [];
-  for (const client of ['claude-desktop', 'claude-code', 'codex'] as const) {
+  for (const client of clients) {
     if (await removeFolioWeaveMcpEntry(client, configPaths[client], dryRun)) {
       removed.push(configPaths[client]);
     }
@@ -718,20 +821,27 @@ async function removeAllMcpEntries(configPaths: Record<ClientTarget, string>, dr
 
 async function purgeWorkspaceIfConfirmed(opts: SetupCliOptions, dataDir: string): Promise<boolean> {
   if (!opts.purgeWorkspace) return false;
-  if (!opts.confirmDeleteWorkspace) throw new Error('Refusing to purge workspace without --confirm-delete-workspace.');
   if (!existsSync(dataDir) || opts.dryRun) return false;
   await rm(dataDir, { recursive: true, force: true });
   return true;
 }
 
+function checkPurge(opts: SetupCliOptions): void {
+  if (!opts.purgeWorkspace) return;
+  if (!opts.confirmDeleteWorkspace) throw new Error('Refusing to purge workspace without --confirm-delete-workspace.');
+  const { homeDir, dataDir, repoRoot } = setupPaths(opts);
+  assertWorkspaceLocation(dataDir, homeDir, repoRoot);
+  if (existsSync(dataDir)) readWorkspaceProjects(dataDir);
+}
+
 export async function runUninstall(opts: SetupCliOptions): Promise<Record<string, unknown>> {
-  const homeDir = resolveCanonicalTargetPath(opts.homeDir ?? os.homedir());
-  const dataDir = resolveCanonicalTargetPath(opts.dataDir ?? getDefaultDataRoot());
+  checkPurge(opts);
+  const { homeDir, dataDir } = setupPaths(opts);
   const defaultRemove = !opts.removeMcp && !opts.removeSkills && !opts.purgeWorkspace;
   const removedMcp = (opts.removeMcp || defaultRemove)
-    ? await removeAllMcpEntries(resolveClientConfigPaths(opts, homeDir), opts.dryRun)
+    ? await removeSelectedMcpEntries(opts, homeDir)
     : [];
-  const skillRoots = opts.skillsTargets ?? [path.join(homeDir, '.claude', 'skills'), path.join(homeDir, '.codex', 'skills')];
+  const skillRoots = selectedSkillRoots(opts, homeDir);
   const removedSkills = (opts.removeSkills || defaultRemove) ? await removeManagedSkillDirs(skillRoots, opts.dryRun) : [];
   const workspaceDeleted = await purgeWorkspaceIfConfirmed(opts, dataDir);
   return { ok: true, command: 'uninstall', dryRun: opts.dryRun, removedMcp, removedSkills, workspacePreserved: !workspaceDeleted, dataDir };
@@ -753,6 +863,7 @@ function formatDoctorText(report: DoctorReport): string {
     `- Adobe InDesign: ${inDesignMsg}`,
     `- Runtime Build: ${buildMsg}`,
     `- Workspace (${report.dataDir}): ${wsMsg}`,
+    ...report.mcpClients.filter((c) => c.configured).map((c) => `- MCP ${c.client} (${c.mode}): ${mcpIssueKind(c, false) ?? 'configured'}`),
     ...report.issues.map((i) => `  [${i.severity.toUpperCase()}] ${i.message} -> ${i.remediation}`),
   ].join('\n') + '\n';
 }
@@ -760,7 +871,8 @@ function formatDoctorText(report: DoctorReport): string {
 function printHelp(): void {
   process.stdout.write([
     'Usage: bun run folioweave-setup -- <setup|doctor|uninstall|help> [options]',
-    'Options: --data-dir <path> --inbox <path> --mode <auto|manual|read-only>',
+    'Options: --home <path> --data-dir <path> --inbox <path> --node <path>',
+    '         --mode <auto|manual|read-only>',
     '         --client <claude-desktop|claude-code|codex|all|detected|none>',
     '         --with-sample --install-skills --fix --skip-build --dry-run --json',
     '',

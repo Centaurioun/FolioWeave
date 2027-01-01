@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import JSZip from 'jszip';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -30,6 +31,7 @@ import {
   runHistory,
 } from '../src/server/production/run.ts';
 import { NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS } from '../src/server/production/neon106/run-storage.ts';
+import { callManualNativeStage } from './helpers/m7-manual-stage.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createMockNativeRunner } from './helpers/m7-native-mock.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
@@ -370,10 +372,7 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(nextView.readyForNativeStage, true);
   assert.equal(nextView.nativeLayoutVerified, false);
 
-  const hostUnavailable = await mcpClient.callTool({
-    name: 'advance_native_stage',
-    arguments: { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest },
-  });
+  const hostUnavailable = await callManualNativeStage(root, { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest });
   assert.equal(hostUnavailable.isError, true);
   assert.match((hostUnavailable.content as Array<{ text: string }>)[0]!.text, /NATIVE_HOST_UNAVAILABLE/);
 
@@ -392,7 +391,10 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
 
   const stagesInspection = await inspectNativeStages(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(stagesInspection.nextNativeStage, null);
-  assert.equal(stagesInspection.nativeLayoutVerified, true);
+  assert.equal(stagesInspection.resumable, false);
+  const simulatedProof = stagesInspection.stages.find(s => s.kind === 'native' && s.stage === 'native_proof_render');
+  assert.ok(simulatedProof?.kind === 'native' && simulatedProof.reopenVerified && simulatedProof.pdfProofSha256);
+  assert.equal(stagesInspection.nativeLayoutVerified, false, 'Injected runner cannot verify Adobe output');
   assert.equal(stagesInspection.publicationApproved, false);
   assert.equal(stagesInspection.printReady, false);
   const composeStage = stagesInspection.stages.find((s) => s.kind === 'native' && s.stage === 'native_compose');
@@ -402,6 +404,14 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(imageQc.publicationApproved, false);
   const toc = await inspectNativeTocAndFolios(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(toc.convergence?.converged, true);
+  assert.equal(toc.convergence.tocContentVerified, false);
+  assert.equal(toc.measuredArticleCount, toc.total);
+  assert.equal(toc.articles[0].physicalPage, 1);
+  assert.equal(toc.articles[0].pageLabel, '1');
+  const pageSelection = { projectId: project.projectId, runRef: runRef2, offset: 0, limit: 1 };
+  const tocPage = await callMcpJson<{ articles: unknown[] }>(mcpClient, 'inspect_native_toc_and_folios', pageSelection);
+  assert.deepEqual(tocPage.articles, toc.articles.slice(0, 1));
+  assert.deepEqual(runCliJson(root, ['issue', 'toc', JSON.stringify(pageSelection)]).data, tocPage);
   const threeWay = await inspectThreeWayRevision(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(threeWay.applicable, false);
   const history = await runHistory(root, { projectId: project.projectId, runRef: runRef2 });
@@ -409,6 +419,94 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.ok(history.items.some((i) => i.stage === 'native_proof_render'));
 
   const cliInspect = runCliJson(root, ['issue', 'native-stages', JSON.stringify({ projectId: project.projectId, runRef: runRef2 })]);
-  assert.equal(cliInspect.data.nativeLayoutVerified, true);
+  assert.equal(cliInspect.data.nativeLayoutVerified, false);
   assert.equal(cliInspect.data.publicationApproved, false);
+});
+
+test('CLI Word structure run reaches native composition from verified story bindings', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-native-word-run-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const writer = await createLeasedTestProjectRepository(root);
+  await writer.ensureInitialized();
+  const project = writer.createProject({ name: 'Structured fixture', publicationTitle: 'Fixture' });
+  const docx = await JSZip.loadAsync(await buildSyntheticDocxBuffer('plain-article'));
+  const ns = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  docx.file('word/document.xml', '<w:document xmlns:w="' + ns + '"><w:body>' +
+    '<w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r></w:p>' +
+    '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Hücre</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>');
+  docx.file('word/footnotes.xml', '<w:footnotes xmlns:w="' + ns + '"><w:footnote w:id="2">' +
+    '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r></w:p></w:footnote></w:footnotes>');
+  const layout = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('turkish-multipage-base'));
+  const spread = 'Spreads/Spread_u101.xml';
+  layout.file(spread, (await layout.file(spread)!.async('string')).replace(/<Rectangle Self="rect_hero_12"[^]*?<\/Rectangle>/, ''));
+  const { file: word } = await writer.ingestBuffer(project.projectId, 'structured.docx', await docx.generateAsync({ type: 'nodebuffer' }), false);
+  const { file: idml } = await writer.ingestBuffer(project.projectId, 'template.idml', await layout.generateAsync({ type: 'nodebuffer' }), false);
+  await releaseLeasedTestProjectRepository(writer);
+
+  const started = runCliJson(root, ['issue', 'produce', '-'], {
+    recipe: {
+      requestKey: randomUUID(),
+      nativeWordStructures: true,
+      layout: { layoutFileId: idml.fileId, layoutSha256: idml.sha256 },
+      source: {
+        kind: 'new', projectId: project.projectId, issueTitle: 'Structured issue', issueNumber: '97',
+        targetPageBudget: 16,
+        manuscripts: [{ fileId: word.fileId, sourceSha256: word.sha256, section: 'Articles' }],
+      },
+    },
+    allowedStages: ['create_issue'],
+    maxProposals: 1,
+  });
+  assert.equal(started.data.proposed, 1, JSON.stringify(started.data));
+  const transport = InMemoryTransport.createLinkedPair();
+  const env = { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto', [LEGACY_STDIO_OPT_IN_ENV_VAR]: '1' };
+  const server = await startStdioMcpServer({ env, transport: transport[1] });
+  const client = new Client({ name: 'structural-test', version: '1.0.0' });
+  await client.connect(transport[0]);
+  t.after(async () => { await client.close(); await server.server.close(); });
+  const projectId = project.projectId;
+  const planningRepo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  await planningRepo.ensureInitialized();
+  const planId = planningRepo.getProjectOverview(projectId)!.issuePlans.find(plan => plan.issueNumber === '97')!.planId;
+  const layoutRef = { layoutFileId: idml.fileId, layoutSha256: idml.sha256 };
+  const targets = await callMcpJson<{ items: Array<{ storyRef: string }> }>(client, 'inspect_layout_targets', {
+    projectId, planId, expectedVersion: 1, ...layoutRef, view: 'stories',
+  });
+  const binding = await callMcpJson<{ state: string }>(client, 'propose_story_bindings', {
+    requestKey: randomUUID(), projectId, planId, expectedVersion: 1, ...layoutRef,
+    assignments: [{ fileId: word.fileId, sourceSha256: word.sha256, storyRef: targets.items[0]!.storyRef }],
+  });
+  assert.equal(binding.state, 'applied');
+  const nativeRun = await callMcpJson<{ runRef: string }>(client, 'start_issue_run', {
+    requestKey: randomUUID(), nativeWordStructures: true, layout: layoutRef,
+    source: { kind: 'existing', projectId, planId, expectedVersion: 2 },
+  });
+  const selection = { projectId, runRef: nativeRun.runRef };
+  const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  await repo.ensureInitialized();
+  const stages = await inspectNativeStages(root, repo, selection);
+  assert.equal(stages.nextNativeStage, 'native_compose');
+  const runner = createMockNativeRunner();
+  for (const override of [{ nativeDocumentPath: null }, { nativeDocumentPath: '/other' }, { nativeDocumentId: 42 }]) {
+    await assert.rejects(advanceNativeStage(root, repo, selection, { env, runner, ...override }),
+      /NATIVE_WORD_LAYOUT_AUTOMATIC_DERIVATIVE_REQUIRED/);
+  }
+  const result = await advanceNativeStage(root, repo, selection, {
+    env: { FOLIOWEAVE_LOCAL_MODE: 'auto' },
+    runner: async request => {
+      if (request.params.operation === 'compose-multi-article') {
+        const [article] = request.params.articles as Array<{ blocks: Array<{ footnotes?: unknown; rows?: unknown }> }>;
+        assert.deepEqual(article?.blocks[0]?.footnotes, [{ anchorUtf16: 4, text: 'Dipnot.' }]);
+        assert.deepEqual(article?.blocks[1]?.rows, [['Hücre']]);
+      }
+      return runner(request);
+    },
+  });
+  assert.equal(result.record.status, 'completed');
+  assert.equal(repo.listIssueCompositions(project.projectId).length, 0);
+  await advanceNativeStage(root, repo, selection, { env, runner, stage: 'native_reflow' });
+  await advanceNativeStage(root, repo, selection, { env, runner, stage: 'native_image_qc' });
+  assert.equal((await inspectNativeImageQc(root, repo, selection)).nativeStage?.status, 'completed');
+  await advanceNativeStage(root, repo, selection, { env, runner, stage: 'native_toc_convergence' });
+  assert.equal((await inspectNativeTocAndFolios(root, repo, selection)).convergence?.converged, true);
 });
