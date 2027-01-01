@@ -203,6 +203,7 @@ export const IdmlValidationFindingSchema = z.object({
     'AMBIGUOUS_RESOLUTION',
     'UNSUPPORTED_CONSTRUCT',
     'MISSING_DESIGNMAP_TARGET',
+    'UNDECLARED_SPREAD_ENTRY',
     'UNLINKED_IMAGE_ASSET',
     'ARCHIVE_SECURITY_NOTICE',
   ]),

@@ -76,6 +76,7 @@ export interface PreparedDocxTable {
   unsupportedConstructs: string[];
   gridColumnCount?: number;
   cellSourceMap?: PreparedDocxCellSourceMapEntry[];
+  headerRowIndices?: number[];
 }
 
 export interface ActiveVerticalMerge {
@@ -119,6 +120,7 @@ export interface TableAccumulator {
   priorVerticalMerges: Map<number, ActiveVerticalMerge>;
   declaredGridCols: number | null;
   expectedRowGridWidth: number | null;
+  headerRowIndices: number[];
 }
 
 export interface RowMergeTracker {
@@ -185,6 +187,7 @@ export function createTableAccumulator(): TableAccumulator {
     priorVerticalMerges: new Map<number, ActiveVerticalMerge>(),
     declaredGridCols: null,
     expectedRowGridWidth: null,
+    headerRowIndices: [],
   };
 }
 

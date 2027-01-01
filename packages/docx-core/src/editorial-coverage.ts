@@ -1,7 +1,17 @@
+import { inventoryWordTextBoxes } from './text-box-inventory.ts';
+import { findEmptyMarginParts, omitEmptyMarginReferences } from './empty-margin-parts.ts';
+import { parseDocxDocumentBody } from './document-body.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
-import { getAttr, getChildren, getTagName, type OrderedXmlNode } from './ooxml-traversal.ts';
+import {
+  extractSpecialInlineToken,
+  getAttr,
+  getChildren,
+  getTagName,
+  hasUnmappedNoteContent,
+  type OrderedXmlNode,
+} from './ooxml-traversal.ts';
 import type { DocxFidelityBlock } from './compiler/ir-types.ts';
 
 const FEATURES = {
@@ -69,16 +79,30 @@ const FEATURES = {
 
 const CAPTURABLE_KINDS = new Set(['text_box', 'equation', 'comment', 'content_control']);
 const CAPTURE_TEXT_TAGS = new Set(['w:t', 'm:t', 'w:delText']);
-const NON_TEXT_CONTAINER_TAGS = new Set(['w:pPr', 'w:rPr', 'w:sectPr']);
-const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
-  'w:tab': '\t',
-  'w:br': '\n',
-  'w:cr': '\n',
-};
+const NON_TEXT_CONTAINER_TAGS = new Set([
+  'w:pPr',
+  'w:rPr',
+  'w:sectPr',
+  'w:del',
+  'w:moveFrom',
+  'w:delText',
+  'w:instrText',
+  'w:delInstrText',
+  'w:drawing',
+  'w:pict',
+  'w:txbxContent',
+  'mc:AlternateContent',
+]);
 const INLINE_LITERAL_CHARS: Record<string, string> = {
   'w:tab': '\t',
   'w:noBreakHyphen': '\u2011',
   'w:softHyphen': '\u00ad',
+};
+const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
+  ...INLINE_LITERAL_CHARS,
+  'w:ptab': '\t',
+  'w:br': '\n',
+  'w:cr': '\n',
 };
 const DEFAULT_TRUE_VALUES = new Set(['1', 'true', 'on']);
 const STYLE_TYPES = new Set(['paragraph', 'character']);
@@ -126,6 +150,7 @@ interface CoverageState {
   captured: number;
   omittedFragments: number;
   visited: number;
+  ignoredMarginParts: Set<string>;
   usedStyles: Map<string, number>;
   styles: Map<string, { base: string | null; features: string[] }>;
 }
@@ -276,6 +301,11 @@ function handleInlineControlTag(
   }
   if (Object.hasOwn(INLINE_LITERAL_CHARS, tag)) {
     target.text?.push(INLINE_LITERAL_CHARS[tag]);
+    return;
+  }
+  if (tag === 'w:sym' || tag === 'w:ptab') {
+    const token = extractSpecialInlineToken(node);
+    if (token?.text) target.text?.push(token.text);
   }
 }
 
@@ -296,7 +326,7 @@ function walkXmlNode(state: CoverageState, node: OrderedXmlNode, target: WalkTar
   if (!tag) return;
   checkNodeNamespace(state, node, target);
   recordFeatureForTag(state, node, tag, target);
-  if (tag === 'w:t') {
+  if (tag === 'w:t' || tag === 'm:t') {
     handleTextNodeTag(state, node, target);
     return;
   }
@@ -313,13 +343,12 @@ function resolveDocumentBodyNode(
   state: CoverageState,
   xml: ReadonlyMap<string, string>
 ): OrderedXmlNode {
-  const document = xml.get(MAIN_DOCUMENT_PATH);
-  if (!document) throw new Error('WORD_DOCUMENT_MISSING');
-  const roots = parseSafeDocxXml<OrderedXmlNode[]>(document, MAIN_DOCUMENT_PATH).filter(
+  const roots = parseDocxDocumentBody(xml).filter(
     (n) => getTagName(n) === 'w:document'
   );
   if (roots.length !== 1) throw new Error('WORD_DOCUMENT_AMBIGUOUS');
   if (roots[0][':@']?.['@_xmlns:w'] !== WORD_NAMESPACE) flagFinding(state, 'namespace', 'body');
+  for (const path of omitEmptyMarginReferences(roots[0]!, findEmptyMarginParts(xml))) state.ignoredMarginParts.add(path);
   const bodies = getChildren(roots[0]).filter((n) => getTagName(n) === 'w:body');
   if (bodies.length !== 1) throw new Error('WORD_BODY_AMBIGUOUS');
   return bodies[0];
@@ -396,12 +425,20 @@ function scanDocumentBody(
   blocks: readonly DocxFidelityBlock[]
 ): number {
   const body = resolveDocumentBodyNode(state, xml);
+  const bodyBlocks = blocks.filter((block) => block.sourcePart === MAIN_DOCUMENT_PATH);
   let position = 0;
   for (const child of getChildren(body)) {
-    position = scanBodyChild(state, child, blocks, position);
+    position = scanBodyChild(state, child, bodyBlocks, position);
   }
-  if (position !== blocks.length) flagFinding(state, 'source_block_count', 'body');
+  if (position !== bodyBlocks.length) flagFinding(state, 'source_block_count', 'body');
   return position;
+}
+
+function startsWithAutomaticMarker(note: OrderedXmlNode, part: 'footnotes' | 'endnotes') {
+  const paragraph = getChildren(note).find(n => getTagName(n) === 'w:p');
+  const run = paragraph && getChildren(paragraph).find(n => getTagName(n) === 'w:r');
+  const first = run && getChildren(run).find(n => getTagName(n) && getTagName(n) !== 'w:rPr');
+  return first && getTagName(first) === (part === 'footnotes' ? 'w:footnoteRef' : 'w:endnoteRef');
 }
 
 function scanAuxiliaryNoteRoot(
@@ -415,6 +452,12 @@ function scanAuxiliaryNoteRoot(
     const type = getAttr(note, 'w:type');
     if (type === 'separator' || type === 'continuationSeparator') continue;
     flagFinding(state, 'note_definition', part);
+    if (!startsWithAutomaticMarker(note, part)) flagFinding(state, 'note_marker_position', part);
+    if (hasUnmappedNoteContent(note)) {
+      const kind = 'unmapped_note_content';
+      flagFinding(state, kind, part);
+      captureReviewFragment(state, note, { kind, part, position: 0 });
+    }
     walkXmlNode(state, note, { part, position: 0 });
   }
 }
@@ -438,6 +481,7 @@ function scanAuxiliaryPartRoot(
 
 function scanAuxiliaryParts(state: CoverageState, xml: ReadonlyMap<string, string>): void {
   for (const [path, content] of xml) {
+    if (state.ignoredMarginParts.has(path)) continue;
     const match = /^word\/(header|footer|comments|footnotes|endnotes)\d*\.xml$/i.exec(path);
     if (!match) continue;
     const part = match[1].toLowerCase();
@@ -566,6 +610,7 @@ export async function editorialCoverage(bytes: Buffer, blocks: readonly DocxFide
     captured: 0,
     omittedFragments: 0,
     visited: 0,
+    ignoredMarginParts: new Set(),
     usedStyles: new Map(),
     styles: new Map(),
   };
@@ -580,6 +625,7 @@ export async function editorialCoverage(bytes: Buffer, blocks: readonly DocxFide
     bodyBlocks,
     paragraphs: state.paragraphs,
     reviewFragments: state.reviewFragments,
+    textBoxes: inventoryWordTextBoxes(xml),
     omittedFragments: state.omittedFragments,
     findings: [...state.findings.values()],
     requiresReview: state.findings.size > 0,

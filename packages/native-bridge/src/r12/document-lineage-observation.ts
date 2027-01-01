@@ -1,9 +1,9 @@
+import { readPagedComposedInspection } from './paged-composed-inspection.ts';
 import { createHash } from 'node:crypto';
 import type { AppleEventScriptRunner } from '../appleevent-runner.ts';
 import type { ComposedIdmlPreDispatchResult } from '../composed-idml-pre-dispatch.ts';
 import {
   ComposedIdmlVerificationError,
-  NativeComposedInspectionReportSchema,
   type NativeComposedInspectionReport,
   type NativeComposedStory,
   type NativeComposedTextFrame,
@@ -43,30 +43,7 @@ export async function inspectComposedNativeDocument(
     params.expectedPath = options.targetDocument.filePath;
   }
 
-  const dispatch = await options.runner({
-    runDir: options.runDir,
-    stepName: options.stepName,
-    params,
-    timeoutMs: options.timeoutMs ?? 15_000,
-  });
-
-  const raw = dispatch.parsedResult;
-  if (!raw || raw.ok !== true) {
-    throw new ComposedIdmlVerificationError(
-      'NATIVE_COMPOSED_INSPECTION_FAILED',
-      `inspect-composed-document failed for step "${options.stepName}": ${String(raw?.error ?? 'no response')}`,
-    );
-  }
-
-  const parsed = NativeComposedInspectionReportSchema.safeParse(raw);
-  if (!parsed.success) {
-    throw new ComposedIdmlVerificationError(
-      'NATIVE_COMPOSED_INSPECTION_FAILED',
-      `Invalid inspect-composed-document payload on step "${options.stepName}": ${parsed.error.message}`,
-    );
-  }
-
-  return parsed.data;
+  return readPagedComposedInspection(options, params);
 }
 
 function failInspection(reason: string): never {
@@ -198,6 +175,10 @@ function validateLinkInventory(report: NativeComposedInspectionReport) {
     : -1;
   if (!links || links.total !== expectedTotal) {
     return failInspection('INCOMPLETE_NATIVE_LINK_INVENTORY');
+  }
+  const roots = links.roots;
+  if (roots && roots.inside + roots.outside + roots.unresolved !== links.total - links.embedded) {
+    return failInspection('INCOMPLETE_NATIVE_LINK_ROOTS');
   }
   const reviewCounts = [links.missing, links.modified, links.unknown];
   if (reviewCounts.some((count) => Boolean(count))) {
