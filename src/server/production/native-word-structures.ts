@@ -1,3 +1,4 @@
+import { wordGrid } from './word-grid.ts';
 import { resolveNativeMarginFolios } from '../../../packages/docx-core/src/native-margin-folios.ts';
 import { buildDocxContentLedger } from '../../../packages/docx-core/src/index.ts';
 import type { ContentLedgerBlock, ContentLedgerCell, ContentLedgerNote, DocxContentLedger } from '../../../packages/docx-core/src/content-ledger.ts';
@@ -8,9 +9,10 @@ import { projectNativeWordTextBoxes } from './native-word-text-boxes.ts';
 import { nativeParagraphText, projectWordRuns, reviewRequired } from './native-word-emphasis.ts';
 
 const representedFindings = new Set([
-  'footnote-reference',
+  'simple-field-instruction', 'field:hyperlink', 'hyperlink', 'hyperlink-not-representable-in-native-placement',
+  'footnote-reference', 'endnote-reference', 'unhandled-word-element:w:endnoteRef', 'note:endnote:unsupported-note-content',
   'unhandled-word-element:w:footnoteRef',
-  'table-layout-requires-review',
+  'table-layout-requires-review', 'merged-or-spanned-table-cell:w:gridSpan', 'merged-or-spanned-table-cell:w:vMerge',
   'note:footnote:unsupported-note-content',
   'run-property:w:vertAlign',
 ]);
@@ -68,6 +70,7 @@ function isAccountedBoxFinding(finding: LossFinding, index: ReturnType<typeof bo
 }
 
 function isAccountedProperty(code: string, ctx: Projection) {
+  if (/^character-style(?:-not-representable-in-native-placement)?:[^\x00-\x1F]{1,128}$/.test(code)) return true;
   return representedFindings.has(code) || (ctx.templateTypography && ctx.typography.allowed.has(code));
 }
 
@@ -78,21 +81,38 @@ function isReplacedFolio(finding: LossFinding, ctx: Projection) {
 function assertSupportedStructure(artifact: CompiledArticleArtifact, ctx: Projection) {
   const { boxes } = ctx;
   if (boxes && artifact.compilation.ir.mediaLibrary.assets.length) reviewRequired();
+  const equations = new Set(artifact.lossReport.findings.filter(f=>f.construct==='m:oMath').map(f=>f.sourcePath));
+  const frozen = ctx.typography.properties.includes('metadata/frozen-field');
   const boxIndex = boxFindingIndex(artifact, boxes);
   for (const finding of artifact.lossReport.findings) {
+    if (ctx.typography.equations && equations.has(finding.sourcePath)) {
+      if (finding.construct === 'm:oMath') continue;
+      // The loss report repeats an unsupported paragraph's classification on its note references.
+      if (finding.blockId && ['endnote-reference','footnote-reference'].includes(finding.construct)) continue;
+    }
+    if (frozen && ['simple-field-instruction','unsupported-field-instruction','field:unknown'].includes(finding.construct)) continue;
     if (isReplacedFolio(finding, ctx)) continue;
     if (isAccountedBoxFinding(finding, boxIndex)) continue;
     if (finding.disposition === 'unsupported' || !isAccountedProperty(finding.construct, ctx)) reviewRequired();
   }
 }
 
+export function allWordTables(ledger: DocxContentLedger) {
+  const tables = ledger.blocks.flatMap(block=>block.table ? [block.table] : []);
+  for (const table of tables) {
+    for (const row of table.rows) for (const cell of row.cells) tables.push(...cell.nestedTables);
+  }
+  return tables;
+}
+
 function countVerticalRuns(ledger: DocxContentLedger, part: string, kind: string) {
-  if (part === 'footnotes') return ledger.notes.flatMap(note => note.runs)
+  if (part === 'footnotes' || part === 'endnotes') return ledger.notes.filter(note=>note.kind+'s'===part).flatMap(note => note.runs)
     .filter(run => run.formattingHints?.vertAlign === kind).length;
   if (part !== 'body') return 0;
-  return ledger.blocks.flatMap(block => block.table
-    ? block.table.rows.flatMap(row => row.cells.flatMap(cell => cell.paragraphs.flatMap(p => p.runs)))
-    : block.runs).filter(run => run.formattingHints?.vertAlign === kind).length;
+  const cells = allWordTables(ledger).flatMap(table => table.rows.flatMap(row => row.cells));
+  const runs = cells.flatMap(cell => cell.paragraphs.flatMap(p => p.runs));
+  return ledger.blocks.flatMap(block => block.table ? [] : block.runs).concat(runs)
+    .filter(run => run.formattingHints?.vertAlign === kind).length;
 }
 
 function assertBoxCoverage(finding: Coverage, boxes: BoxProjection | null) {
@@ -107,13 +127,25 @@ function assertInlineCoverage(finding: Coverage, ledger: DocxContentLedger, boxe
   if (countVerticalRuns(ledger, finding.part, finding.kind) + boxCount !== finding.count) reviewRequired();
 }
 
-function assertCoverage(findings: readonly Coverage[], ledger: DocxContentLedger, boxes: BoxProjection | null) {
-  const counts = new Map([
-    ['body/table', ledger.blocks.filter(block => block.table).length],
-    ['body/footnote', ledger.blocks.reduce((sum, block) => sum + block.noteReferences.length, 0)],
-    ['footnotes/note_definition', ledger.notes.length],
-    ['footnotes/note_marker', ledger.notes.length],
-  ]);
+function assertCoverage(findings: readonly Coverage[], ledger: DocxContentLedger, boxes: BoxProjection | null, equations:number) {
+  const tables = allWordTables(ledger);
+  const counts = new Map([['body/table',tables.length]]);
+  counts.set('body/equation',equations);
+  counts.set('body/field',ledger.blocks.flatMap(b=>b.fieldReferences ?? []).length);
+  const links = ledger.blocks.flatMap(b => b.hyperlinks).concat(tables.flatMap(t =>
+    t.rows.flatMap(row => row.cells.flatMap(c => c.paragraphs.flatMap(p => p.hyperlinks)))));
+  counts.set('body/hyperlink', links.length);
+  for (const kind of ['footnote','endnote']) {
+    counts.set(kind+'s/field',ledger.notes.filter(n=>n.kind===kind).flatMap(n=>n.fieldReferences ?? []).length);
+    const refs = ledger.notes.filter(n=>n.kind===kind).flatMap(n=>n.hyperlinks);
+    counts.set(kind+'s/hyperlink', refs.length);
+    links.push(...refs);
+    const total=ledger.notes.filter(note=>note.kind===kind).length;
+    counts.set('body/'+kind,ledger.blocks.flatMap(block=>block.noteReferences).filter(ref=>ref.kind===kind).length);
+    counts.set(kind+'s/note_definition',total);
+    counts.set(kind+'s/note_marker',total);
+  }
+  if (links.some(link => !link.target || !link.displayText)) reviewRequired();
   for (const finding of findings) {
     const key = finding.part + '/' + finding.kind;
     if (!counts.has(key)) assertInlineCoverage(finding, ledger, boxes);
@@ -123,58 +155,57 @@ function assertCoverage(findings: readonly Coverage[], ledger: DocxContentLedger
   if ([...counts.values()].some(count => count > 0)) reviewRequired();
 }
 
-function isUnmergedCell(cell: SourceCell, column: number) {
-  return cell.gridStart === column && cell.gridSpan === 1 && (cell.rowSpan ?? 1) === 1 &&
-    cell.horizontalMerge === 'none' && cell.verticalMerge === 'none';
-}
+type Nested = NonNullable<ComposeMultiArticleBlockInput['nested']>[number];
 
-function tableWidth({ table }: SourceTable) {
-  const headers=table.headerRowIndices ?? [];
-  if (headers.length>=table.rows.length || headers.some((row,index)=>row!==index)) return reviewRequired();
-  const columns = table.rows[0]?.cells.length;
-  if (!columns || table.rows.some(row => row.cells.length !== columns)) return reviewRequired();
-  return columns;
-}
-
-function rectangularRows(block: SourceTable, source: ContentLedgerBlock) {
-  const columns = tableWidth(block);
-  const rows = source.table?.rows;
-  if (rows?.length !== block.table.rows.length) return reviewRequired();
-  if (rows.some(row => row.cells.length !== columns)) reviewRequired();
-  return rows;
+function cellParts(cell: ContentLedgerCell, expected: SourceCell) {
+  if (expected.noteReferences?.length || cell.text !== expected.text) return reviewRequired();
+  if (cell.nestedTables.length !== expected.nestedTables.length) return reviewRequired();
+  if (cell.contents.length !== expected.contents.length) return reviewRequired();
+  return cell.contents.map((item,i)=>{
+    if (item.kind !== expected.contents[i].kind) return reviewRequired();
+    return item.kind==='paragraph' ? item.paragraph.text : '';
+  });
 }
 
 function projectCell(cell: ContentLedgerCell, expected: SourceCell, ctx: Projection) {
-  if (expected.nestedTables.length || expected.noteReferences?.length) return reviewRequired();
-  if (cell.text !== expected.text) return reviewRequired();
-  const paragraphs = cell.paragraphs.map(p => p.text);
-  if (paragraphs.join('\n') !== cell.text) return reviewRequired();
+  const parts=cellParts(cell,expected);
   const runs = cell.paragraphs.flatMap(p => {
-    if (p.styleName || p.unsupportedConstructs.some(code => !isAccountedProperty(code, ctx))) reviewRequired();
+    if (p.fieldReferences?.length || p.styleName || p.unsupportedConstructs.some(code => !isAccountedProperty(code, ctx))) reviewRequired();
     return p.runs;
   });
-  return {
-    text: nativeParagraphText(paragraphs),
-    emphasis: projectWordRuns(paragraphs, runs, ctx.templateTypography),
-  };
+  return {parts,text:nativeParagraphText(parts),emphasis:projectWordRuns(parts,runs,ctx.templateTypography)};
 }
 
-function projectTable(block: SourceTable, source: ContentLedgerBlock, ctx: Projection): ComposeMultiArticleBlockInput {
+function projectTableData(table: SourceTable['table'], source: ContentLedgerBlock['table'], ctx: Projection, depth:number): ComposeMultiArticleBlockInput {
+  if (depth>8) return reviewRequired();
   const cellEmphasis: CellEmphasis[] = [];
-  const rows = rectangularRows(block, source).map(({ cells }, row) => cells.map((cell, column) => {
-    const expected = block.table.rows[row].cells[column];
-    if (!isUnmergedCell(expected, column)) return reviewRequired();
-    const { text, emphasis } = projectCell(cell, expected, ctx);
-    if (emphasis.length) cellEmphasis.push({ row, column, emphasis });
-    return text;
-  }));
-  const headerRows=block.table.headerRowIndices?.length;
-  return { kind: 'table', rows, ...(headerRows && {headerRows}), ...(cellEmphasis.length && { cellEmphasis }) };
+  const nested:Nested[]=[];
+  const {width, merges} = wordGrid(table);
+  if (!source || source.rows.length !== table.rows.length) return reviewRequired();
+  const rows = source.rows.map(({ cells }, row) => {
+    if (cells.length !== table.rows[row].cells.length) return reviewRequired();
+    const values = Array<string>(width).fill('');
+    cells.forEach((cell, ordinal) => {
+      const expected = table.rows[row].cells[ordinal];
+      const column = expected.gridStart;
+      const { text, emphasis, parts } = projectCell(cell, expected, ctx);
+      if (emphasis.length) cellEmphasis.push({ row, column, emphasis });
+      let child=0,anchorUtf16=0;
+      cell.contents.forEach((item,index)=>{
+        if(item.kind==='table') nested.push({row,column,anchorUtf16,
+          table:projectTableData(expected.nestedTables[child++],item.table,ctx,depth+1)});
+        anchorUtf16+=parts[index].length+1;
+      });
+      values[column] = text;
+    });
+    return values;
+  });
+  const headerRows=table.headerRowIndices?.length;
+  return {kind:'table',rows,...(merges.length && {merges}),...(headerRows && {headerRows}),...(cellEmphasis.length && {cellEmphasis}),...(nested.length && {nested})};
 }
 
 function assertNoteContent(note: ContentLedgerNote, ctx: Projection) {
   if (note.unsupportedConstructs.some(code => !isAccountedProperty(code, ctx))) reviewRequired();
-  if (note.hyperlinks.length || note.fieldReferences?.length) reviewRequired();
   if (note.media.length) reviewRequired();
   if (note.noteReferences.length || note.revisions.length) reviewRequired();
 }
@@ -184,15 +215,16 @@ function projectFootnote(
   sourceId: string,
   ctx: Projection,
 ) {
-  const note = ctx.notes.get(reference.noteId);
-  if (!note || reference.kind !== 'footnote' || note.kind !== reference.kind) return reviewRequired();
+  const note = ctx.notes.get(reference.kind+':'+reference.noteId);
+  if (!note || note.kind !== reference.kind) return reviewRequired();
   if (note.referencedBy.length !== 1 || note.referencedBy[0] !== sourceId) return reviewRequired();
   assertNoteContent(note, ctx);
-  const paragraphs = ctx.typography.noteParagraphs.get(note.id);
+  const paragraphs = ctx.typography.noteParagraphs.get(note.kind+':'+note.id);
   if (!paragraphs || paragraphs.join('\n') !== note.text || !note.text.trim()) return reviewRequired();
-  const emphasis = projectWordRuns(paragraphs, note.runs, ctx.templateTypography);
-  ctx.notes.delete(note.id);
-  return { text: nativeParagraphText(paragraphs), anchorUtf16: reference.anchorUtf16, ...(emphasis.length && { emphasis }) };
+  const emphasis = projectWordRuns(paragraphs, note.runs, ctx.templateTypography, note.fieldReferences);
+  ctx.notes.delete(note.kind+':'+note.id);
+  const startAt = ctx.typography.starts.get('w:'+note.kind+'Pr');
+  return { ...(startAt && {startAt}), ...(note.kind==='endnote' && {kind:'endnote' as const}), text: nativeParagraphText(paragraphs), anchorUtf16: reference.anchorUtf16, ...(emphasis.length && { emphasis }) };
 }
 
 function paragraphFootnotes(block: SourceParagraph, source: ContentLedgerBlock, ctx: Projection) {
@@ -200,7 +232,7 @@ function paragraphFootnotes(block: SourceParagraph, source: ContentLedgerBlock, 
   return block.noteReferences.map((reference, index) => {
     const marker = source.noteReferences[index];
     if (reference.anchorCodePoint === null || reference.anchorUtf16 > block.text.length) return reviewRequired();
-    if (marker?.noteId !== reference.noteId || marker.startUtf16 !== reference.anchorUtf16) return reviewRequired();
+    if (marker?.kind !== reference.kind || marker.noteId !== reference.noteId || marker.startUtf16 !== reference.anchorUtf16) return reviewRequired();
     return projectFootnote(reference, source.id, ctx);
   });
 }
@@ -216,7 +248,9 @@ function assignParagraphBoxes(block: SourceParagraph, ctx: Projection) {
 
 function projectParagraph(block: SourceParagraph, source: ContentLedgerBlock, ctx: Projection): ComposeMultiArticleBlockInput {
   if (ctx.typography.bodyText.get(block.sourceOrder) !== block.text || source.text !== block.text) return reviewRequired();
-  const emphasis = projectWordRuns([block.text], source.runs, ctx.templateTypography);
+  const emphasis = projectWordRuns([block.text], source.runs, ctx.templateTypography, source.fieldReferences);
+  emphasis.push(...(ctx.typography.scripts.get(block.sourceOrder) ?? []));
+  emphasis.sort((a,b)=>a.startUtf16-b.startUtf16);
   const footnotes = paragraphFootnotes(block, source, ctx);
   const textBoxes = assignParagraphBoxes(block, ctx);
   return {
@@ -229,7 +263,7 @@ function projectBlock(block: SourceBlock, source: ContentLedgerBlock, ctx: Proje
   if (source?.sourcePath !== block.sourcePath || source.kind !== block.kind) return reviewRequired();
   if (ctx.folioPaths.has(source.sourcePath)) return null;
   switch (block.kind) {
-    case 'table': return projectTable(block, source, ctx);
+    case 'table': return projectTableData(block.table, source.table, ctx, 0);
     case 'paragraph': return projectParagraph(block, source, ctx);
     default: return reviewRequired();
   }
@@ -285,10 +319,10 @@ export async function inspectNativeWordProjection(
   const templateTypography = options.templateTypography === true;
   const ctx: Projection = {
     boxes, templateTypography, typography: await inspectNativeTypography(bytes).catch(reviewRequired),
-    notes: new Map(ledger.notes.map(note => [note.id, note])), assignedBoxes: new Set(),
+    notes: new Map(ledger.notes.map(note => [note.kind+':'+note.id, note])), assignedBoxes: new Set(),
     folioPaths: new Set(replacements.map(row => row.part + '/unmodeled-text')),
   };
-  assertCoverage(findings, ledger, boxes);
+  assertCoverage(findings, ledger, boxes, ctx.typography.equations);
   assertSupportedStructure(artifact, ctx);
   return { blocks: projectBlocks(artifact, ledger, ctx), replacements, properties: ctx.typography.properties };
 }

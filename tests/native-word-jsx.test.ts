@@ -154,3 +154,12 @@ test('Word JSX verifies header rows after reopening without adding body rows',()
   host.tables[0].headerRowCount=0;
   assert.throws(()=>host.reopen(story),/native-reopened-header-mismatch/);
 });
+
+test('nested cell anchors must be ordered UTF-16 boundaries before the first native write', () => {
+  const host = wordHost();
+  const child = (anchorUtf16: number) => ({ row: 0, column: 0, anchorUtf16, table: { kind: 'table', rows: [['inside']] } });
+  for (const nested of [[child(2)], [child(3), child(1)], [child(3), child(3)], [{ ...child(1), row: 1 }]]) {
+    assert.throws(() => host.compose([{ text: 'new' }, { kind: 'table', rows: [['A😀B']], nested }]), /native-nested-anchor/);
+    assert.equal(host.story.contents, 'initial');
+  }
+});

@@ -1,3 +1,5 @@
+import {frozenMetadata} from '../production/frozen-word-fields.ts';
+import {scriptEquation} from '../../../packages/docx-core/src/script-equation.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { parseDocxDocumentBody } from '../../../packages/docx-core/src/document-body.ts';
@@ -321,7 +323,7 @@ async function openTransferXml(bytes: Buffer, ignoreBodyCursor = false) {
   const bodies = childElements(roots[0]).filter((node) => getTagName(node) === 'w:body');
   if (bodies.length !== 1) refuseTransfer();
 
-  return { entries, body: bodies[0], document: roots[0] };
+  return { entries, body: bodies[0], document: roots[0], settings:parts.get('word/settings.xml') };
 }
 
 // Bind every non-body part, all properties and run boundaries. Mask only
@@ -444,7 +446,38 @@ function inspectNativeRunProperties(node: OrderedXmlNode, state: TransferInspect
   }
 }
 
-function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionState): string {
+function inspectLink(node: OrderedXmlNode, state: TransferInspectionState) {
+  const attrs = node[':@'] ?? {};
+  if (!attrs['@_r:id'] || Object.keys(attrs).some(k => k !== '@_r:id' && k !== '@_w:history')) refuseTransfer();
+  const runs = childElements(node);
+  if (!runs.length || runs.some(run => getTagName(run) !== 'w:r')) refuseTransfer();
+  const text = runs.map(run => inspectNativeRun(run,state)).join('');
+  if (!text) refuseTransfer();
+  return text;
+}
+
+function inspectStaticField(child: OrderedXmlNode, state: TransferInspectionState) {
+  const runs = childElements(child);
+  const attrs = child[':@'] ?? {};
+  if (Object.keys(attrs).some(k=>k!=='@_w:instr' && k!=='@_w:fldLock')) refuseTransfer();
+  if (frozenMetadata(String(attrs['@_w:instr'] ?? ''))) {
+    if (!['true','1','on'].includes(String(attrs['@_w:fldLock']))) refuseTransfer();
+    state.properties.add('metadata/frozen-field');
+  }
+  if (!runs.length || runs.some(run=>getTagName(run)!=='w:r')) refuseTransfer();
+  return runs.map(run=>inspectNativeRun(run,state)).join('');
+}
+
+type Scripts = NonNullable<ReturnType<typeof scriptEquation>>['spans'];
+
+function inspectMath(child:OrderedXmlNode, offset:number, scripts?:Scripts) {
+  const value = scriptEquation(child,offset);
+  if (!value || !scripts) refuseTransfer();
+  scripts.push(...value.spans);
+  return value.text;
+}
+
+function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionState, scripts?:Scripts): string {
   let text = '';
   for (const child of childElements(node)) {
     const name = getTagName(child);
@@ -452,6 +485,9 @@ function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionS
     else if (name === 'w:bookmarkStart' || name === 'w:bookmarkEnd') recordCursorMarker(child, state);
     else if (name === 'w:proofErr') inspectRunPart(child, state);
     else if (name === 'w:r') text += inspectNativeRun(child, state);
+    else if (name === 'w:hyperlink') text += inspectLink(child,state);
+    else if (name === 'w:fldSimple') text += inspectStaticField(child,state);
+    else if (name === 'm:oMath') text += inspectMath(child,text.length,scripts);
     else if (name !== 'mc:AlternateContent') refuseTransfer();
   }
   state.paragraphs.push(text);
@@ -465,7 +501,12 @@ function inspectNativeRun(run: OrderedXmlNode, state: TransferInspectionState): 
   for (const part of parts) {
     switch (getTagName(part)) {
       case 'w:rPr': inspectNativeRunProperties(part, state); break;
+      case 'w:endnoteReference':
       case 'w:footnoteReference':
+        if (getAttr(part, 'w:customMarkFollows') !== null) refuseTransfer();
+        assertLeaf(part);
+        break;
+      case 'w:endnoteRef':
       case 'w:footnoteRef': assertLeaf(part); break;
       case 'w:drawing':
       case 'mc:AlternateContent': break;
@@ -479,33 +520,77 @@ function inspectTableTypography(node: OrderedXmlNode, state: TransferInspectionS
   for (const child of childElements(node)) {
     const tag = getTagName(child);
     if (tag === 'w:p') inspectNativeParagraph(child, state);
-    if (tag === 'w:tr' || tag === 'w:tc') inspectTableTypography(child, state);
+    if (tag === 'w:tr' || tag === 'w:tc' || tag === 'w:tbl') inspectTableTypography(child, state);
   }
 }
 
 function inspectBodyTypography(body: OrderedXmlNode, state: TransferInspectionState) {
   const bodyText = new Map<number, string>();
+  const scripts = new Map<number,Scripts>();
   let position = 0;
   for (const node of childElements(body)) {
     const tag = getTagName(node);
     if (tag === 'w:sectPr') continue;
-    if (tag === 'w:p') bodyText.set(position, inspectNativeParagraph(node, state));
+    if (tag === 'w:p') {
+      const ranges:Scripts=[];
+      bodyText.set(position, inspectNativeParagraph(node, state, ranges));
+      scripts.set(position,ranges);
+    }
     else if (tag === 'w:tbl') inspectTableTypography(node, state);
     else refuseTransfer();
     position++;
   }
-  return bodyText;
+  return {bodyText,scripts};
+}
+
+// Adobe generates the label at the start of the note. A displaced or
+// repeated marker cannot be represented by that native label.
+function assertNoteLabel(paragraphs: OrderedXmlNode[], kind: string) {
+  const first = paragraphs[0];
+  if (!first) refuseTransfer();
+  const parts = childElements(first).filter(node => getTagName(node) === 'w:r')
+    .flatMap(childElements).filter(part => getTagName(part) !== 'w:rPr');
+  if (!parts.length || getTagName(parts[0]) !== 'w:' + kind + 'Ref') refuseTransfer();
+}
+
+// InDesign generates its own note labels. Explicit source numbering cannot
+// silently inherit a different template convention.
+function inspectNoteNumbering(body: OrderedXmlNode, settings: string | undefined, kinds: Set<string>) {
+  const roots = settings ? parseSafeDocxXml<OrderedXmlNode[]>(settings,'word/settings.xml') : [];
+  const sections = childElements(body).filter(n=>getTagName(n)==='w:sectPr');
+  const properties = [...roots,...sections].flatMap(childElements).filter(n=>kinds.has(String(getTagName(n))));
+  const starts = new Map<string,number>();
+  for (const property of properties) {
+    const tag = String(getTagName(property));
+    for (const item of childElements(property)) {
+      const name = getTagName(item);
+      if (name==='w:numFmt' || name==='w:numRestart') refuseTransfer();
+      if (name!=='w:numStart') continue;
+      const value = Number(getAttr(item,'w:val'));
+      if (!Number.isInteger(value) || value<1 || value>999 || starts.has(tag)) refuseTransfer();
+      starts.set(tag,value);
+    }
+  }
+  return starts;
 }
 
 export async function inspectNativeTypography(bytes: Buffer) {
-  const { body, entries } = await openTransferXml(bytes, true);
+  const { body, entries, settings } = await openTransferXml(bytes, true);
   const state: TransferInspectionState = { allowed: new Set(), properties: new Set(), paragraphs: [] };
-  const bodyText = inspectBodyTypography(body, state);
+  const {bodyText,scripts} = inspectBodyTypography(body, state);
   const noteParagraphs = new Map<string, string[]>();
-  for (const note of extractRawNotes(entries, 'word/footnotes.xml', 'footnote')) {
-    if (noteParagraphs.has(note.id)) refuseTransfer();
-    noteParagraphs.set(note.id, note.paragraphs.map(p => inspectNativeParagraph(p, state)));
+  for (const kind of ['footnote','endnote'] as const) {
+    for (const note of extractRawNotes(entries, `word/${kind}s.xml`, kind)) {
+      const key = kind + ':' + note.id;
+      if (note.unmappedContent || noteParagraphs.has(key)) refuseTransfer();
+      assertNoteLabel(note.paragraphs, kind);
+      noteParagraphs.set(key, note.paragraphs.map(p => inspectNativeParagraph(p, state)));
+    }
   }
   verifyTransferMetadata(state, entries);
-  return { bodyText, noteParagraphs, allowed: state.allowed, properties: [...state.properties].sort() };
+  const kinds = new Set([...noteParagraphs.keys()].map(key=>'w:'+key.split(':')[0]+'Pr'));
+  const starts = kinds.size ? inspectNoteNumbering(body,settings,kinds) : new Map<string,number>();
+  const equations = childElements(body).filter(n=>getTagName(n)==='w:p')
+    .flatMap(childElements).filter(n=>getTagName(n)==='m:oMath').length;
+  return { bodyText, scripts, starts, noteParagraphs, equations, allowed: state.allowed, properties: [...state.properties].sort() };
 }
