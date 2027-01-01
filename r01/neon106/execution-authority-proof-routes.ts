@@ -21,6 +21,7 @@ import { readNativeDelivery } from '../../src/server/native-issue-delivery.ts';
 import { sha256Utf8NfcJson } from '../../src/server/approval-claim-journal.ts';
 import { strictJsonPreflightMiddleware } from '../../src/server/strict-json-preflight.ts';
 import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
+import { withWriterAuthorityPassthrough } from '../../src/server/writer-authority.ts';
 import { DOWNLOAD_CSP_HEADER, getCookie, type ServerRouteContext } from '../server-context.ts';
 import {
   editorNativeSelection,
@@ -144,32 +145,36 @@ async function handleTailPagesRequest(ctx: ServerRouteContext, req: express.Requ
   res.setHeader('Cache-Control', 'private, no-store');
   const auth = authenticatePairedRequest(ctx, req);
   if (!auth) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
-  try {
-    const result = await tailPages(ctx.dataRoot, ctx.repository, TailPages.parse(req.body));
-    if (ctx.localPairing.authenticate(auth.session)?.actorId !== auth.actor.actorId) throw new Error();
-    if (result.kind === 'preview') return res.json(result);
-    return sendIdmlAttachment(res, 'continuation-', result);
-  } catch {
-    return res.status(409).json({ error: 'MANUAL_CONTINUATION_REQUIRED' });
-  }
+  return withWriterAuthorityPassthrough(
+    async () => {
+      const result = await tailPages(ctx.dataRoot, ctx.repository, TailPages.parse(req.body));
+      if (ctx.localPairing.authenticate(auth.session)?.actorId !== auth.actor.actorId) throw new Error();
+      if (result.kind === 'preview') return res.json(result);
+      return sendIdmlAttachment(res, 'continuation-', result);
+    },
+    () => res.status(409).json({ error: 'MANUAL_CONTINUATION_REQUIRED' }),
+  );
 }
 
 async function handleRetouchedRevisionRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
   res.setHeader('Cache-Control', 'private, no-store');
   const auth = authenticatePairedRequest(ctx, req);
   if (!auth) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
-  try {
-    const result = await retouchedLayout(ctx.repository, RetouchSelection.parse(req.body), true);
-    if (ctx.localPairing.authenticate(auth.session)?.actorId !== auth.actor.actorId) throw new Error();
-    if (result.kind === 'preview') return res.json(result);
-    return sendIdmlAttachment(res, 'revision-', result);
-  } catch (e) {
-    const error =
-      e instanceof Error && /^MANUAL_REVISION_REQUIRED_[0-9]+_[0-9]+$/.test(e.message)
-        ? e.message
-        : 'REVISION_REVIEW_REQUIRED';
-    return res.status(409).json({ error });
-  }
+  return withWriterAuthorityPassthrough(
+    async () => {
+      const result = await retouchedLayout(ctx.repository, RetouchSelection.parse(req.body), true);
+      if (ctx.localPairing.authenticate(auth.session)?.actorId !== auth.actor.actorId) throw new Error();
+      if (result.kind === 'preview') return res.json(result);
+      return sendIdmlAttachment(res, 'revision-', result);
+    },
+    (e) => {
+      const error =
+        e instanceof Error && /^MANUAL_REVISION_REQUIRED_[0-9]+_[0-9]+$/.test(e.message)
+          ? e.message
+          : 'REVISION_REVIEW_REQUIRED';
+      return res.status(409).json({ error });
+    },
+  );
 }
 
 export function registerTailAndRetouchRoutes(ctx: ServerRouteContext): void {
@@ -519,17 +524,18 @@ async function handleNativeProofAccessRequest(
   const valid = () =>
     ctx.localPairing.authenticate(auth.session)?.actorId === auth.actor.actorId &&
     ctx.repository.getIssuePlan(input.planId)?.version === input.expectedVersion;
-  try {
-    const access = await openProofAccessForRun(ctx, productionFailures, {
-      actorId: auth.actor.actorId,
-      key,
-      valid,
-      input,
-    });
-    return res.json(access);
-  } catch {
-    return res.status(409).json({ error: 'PROOF_SHARE_UNAVAILABLE' });
-  }
+  return withWriterAuthorityPassthrough(
+    async () => {
+      const access = await openProofAccessForRun(ctx, productionFailures, {
+        actorId: auth.actor.actorId,
+        key,
+        valid,
+        input,
+      });
+      return res.json(access);
+    },
+    () => res.status(409).json({ error: 'PROOF_SHARE_UNAVAILABLE' }),
+  );
 }
 
 function sendDeliveryContents(
@@ -629,27 +635,28 @@ async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express
   const parsed = deliveryRequestSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'INVALID_DELIVERY_REQUEST' });
 
-  try {
-    const input = parsed.data;
-    const status = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, auth.actor.actorId);
-    const scope = status.scope as ExecutionProjection;
-    if (!isDeliveryRunReady(status, scope, ctx.executionAuthorityRoot, input) || !status.jobId) {
-      throw new Error('DELIVERY_CHANGED');
-    }
-    const result = await readNativeDelivery(
-      ctx.executionAuthorityRoot,
-      ctx.approvalHmacKey,
-      scope.productionRunId,
-      status.jobId,
-      input.derivativeSha256,
-      resolveNativeDeliveryKind(input.kind),
-    );
-    const sessionStillValid = () =>
-      ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId === auth.actor.actorId;
-    return await dispatchNativeDeliveryResponse({ res, repository: ctx.repository, input, result, sessionStillValid });
-  } catch {
-    return res.status(409).json({ error: 'NATIVE_DELIVERY_UNAVAILABLE' });
-  }
+  return withWriterAuthorityPassthrough(
+    async () => {
+      const input = parsed.data;
+      const status = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, auth.actor.actorId);
+      const scope = status.scope as ExecutionProjection;
+      if (!isDeliveryRunReady(status, scope, ctx.executionAuthorityRoot, input) || !status.jobId) {
+        throw new Error('DELIVERY_CHANGED');
+      }
+      const result = await readNativeDelivery(
+        ctx.executionAuthorityRoot,
+        ctx.approvalHmacKey!,
+        scope.productionRunId,
+        status.jobId,
+        input.derivativeSha256,
+        resolveNativeDeliveryKind(input.kind),
+      );
+      const sessionStillValid = () =>
+        ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId === auth.actor.actorId;
+      return await dispatchNativeDeliveryResponse({ res, repository: ctx.repository, input, result, sessionStillValid });
+    },
+    () => res.status(409).json({ error: 'NATIVE_DELIVERY_UNAVAILABLE' }),
+  );
 }
 
 export function registerNativeProofAndDeliveryRoutes(
