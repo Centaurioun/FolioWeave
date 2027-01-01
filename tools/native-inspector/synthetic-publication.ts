@@ -17,8 +17,9 @@ async function secondArticle(source: Buffer) {
   doc.file('word/document.xml', xml.replace(/<w:body>[\s\S]*?<\/w:body>/, '<w:body>' + body + '</w:body>'), dated);
   doc.remove('word/footnotes.xml');
   doc.remove('word/endnotes.xml');
+  doc.remove('word/_rels/endnotes.xml.rels');
   for (const [name, pattern] of [
-    ['word/_rels/document.xml.rels', /<Relationship [^>]*(?:foot|end)notes[^>]*\/>/g],
+    ['word/_rels/document.xml.rels', /<Relationship [^>]*(?:(?:foot|end)notes|hyperlink)[^>]*\/>/g],
     ['[Content_Types].xml', /<Override [^>]*(?:foot|end)notes[^>]*\/>/g],
   ] as const) doc.file(name, (await doc.file(name)!.async('string')).replace(pattern, ''), dated);
   return buffer(doc);

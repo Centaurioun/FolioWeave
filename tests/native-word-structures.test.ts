@@ -192,3 +192,59 @@ test('nested tables preserve interleaved text and siblings in the PDF expectatio
   assert.deepEqual(block.nested?.map(child => child.anchorUtf16), [2, 5]);
   assert.deepEqual(proofParagraphs(block), ['A\nB\nC\nD\nE\nF\nG']);
 });
+
+test('spans preserve physical grid coordinates and reject text in a continuation', async () => {
+  const span = (property: string, text: string) =>
+    '<w:tc><w:tcPr>' + property + '</w:tcPr>' + paragraph(text) + '</w:tc>';
+  const row = (cells: string) => '<w:tr>' + cells + '</w:tr>';
+  const table = (tail: string) => '<w:tbl>' + row(span('<w:gridSpan w:val="2"/>','Başlık')) +
+    row(span('<w:vMerge w:val="restart"/>','A') + span('','B')) +
+    row(span('<w:vMerge/>',tail) + span('','C')) + '</w:tbl>';
+  const [block] = await projectSource(table(''));
+  assert.deepEqual(block.rows, [['Başlık',''],['A','B'],['','C']]);
+  assert.deepEqual(block.merges, [{row:0,column:0,width:2,height:1},{row:1,column:0,width:1,height:2}]);
+  await assert.rejects(projectSource(table('Sakla')), /REQUIRES_REVIEW/);
+});
+
+test('web references preserve the original target and displayed text without fetching the URL', async () => {
+  const body = '<w:p><w:hyperlink r:id="rId1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr>' +
+    '<w:t>İstanbul</w:t></w:r></w:hyperlink></w:p>';
+  const rels = (target:string) => ({'word/_rels/document.xml.rels':
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" ' +
+    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' +
+    target + '" TargetMode="External"/></Relationships>'});
+  const url = 'https://example.org/issue';
+  const [block] = await projectSource(body,rels(url));
+  assert.equal(block.text,'İstanbul');
+  assert.deepEqual(block.emphasis,[{startUtf16:0,endUtf16:8,underline:true,hyperlink:url}]);
+  await assert.rejects(projectSource(body,rels('file:///local')), /REQUIRES_REVIEW/);
+  await assert.rejects(projectSource(body), /REQUIRES_REVIEW/);
+});
+
+test('literal inline math remains in order and structured math stays under review', async () => {
+  const math = (value:string) => '<w:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:r><w:t>A</w:t></w:r><m:oMath>' +
+    value + '</m:oMath><w:r><w:t>B</w:t></w:r></w:p>';
+  const run = '<m:r><m:t>x+y</m:t></m:r>';
+  assert.equal((await projectSource(math(run)))[0].text,'Ax+yB');
+  await assert.rejects(projectSource(math('<m:f><m:num>'+run+'</m:num><m:den>'+run+'</m:den></m:f>')),/REQUIRES_REVIEW/);
+});
+
+test('static note fields retain their destination without evaluating dynamic instructions', async () => {
+  const note = async (instr:string) => {
+    const {bytes,compiled} = await fixture('<w:t>A</w:t></w:r><w:fldSimple w:instr="'+instr+'"><w:r><w:t>Web</w:t></w:r></w:fldSimple><w:r><w:t>B</w:t>');
+    return (await projectNativeWordStructures(bytes,compiled))[0].footnotes?.[0];
+  };
+  const value = await note(' HYPERLINK &quot;https://example.org/&quot; ');
+  assert.equal(value?.text,'AWebB');
+  assert.deepEqual(value?.emphasis,[{startUtf16:1,endUtf16:4,hyperlink:'https://example.org/'}]);
+  await assert.rejects(note('DATE'),/REQUIRES_REVIEW/);
+});
+
+test('source note numbering cannot be silently replaced by template defaults', async () => {
+  const body = '<w:p><w:r><w:t>A</w:t><w:endnoteReference w:id="1"/></w:r></w:p>';
+  const part = '<w:endnotes xmlns:w="'+namespace+'"><w:endnote w:id="1"><w:p><w:r><w:endnoteRef/><w:t>A</w:t></w:r></w:p></w:endnote></w:endnotes>';
+  const settings = '<w:settings xmlns:w="'+namespace+'"><w:endnotePr><w:numStart w:val="9"/></w:endnotePr></w:settings>';
+  const parts = {'word/endnotes.xml':part};
+  assert.equal((await projectSource(body,parts))[0].footnotes?.[0].text,'A');
+  await assert.rejects(projectSource(body,{...parts,'word/settings.xml':settings}),/REQUIRES_REVIEW/);
+});

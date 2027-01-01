@@ -171,7 +171,7 @@ function printHelp() {
   print({
     usage: [
       'folioweave issue restore-reference - (local editor, path, sha256, referenceRoot and manifestSha256)',
-      'folioweave issue restore -  (local path, sha256 and optional independent manifestSha256)',
+      'folioweave issue restore -  (local path, sha256, optional manifestSha256, verifyNative and allowLaunch)',
       'folioweave tools',
       'folioweave describe TOOL',
       'folioweave call TOOL [JSON|-]',
@@ -204,12 +204,19 @@ async function handleOfflineRestoreCommand(joined: string): Promise<boolean> {
   }
   if (joined === 'issue restore -') {
     const selected = z.object({
+      verifyNative: z.boolean().default(false), allowLaunch: z.boolean().default(false),
       path: z.string().min(1),
       sha256: z.string(),
       manifestSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     }).strict().parse(await readJsonInput('-'));
     const { restoreDownloadedDelivery } = await import('../src/server/native-issue-delivery.ts');
-    print(await restoreDownloadedDelivery(selected.path, selected.sha256, { expectedManifestSha256: selected.manifestSha256 }));
+    const extracted = await restoreDownloadedDelivery(selected.path, selected.sha256, { expectedManifestSha256: selected.manifestSha256 });
+    if (!selected.verifyNative) print(extracted);
+    else {
+      const {recoverNativeCopy} = await import('../src/server/production/recover-native-copy.ts');
+      const recovered = await recoverNativeCopy(extracted, selected.allowLaunch);
+      print({...extracted, recovered});
+    }
     return true;
   }
   return false;
