@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ImageEditorialSchema } from './r14/issue-plan.ts';
 
 export const ProposalHash = z.string().regex(/^[a-f0-9]{64}$/);
 export const ProposalId = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
@@ -16,6 +17,7 @@ export const InboxSelection = z.object({
   projectId: ProposalId,
   files: z.array(z.object({
     reference: ProposalHash, sha256: ProposalHash, name: label.max(120),
+    folders: z.array(label.max(255)).min(1).max(7).optional(),
     sizeBytes: z.number().int().positive().max(25 * 1024 * 1024),
   }).strict()).min(1).max(40),
 }).strict();
@@ -94,6 +96,7 @@ export const ImagePlanDraft = LayoutSelection.extend({
   assignments: z.array(z.object({
     position: count.positive(), frameRef: ProposalHash, fileId: ProposalId, sourceSha256: ProposalHash,
     fit: z.enum(['contain', 'cover']),
+    editorial: ImageEditorialSchema.optional(),
   }).strict()).max(40),
   remove: z.array(ProposalHash).max(100),
 });
@@ -144,6 +147,7 @@ export type ProposalAction = z.infer<typeof ProposalAction>;
 export const AgentProposal = z.object({
   version: z.literal(1), created: z.number().int().positive(), requestKey: z.string().uuid(),
   before: ProposalHash, action: ProposalAction,
+  manualOnly: z.literal(true).optional(),
 }).strict();
 export type AgentProposal = z.infer<typeof AgentProposal>;
 export const ProposalReceipt = z.object({

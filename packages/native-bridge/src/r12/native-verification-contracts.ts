@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { NativeFontReconciliationEntrySchema } from '../../../contracts/src/r14/native-composition-delivery.ts';
 
 export type ComposedIdmlVerificationErrorCode =
   | 'NATIVE_COMPOSED_INSPECTION_FAILED'
@@ -86,6 +87,11 @@ export const NativeComposedStorySchema = z.object({
 });
 
 export const NativeComposedFontSchema = z.object({
+  rangeUse: z.object({
+    installed: z.number().int().nonnegative(),
+    documentLocal: z.number().int().nonnegative(),
+    unavailable: z.number().int().nonnegative(),
+  }).strict().refine(r => r.documentLocal <= r.installed).optional(),
   name: z.string().nullable(),
   fontFamily: z.string().nullable(),
   postScriptName: z.string().nullable(),
@@ -93,16 +99,22 @@ export const NativeComposedFontSchema = z.object({
   rawStatus: z.string().nullable(),
 });
 
+
+const count = z.number().int().nonnegative();
+export const LinkRoots = z.object({ inside: count, outside: count, unresolved: count }).strict();
+
 export const NativeComposedInspectionReportSchema = z.object({
   ok: z.literal(true),
   operation: z.literal('inspect-composed-document'),
   recomposed: z.boolean().optional(),
   graphicMeasurements: z.array(z.object({
+    mediaKind: z.enum(['raster','placed-artwork','unknown']).optional(),
     pageId: NullableNativeIdSchema,
     bounds: BoundsTupleSchema.nullable(),
     effectivePpi: z.tuple([z.number().finite().positive(), z.number().finite().positive()]).nullable(),
   }).strict()).nullable().optional(),
   linkSummary: z.object({
+    roots: LinkRoots.optional(),
     total: z.number().int().nonnegative(),
     normal: z.number().int().nonnegative(),
     embedded: z.number().int().nonnegative(),
@@ -130,6 +142,7 @@ export const NativeComposedInspectionReportSchema = z.object({
   textFrames: z.array(NativeComposedTextFrameSchema),
   stories: z.array(NativeComposedStorySchema),
   fonts: z.array(NativeComposedFontSchema),
+  fontReconciliation: z.array(NativeFontReconciliationEntrySchema).optional(),
   preflightSummary: z.object({
     hasOverset: z.boolean(),
     oversetStoryIds: z.array(NativeIdSchema),
