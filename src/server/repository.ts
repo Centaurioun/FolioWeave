@@ -1,3 +1,5 @@
+import { wordIntakeStatus } from './production/word-intake-status.ts';
+import {sourceImageType} from './print-images.ts';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,20 +31,26 @@ import {
   AutoDesignDnaExtractionStatus,
   PersistedProjectDesignDnaState,
   ProjectDesignDnaSummary,
+  assertDesignDnaStateVersion,
   buildProjectDesignDnaSummary,
 } from './design-dna-state.ts';
 import { type PersistedWorkspace } from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 import {
+  computeArticleTypographyAudit,
+  getArticleTypographyAuditFromCache,
   getProjectArchetypesProjection,
   getProjectMetadataSummaryProjection,
   getProjectOverviewProjection,
   getProjectValidationContextProjection,
   getProjectWorkspaceSnapshotProjection,
+  type ArticleTypographyDirectionAudit,
   type DerivedArchetypeCacheEntry,
   type ProjectProjectionState,
   type ProjectWorkspaceSnapshot,
 } from './r06/project-projections.ts';
+
+export type { ArticleTypographyDirectionAudit };
 
 import {
   findCompositionRecordByJobId,
@@ -147,6 +155,7 @@ export class ProjectRepository {
   private issuePlanTransitions: IssuePlanTransitionAuditRecord[] = [];
   private designDnaStates = new Map<string, PersistedProjectDesignDnaState>();
   private derivedArchetypeCache = new Map<string, DerivedArchetypeCacheEntry>();
+  private articleTypographyAudits = new Map<string, ArticleTypographyDirectionAudit>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private activeBlobBytes = 0;
@@ -263,6 +272,7 @@ export class ProjectRepository {
   private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
+    this.articleTypographyAudits.clear();
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
     this.prepareWorkspaceDirectories(blobsDir, readOnly);
@@ -368,6 +378,7 @@ export class ProjectRepository {
     this.issuePlanTransitions = [];
     this.designDnaStates.clear();
     this.derivedArchetypeCache.clear();
+    this.articleTypographyAudits.clear();
     this.committedWorkspace = null;
     this.committedFileBuffers.clear();
     this.activeBlobBytes = 0;
@@ -386,6 +397,13 @@ export class ProjectRepository {
       throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
     }
     assertProjectRepositoryWritable(this);
+  }
+
+  private runWritableMutation<T>(mutate: () => T): T {
+    this.assertWritable();
+    const result = this.withWorkspaceRollback(mutate);
+    this.persist();
+    return result;
   }
 
   listProjects(): ProjectRecord[] {
@@ -411,6 +429,7 @@ export class ProjectRepository {
       issueCompositions: this.issueCompositions,
       designDnaStates: this.designDnaStates,
       derivedArchetypeCache: this.derivedArchetypeCache,
+      articleTypographyAudits: this.articleTypographyAudits,
     };
   }
 
@@ -444,6 +463,12 @@ export class ProjectRepository {
     this.issuePlans.set(initialPlan.planId, initialPlan);
     this.persist();
     return record;
+  }
+
+  getArticleTypographyAudit(articleOrId: StructuredArticle | string): ArticleTypographyDirectionAudit | undefined {
+    const article = typeof articleOrId === 'string' ? this.articles.get(articleOrId) : articleOrId;
+    if (!article) return undefined;
+    return getArticleTypographyAuditFromCache(this.articleTypographyAudits, article);
   }
 
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
@@ -504,6 +529,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     const ingest = async () => {
@@ -524,6 +550,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
@@ -559,7 +586,7 @@ export class ProjectRepository {
     if (lower.endsWith('.pdf')) {
       return this.ingestPdfBuffer(meta, buffer);
     }
-    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    if (sourceImageType(lower)) {
       return this.ingestImageBuffer(meta, buffer, lower);
     }
 
@@ -664,7 +691,11 @@ export class ProjectRepository {
   private async ingestDocxBuffer(
     meta: IncomingFileMetadata,
     buffer: Buffer,
-  ): Promise<{ file: UploadedFileRecord; article: StructuredArticle }> {
+  ): Promise<{
+    file: UploadedFileRecord;
+    article: StructuredArticle;
+    typographyAudit: ArticleTypographyDirectionAudit;
+  }> {
     const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
     let article: StructuredArticle;
     try {
@@ -688,19 +719,22 @@ export class ProjectRepository {
       throw err;
     }
 
+    const status = await wordIntakeStatus(article, buffer);
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'docx',
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+      status,
       proofKind: 'none',
       statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
     };
     this.files.set(meta.fileId, record);
     this.articles.set(articleId, article);
+    const typographyAudit = computeArticleTypographyAudit(article);
+    this.articleTypographyAudits.set(articleId, typographyAudit);
     this.persistWithBlobCleanup(blobPath, byteLength);
-    return { file: record, article };
+    return { file: record, article, typographyAudit };
   }
 
   private ingestPdfBuffer(
@@ -727,7 +761,7 @@ export class ProjectRepository {
     lower: string,
   ): { file: UploadedFileRecord } {
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const mimeType = sourceImageType(lower)!;
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'image',
@@ -852,19 +886,28 @@ export class ProjectRepository {
     return buildProjectDesignDnaBundleView(this.getDesignStateReadView(), projectId, eraId);
   }
 
+  private getDesignStateForMutation(projectId: string, expectedStateVersion?: number): DesignStateReadView {
+    // Stale reviews must still report the version conflict after a read-only reopen.
+    const state = this.designDnaStates.get(projectId);
+    if (state && expectedStateVersion !== undefined) assertDesignDnaStateVersion(state, expectedStateVersion);
+    this.assertWritable();
+    if (this.persistenceUncertain) throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    return this.getDesignStateReadView();
+  }
+
   extractDesignDna(
     projectId: string,
     options?: DesignDnaExtractionOptions,
   ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
-    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateReadView(), projectId, options);
-    this.designDnaStates.set(projectId, state);
-    this.designProfiles.set(projectId, designProfile);
-    this.persist();
-
-    return {
-      designProfile,
-      designDna: buildProjectDesignDnaSummary(state),
-    };
+    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateForMutation(projectId), projectId, options);
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, state);
+      this.designProfiles.set(projectId, designProfile);
+      return {
+        designProfile,
+        designDna: buildProjectDesignDnaSummary(state),
+      };
+    });
   }
 
   reviewDesignDnaRule(
@@ -873,14 +916,15 @@ export class ProjectRepository {
     input: DesignDnaReviewInput,
   ) {
     const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       ruleId,
       input,
     );
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.persist();
+    this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+    });
 
     return {
       rule: updatedRule,
@@ -894,14 +938,15 @@ export class ProjectRepository {
     input: DesignDnaReviewInput,
   ) {
     const { updatedArchetype, nextState, nextProfile } = prepareDesignDnaArchetypeReview(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       archetypeId,
       input,
     );
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.persist();
+    this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+    });
 
     return {
       archetype: updatedArchetype,
@@ -918,18 +963,18 @@ export class ProjectRepository {
     designDna: ProjectDesignDnaSummary;
   } {
     const { nextState, trace, chainVerification } = prepareDesignDnaOverride(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       input,
     );
-    this.designDnaStates.set(projectId, nextState);
-    this.persist();
-
-    return {
-      trace,
-      chainVerification,
-      designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
-    };
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      return {
+        trace,
+        chainVerification,
+        designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
+      };
+    });
   }
 
   private buildWorkspaceManifest(): PersistedWorkspace {
@@ -947,17 +992,28 @@ export class ProjectRepository {
     };
   }
 
+  private withWorkspaceRollback<T>(operation: () => T): T {
+    try {
+      return operation();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
+  }
+
   private persist(): void {
+    this.withWorkspaceRollback(() => this.publishWorkspace());
+  }
+
+  private publishWorkspace(): void {
     this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
       throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
     }
     const workspace = this.buildWorkspaceManifest();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
-      this.restoreCommittedWorkspace();
       throw new Error(
         `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${serializedManifest.byteLength} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
       );
@@ -984,7 +1040,6 @@ export class ProjectRepository {
     } catch (error) {
       try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
       if (renamed) this.persistenceUncertain = true;
-      this.restoreCommittedWorkspace();
       throw error;
     }
   }
@@ -1138,6 +1193,7 @@ export class ProjectRepository {
     this.issuePlanTransitions = [...(state.issuePlanTransitions ?? [])];
     this.designDnaStates = new Map(state.designDnaStates ?? []);
     this.derivedArchetypeCache.clear();
+    this.articleTypographyAudits.clear();
   }
 }
 

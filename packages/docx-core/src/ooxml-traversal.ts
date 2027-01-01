@@ -78,7 +78,7 @@ export function extractDirectText(nodes: OrderedXmlNode[]): string {
 
 export function isTogglePropertyOn(node: OrderedXmlNode): boolean {
   const value = getAttr(node, 'val');
-  return value !== '0' && value !== 'false' && value !== 'none';
+  return value !== '0' && value !== 'false' && value !== 'off' && value !== 'none';
 }
 
 // A tab stop in paragraph properties configures a position, not a text character.
@@ -170,7 +170,11 @@ function recordRelationshipNodes(nodes: OrderedXmlNode[], output: RelationshipMa
   }
 }
 
-export function parseRelationships(entries: ArchiveEntries, partPath: string): RelationshipMap {
+export function parseRelationships(
+  entries: ArchiveEntries,
+  partPath: string,
+  maxNestingDepth?: number
+): RelationshipMap {
   const slash = partPath.lastIndexOf('/');
   const relPath =
     slash >= 0
@@ -185,7 +189,14 @@ export function parseRelationships(entries: ArchiveEntries, partPath: string): R
   if (matchedEntries.length === 0) return new Map();
   const output: RelationshipMap = new Map();
   for (const [matchedPath, entry] of matchedEntries) {
-    recordRelationshipNodes(parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath), output);
+    recordRelationshipNodes(
+      parseSafeDocxXml<OrderedXmlNode[]>(
+        entry.buffer,
+        matchedPath,
+        maxNestingDepth !== undefined ? { maxDepth: maxNestingDepth } : undefined
+      ),
+      output
+    );
   }
   return output;
 }
@@ -353,7 +364,16 @@ export interface RawNoteEntry {
   id: string;
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml';
   paragraphs: OrderedXmlNode[];
+  unmappedContent: boolean;
   rels: RelationshipMap;
+}
+
+// Only direct Word paragraphs are represented by the note ledger. In particular
+// a table between two paragraphs must not silently disappear from the note.
+export function hasUnmappedNoteContent(note: OrderedXmlNode): boolean {
+  return getChildren(note).some(child => '#text' in child
+    ? Boolean(String(child['#text']).trim())
+    : getTagName(child) !== 'w:p');
 }
 
 function isSeparatorOrReservedNote(id: string | null, typeAttr: string | null): boolean {
@@ -374,12 +394,17 @@ function isSeparatorOrReservedNote(id: string | null, typeAttr: string | null): 
 export function extractRawNotes(
   entries: ArchiveEntries,
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
-  kind: 'footnote' | 'endnote'
+  kind: 'footnote' | 'endnote',
+  maxNestingDepth?: number
 ): RawNoteEntry[] {
   const entry = entries.get(partPath);
   if (!entry) return [];
-  const rels = parseRelationships(entries, partPath);
-  const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, partPath);
+  const rels = parseRelationships(entries, partPath, maxNestingDepth);
+  const tree = parseSafeDocxXml<OrderedXmlNode[]>(
+    entry.buffer,
+    partPath,
+    maxNestingDepth !== undefined ? { maxDepth: maxNestingDepth } : undefined
+  );
   const output: RawNoteEntry[] = [];
   for (const root of tree) {
     for (const note of getChildren(root)) {
@@ -388,7 +413,7 @@ export function extractRawNotes(
       const typeAttr = getAttr(note, 'type');
       if (isSeparatorOrReservedNote(id, typeAttr)) continue;
       const paragraphs = getChildren(note).filter((item) => isTag(item, 'p'));
-      output.push({ kind, id: id!, partPath, paragraphs, rels });
+      output.push({ kind, id: id!, partPath, paragraphs, unmappedContent: hasUnmappedNoteContent(note), rels });
     }
   }
   return output;

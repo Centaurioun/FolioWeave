@@ -44,6 +44,12 @@ import {
   type ServerRouteContext,
 } from './server-context.ts';
 import {
+  buildValidatedLayoutConstraintContract,
+  evaluateIssuePlanGuards,
+  SourceProseSnapshotSchema,
+  verifyLayoutConstraintContractIntegrity,
+} from '../src/server/issue-plan-guards.ts';
+import {
   handleProductionOutputRequest,
   parseManuscriptComparisonQuery,
   verifyCompositionDelivery,
@@ -60,10 +66,14 @@ const IssuePlanCreateRequestSchema = z.object({
   publicationId: z.string().optional(),
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
+  expectedVersion: z.number().int().positive().optional(),
   targetPageBudget: z.number().int().positive().optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.optional(),
+  nativeLayoutVerified: z.boolean().optional(),
+  proposedProse: z.array(SourceProseSnapshotSchema).optional(),
+  expectedLayoutConstraintSha256: z.string().min(1).optional(),
   isSampleData: z.boolean().optional(),
 }).strict();
 
@@ -72,10 +82,13 @@ const IssuePlanPatchRequestSchema = z.object({
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
   targetPageBudget: z.number().int().positive().optional(),
-  status: VersionedIssuePlanSchema.shape.status.optional(),
+  status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'failed']).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
+  nativeLayoutVerified: z.boolean().optional(),
+  proposedProse: z.array(SourceProseSnapshotSchema).optional(),
+  expectedLayoutConstraintSha256: z.string().min(1).optional(),
   reviewedTransition: ReviewedSectionTransitionSchema.optional(),
 }).strict();
 
@@ -258,11 +271,21 @@ function handleCreateIssuePlanRequest(ctx: ServerRouteContext, req: express.Requ
     const context = ctx.repository.getValidationContextForProject(payload.projectId);
     const newPlan = buildNewIssuePlan(payload, resolvedId.planId);
     const { warnings } = validateIssuePlanProposal(newPlan, context);
+    const guarded = evaluateIssuePlanGuards({
+      plan: newPlan,
+      repository: ctx.repository,
+      expectedVersion: payload.expectedVersion ?? 1,
+      nativeLayoutVerified: payload.nativeLayoutVerified,
+      proposedProse: payload.proposedProse,
+      expectedLayoutConstraintSha256: payload.expectedLayoutConstraintSha256,
+      baseWarnings: warnings,
+    });
     ctx.repository.saveIssuePlan(newPlan);
-    return res.status(201).json({ plan: newPlan, warnings });
+    return res.status(201).json({ plan: newPlan, ...guarded });
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
-    return res.status(422).json({ error: (err as Error).message });
+    const msg = (err as Error).message;
+    return res.status(msg.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: msg });
   }
 }
 
@@ -292,9 +315,18 @@ function handlePatchIssuePlanRequest(ctx: ServerRouteContext, req: express.Reque
       },
       context,
     );
+    const guarded = evaluateIssuePlanGuards({
+      plan,
+      repository: ctx.repository,
+      expectedVersion: payload.expectedVersion + 1,
+      nativeLayoutVerified: payload.nativeLayoutVerified,
+      proposedProse: payload.proposedProse,
+      expectedLayoutConstraintSha256: payload.expectedLayoutConstraintSha256,
+      baseWarnings: warnings,
+    });
     const transitionRecord = buildTransitionAuditRecord(plan, existing.version, reviewedTransition);
     ctx.repository.saveIssuePlan(plan, transitionRecord);
-    return res.json({ plan, warnings, ...(transitionRecord ? { transitionRecord } : {}) });
+    return res.json({ plan, ...guarded, ...(transitionRecord ? { transitionRecord } : {}) });
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
     const msg = (err as Error).message;
@@ -482,17 +514,35 @@ async function handleOptimizePreviewRequest(ctx: ServerRouteContext, req: expres
 }
 
 function handleExportIssuePlanRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+  if (!ctx.isSupportedDownloadRequest(req)) {
+    return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+  }
   const plan = ctx.repository.getIssuePlan(req.params.id);
   if (!plan) return res.status(404).json({ error: 'Dışa aktarılacak sayı planı bulunamadı.' });
+  const { layoutConstraintContract, canonicalSha256 } = buildValidatedLayoutConstraintContract(plan, ctx.repository);
+  const expectedConstraintSha =
+    typeof req.query.expectedLayoutConstraintSha256 === 'string'
+      ? req.query.expectedLayoutConstraintSha256.trim()
+      : '';
+  if (expectedConstraintSha) {
+    try {
+      verifyLayoutConstraintContractIntegrity(layoutConstraintContract, expectedConstraintSha);
+    } catch (err) {
+      return res.status(422).json({ error: (err as Error).message, nativeLayoutVerified: false });
+    }
+  }
   const exportPayload = {
     exportMetadata: {
       exportedAt: new Date().toISOString(),
       validationStatus: 'schema-and-target-validated',
       nativeLayoutVerified: false,
+      layoutConstraintSha256: canonicalSha256,
       warning:
         'Sayfa tahminleri sezgiseldir (heuristic-unmeasured). Gerçek dizgi provası için yerel Adobe InDesign adaptörü (Faz D) gereklidir.',
     },
     issuePlan: plan,
+    layoutConstraintContract,
+    canonicalSha256,
   };
   const jsonBytes = Buffer.from(JSON.stringify(exportPayload, null, 2), 'utf8');
   const exportHash = crypto.createHash('sha256').update(jsonBytes).digest('hex').slice(0, 10);

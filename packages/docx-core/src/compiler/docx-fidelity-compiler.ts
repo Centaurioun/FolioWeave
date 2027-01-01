@@ -6,7 +6,7 @@ import {
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
 import { buildDocxContentLedgerFromEntries, type ContentLedgerBlock, type DocxContentLedger } from '../content-ledger.ts';
-import { parseSafeDocxXml } from '../safe-xml-parser.ts';
+import { parseDocxDocumentBody } from '../document-body.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
@@ -343,16 +343,22 @@ export async function compileDocxFidelity(
     maxCompressionRatio: options.maxCompressionRatio ?? 120,
   };
 
-  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
+  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits, { copyStoreEntries: false });
   if (!entries.has('word/document.xml')) {
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
-  const parsedDoc = parseSafeDocxXml<XmlNode[]>(decodedXmlEntries.get('word/document.xml')!, 'word/document.xml');
+  const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
+  const decodedXmlEntries = scanArchiveXmlEntries(entries, xmlOptions);
+  const parsedDoc = parseDocxDocumentBody(decodedXmlEntries, xmlOptions) as XmlNode[];
 
   const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
     { entries, sourceBytesSha256: initialHash, byteLength: docxBuffer.length, parsedDocumentXml: parsedDoc },
-    { articleId: options.articleId, sourceFileId: options.sourceFileId, fileName: options.fileName },
+    {
+      articleId: options.articleId,
+      sourceFileId: options.sourceFileId,
+      fileName: options.fileName,
+      maxXmlDepth: options.maxXmlDepth,
+    },
   );
 
   const tableXmlByOrder = extractTableXmlByOrder(parsedDoc);

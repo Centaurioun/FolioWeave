@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 
@@ -120,6 +119,26 @@ export class HostLockStateError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'HostLockStateError';
+  }
+}
+
+export interface HostRecoveryBarrierErrorOptions {
+  readonly stage: string;
+  readonly reason: string;
+  readonly details?: Record<string, unknown>;
+}
+
+export class HostRecoveryBarrierError extends Error {
+  readonly stage: string;
+  readonly reason: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(message: string, options: HostRecoveryBarrierErrorOptions) {
+    super(message);
+    this.name = 'HostRecoveryBarrierError';
+    this.stage = options.stage;
+    this.reason = options.reason;
+    this.details = options.details;
   }
 }
 
@@ -564,10 +583,7 @@ function isValidHostLockPayload(value: unknown): value is HostLockPayload {
 }
 
 export function resolveMachineWideLockFilePath(): string {
-  if (process.env.FOLIOWEAVE_HOST_LOCK_PATH) {
-    return path.resolve(process.env.FOLIOWEAVE_HOST_LOCK_PATH);
-  }
-  return path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock');
+  return COORDINATED_HOST_LOCK_PATH;
 }
 
 export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
@@ -894,12 +910,21 @@ async function escalateLockOnPrimaryError(
   previousState: ReservationState,
   err: unknown,
 ): Promise<void> {
+  const isBarrierError = err instanceof HostRecoveryBarrierError;
+  const transitionDetails: Record<string, unknown> = isBarrierError
+    ? {
+        error: err.message,
+        stage: err.stage,
+        reason: err.reason,
+        ...(err.details ? { barrierDetails: err.details } : {}),
+      }
+    : { error: String(err) };
   try {
     if (lock.state === 'dispatched' || lock.state === 'response-received') {
-      await lock.transitionState('unknown-outcome', { error: String(err) });
+      await lock.transitionState('unknown-outcome', transitionDetails);
     }
     if (lock.state === 'unknown-outcome') {
-      await lock.transitionState('reconciliation-required', { error: String(err) });
+      await lock.transitionState('reconciliation-required', transitionDetails);
     }
   } catch (transErr) {
     // Preserve original error and retain escalation failure as secondary diagnostics.
@@ -932,7 +957,7 @@ export async function withDurableHostLock<T>(
     const previousState = lock.state;
     if (previousState === 'reconciliation-required') {
       retainLockOnError = true;
-    } else if (isPostDispatchLockState(previousState)) {
+    } else if (err instanceof HostRecoveryBarrierError || isPostDispatchLockState(previousState)) {
       retainLockOnError = true;
       await escalateLockOnPrimaryError(lock, previousState, err);
     }

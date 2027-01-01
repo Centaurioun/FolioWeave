@@ -1,3 +1,4 @@
+import {scriptEquation} from '../script-equation.ts';
 import type { DocxTrackedRevision } from '../../../contracts/src/index.ts';
 import {
   assertXmlTraversalDepth,
@@ -26,6 +27,7 @@ import {
   finalizeRunFormatting,
   inspectParagraphProperties,
   inspectRunProperties,
+  TEXT_BOX_REVIEW_FLAG,
   type ExtractedNoteData,
   type ParagraphExtraction,
   type RunFormattingFlags,
@@ -98,6 +100,29 @@ function isMathTag(tag: string | null): boolean {
   return matchesTag(tag, 'oMath') || matchesTag(tag, 'oMathPara');
 }
 
+// Box paragraphs belong to a separate story. Their text, formatting and anchors
+// live in editorial coverage and the box inventory. Keep their references and
+// tracked changes in source accounting without inheriting their paragraph style.
+function walkTextBox(children: OrderedXmlNode[], state: TraversalState): void {
+  const { acc, depth, maxDepth } = state;
+  const box = {
+    ...createEmptyParagraphExtraction(),
+    footnoteIds: acc.footnoteIds,
+    endnoteIds: acc.endnoteIds,
+    revisions: acc.revisions,
+    embedRelIds: acc.embedRelIds,
+    unsupportedFlags: acc.unsupportedFlags,
+  };
+  walkParagraphChildren(children, box, undefined, depth + 1, maxDepth);
+  acc.unsupportedFlags.add(TEXT_BOX_REVIEW_FLAG);
+  acc.hasUnsupportedConstruct ||= box.hasUnsupportedConstruct;
+  acc.hasDrawingOrImage = true;
+  acc.hasTrackedChanges ||= box.hasTrackedChanges;
+  acc.hasFootnoteRefs ||= box.hasFootnoteRefs;
+  acc.hasEndnoteRefs ||= box.hasEndnoteRefs;
+  acc.hasMath ||= box.hasMath;
+}
+
 function walkAlternateContentNode(
   children: OrderedXmlNode[],
   state: TraversalState,
@@ -167,6 +192,10 @@ function tryWalkRunContainerChild(
   state: TraversalState
 ): boolean {
   const { acc, ctx, depth, maxDepth } = state;
+  if (matchesTag(tag, 'txbxContent')) {
+    walkTextBox(grandChildren, state);
+    return true;
+  }
   if (isMediaContainerTag(tag)) {
     acc.hasDrawingOrImage = true;
     walkParagraphChildren(grandChildren, acc, ctx, depth + 1, maxDepth);
@@ -244,6 +273,11 @@ function tryWalkParagraphAnnotationChild(
   return false;
 }
 
+function captureLiteralMath(node: OrderedXmlNode, state: TraversalState) {
+  const literal = getTagName(node)==='m:oMath' ? scriptEquation(node,0)?.text ?? null : null;
+  if (literal !== null) captureInlineText(literal, state.acc, state.ctx);
+}
+
 function tryWalkParagraphMediaOrMathChild(
   node: OrderedXmlNode,
   tag: string | null,
@@ -256,6 +290,7 @@ function tryWalkParagraphMediaOrMathChild(
     return true;
   }
   if (isMathTag(tag)) {
+    captureLiteralMath(node, state);
     state.acc.hasMath = true;
     state.acc.hasUnsupportedConstruct = true;
     return true;
@@ -272,6 +307,10 @@ function walkParagraphChild(node: OrderedXmlNode, state: TraversalState): void {
   const tag = getTagName(node);
   const children = getChildren(node);
 
+  if (matchesTag(tag, 'txbxContent')) {
+    walkTextBox(children, state);
+    return;
+  }
   if (matchesTag(tag, 'pPr')) {
     inspectParagraphProperties(children, acc);
     return;
@@ -421,23 +460,36 @@ function createInitialTableAggregation(
 
 export function extractTableSummary(
   tblNode: OrderedXmlNode,
-  prefix: string
+  prefix: string,
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): TableExtractionSummary {
-  const traversed = traverseTableNode<ParagraphExtraction>(tblNode, prefix, {
-    parseParagraph: (pNode) => {
-      const acc = createEmptyParagraphExtraction();
-      walkParagraphChildren(getChildren(pNode), acc);
-      const flags = Array.from(acc.unsupportedFlags);
-      return {
-        paragraph: acc,
-        unsupportedFlags: flags,
-        hasUnsupportedConstruct:
-          acc.hasMath ||
-          acc.hasUnsupportedConstruct ||
-          flags.some(isUnsupportedConstructFlag),
-      };
+  const traversed = traverseTableNode<ParagraphExtraction>(
+    tblNode,
+    prefix,
+    {
+      parseParagraph: (pNode) => {
+        const acc = createEmptyParagraphExtraction();
+        walkParagraphChildren(
+          getChildren(pNode),
+          acc,
+          { inDeletion: false, inInsertion: false, revisionBuffer: null },
+          0,
+          maxDepth
+        );
+        const flags = Array.from(acc.unsupportedFlags);
+        return {
+          paragraph: acc,
+          unsupportedFlags: flags,
+          hasUnsupportedConstruct:
+            acc.hasMath ||
+            acc.hasUnsupportedConstruct ||
+            flags.some(isUnsupportedConstructFlag),
+        };
+      },
     },
-  });
+    0,
+    maxDepth
+  );
 
   const agg = createInitialTableAggregation(traversed);
   for (const p of collectTraversedTableParagraphs(traversed)) {
@@ -481,12 +533,20 @@ interface NoteAccumulationState {
   hasUnsupported: boolean;
 }
 
-function accumulateNoteParagraph(pNode: OrderedXmlNode, noteState: NoteAccumulationState): void {
+function accumulateNoteParagraph(
+  pNode: OrderedXmlNode,
+  noteState: NoteAccumulationState,
+  maxDepth = DEFAULT_MAX_XML_DEPTH
+): void {
   const acc = createEmptyParagraphExtraction();
-  walkParagraphChildren(getChildren(pNode), acc);
-  if (acc.text.length > 0) {
-    noteState.paraTexts.push(acc.text.replace(/\r\n/g, '\n'));
-  }
+  walkParagraphChildren(
+    getChildren(pNode),
+    acc,
+    { inDeletion: false, inInsertion: false, revisionBuffer: null },
+    0,
+    maxDepth
+  );
+  noteState.paraTexts.push(acc.text.replace(/\r\n/g, '\n'));
   noteState.revisions.push(...acc.revisions);
   noteState.embedRelIds.push(...acc.embedRelIds);
   if (acc.hasMath || acc.hasUnsupportedConstruct) {
@@ -500,33 +560,27 @@ function accumulateNoteParagraph(pNode: OrderedXmlNode, noteState: NoteAccumulat
   }
 }
 
-function hasAccumulatedNoteContent(combinedText: string, noteState: NoteAccumulationState): boolean {
-  if (combinedText.length > 0) return true;
-  if (noteState.revisions.length > 0) return true;
-  if (noteState.embedRelIds.length > 0) return true;
-  return noteState.hasUnsupported;
-}
-
 function extractSingleNoteData(
-  rawNote: ReturnType<typeof extractRawNotes>[number]
+  rawNote: ReturnType<typeof extractRawNotes>[number],
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): ExtractedNoteData | null {
   const noteState: NoteAccumulationState = {
     paraTexts: [],
     revisions: [],
     unsupported: new Set<string>(),
     embedRelIds: [],
-    hasUnsupported: false,
+    hasUnsupported: rawNote.unmappedContent,
   };
 
+  if (rawNote.unmappedContent) noteState.unsupported.add('unmapped-note-content');
   for (const pNode of rawNote.paragraphs) {
-    accumulateNoteParagraph(pNode, noteState);
+    accumulateNoteParagraph(pNode, noteState, maxDepth);
   }
 
-  const combinedText = noteState.paraTexts.join('\n');
-  if (!hasAccumulatedNoteContent(combinedText, noteState)) return null;
+  if (!noteState.paraTexts.length && !noteState.hasUnsupported) return null;
 
   return {
-    text: combinedText,
+    text: noteState.paraTexts.join('\n'),
     revisions: noteState.revisions,
     unsupportedFlags: Array.from(noteState.unsupported),
     hasUnsupportedConstruct: noteState.hasUnsupported,
@@ -538,11 +592,12 @@ function extractSingleNoteData(
 export function loadNoteMap(
   entries: Parameters<typeof extractRawNotes>[0],
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
-  kind: 'footnote' | 'endnote'
+  kind: 'footnote' | 'endnote',
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): Map<string, ExtractedNoteData> {
   const map = new Map<string, ExtractedNoteData>();
-  for (const rawNote of extractRawNotes(entries, partPath, kind)) {
-    const data = extractSingleNoteData(rawNote);
+  for (const rawNote of extractRawNotes(entries, partPath, kind, maxDepth)) {
+    const data = extractSingleNoteData(rawNote, maxDepth);
     if (data) map.set(rawNote.id, data);
   }
   return map;

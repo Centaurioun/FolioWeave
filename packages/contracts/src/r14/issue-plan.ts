@@ -79,12 +79,23 @@ export type CompositionProfileRef = z.infer<typeof CompositionProfileRefSchema>;
 export const SAFE_ISSUE_PLAN_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 export const SafeIssuePlanIdSchema = z.string().regex(SAFE_ISSUE_PLAN_ID_PATTERN, 'INVALID_ISSUE_PLAN_ID');
 
+// Explicit declarations for one placement. Neither a filename match nor an
+// embedded XMP author establishes publication rights.
+export const ImageEditorialSchema = z.object({
+  rightsStatus: z.enum(['confirmed', 'pending', 'restricted']).optional(),
+  captionText: z.string().max(1024).regex(/\S/).optional(),
+  creditText: z.string().max(512).regex(/\S/).optional(),
+  requireCaption: z.boolean().optional(),
+  requireCredit: z.boolean().optional(),
+}).strict();
+
 export const PlannedImageSchema = z.object({
   articleId: z.string().min(1), manuscriptSha256: z.string().regex(/^[a-f0-9]{64}$/),
   layoutFileId: z.string().min(1), layoutSha256: z.string().regex(/^[a-f0-9]{64}$/),
   storyId: z.string().min(1), frameRef: z.string().regex(/^[a-f0-9]{64}$/),
   fileId: z.string().min(1), sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
   fit: z.enum(['contain', 'cover']), placement: z.literal('planned-only'),
+  editorial: ImageEditorialSchema.optional(),
 }).strict();
 
 export const VersionedIssuePlanSchema = z.object({
