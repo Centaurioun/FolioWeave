@@ -8,7 +8,7 @@ import {
   type ProposalAction,
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { fingerprint, pendingProposals, lifetime } from '../agent-proposal-store.ts';
-import { automaticDraftMode } from '../mcp/standalone-auto-writer.ts';
+import { automaticDraftMode } from '../mcp/auto-local-mode.ts';
 import { currentNativeOverset, hasVerifiedNativeLayout, readNativeStageLedger } from './neon106/native-run-stages.ts';
 import { sourceForPlan, loadLayout } from '../agent-layout.ts';
 import { imagePlanState, imageTargets, plannedImageSource } from '../issue-image-plan.ts';

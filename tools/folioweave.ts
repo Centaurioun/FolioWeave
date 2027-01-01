@@ -3,7 +3,7 @@ import { isDirectEntrypoint } from '../src/server/direct-entrypoint.ts';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { z } from 'zod';
-import { isExplicitAutoLocalMode } from '../src/server/mcp/standalone-auto-writer.ts';
+import { isExplicitAutoLocalMode } from '../src/server/mcp/auto-local-mode.ts';
 import { McpPreflightError, startStdioMcpServer } from '../src/server/mcp/stdio.ts';
 import { callCliTool, controlledIssue, NativeOutcomeUnknown, produceIssue, type ControlledIssueResult } from './controlled-issue.ts';
 

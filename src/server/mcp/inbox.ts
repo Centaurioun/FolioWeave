@@ -1,7 +1,7 @@
 import type {ProjectRepository} from '../repository.ts';
 import {RetouchSelection,retouchedLayout} from '../production/retouched-layout.ts';
 import {link, mkdtemp, rm, writeFile} from 'node:fs/promises';
-import {isExplicitAutoLocalMode} from './standalone-auto-writer.ts';
+import { isExplicitAutoLocalMode } from './auto-local-mode.ts';
 import {readInboxLayout} from '../agent-inbox-source.ts';
 import {PrepareReference, convertReference, fingerprint, prepareLayout} from '../production/reference-template.ts';
 import { eligibleStories } from '../agent-layout.ts';

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { RUN_STEPS } from '../production/neon106/run-storage.ts';
 import type { Settings } from '../production/issue.ts';
 import { bounded, readHints } from './production-responses.ts';
-import { automaticDraftMode, isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode, isExplicitAutoLocalMode } from './auto-local-mode.ts';
 
 const stages: Record<string, readonly string[]> = {
   workspace: ['production_doctor', 'get_native_bridge_status', 'list_projects', 'get_project_overview'],

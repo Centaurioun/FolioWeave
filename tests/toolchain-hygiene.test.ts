@@ -8,14 +8,17 @@ import {
   checkBunLockHygiene,
   checkDeclaredDependencies,
   checkModuleLocBudget,
+  checkRuntimeImportCycleBudget,
   checkRuntimePins,
   checkScriptTargets,
   checkToolchainHygiene,
   countSourceLines,
+  findRuntimeImportCycles,
   OVERSIZED_MODULE_LOC_BASELINE,
   parseJsonc,
   PRODUCTION_MODULE_MAX_LOC,
   RETIRED_SCRIPT_TARGET,
+  RUNTIME_IMPORT_CYCLE_BASELINE,
 } from '../scripts/check-toolchain-hygiene.ts';
 
 interface FixtureOverrides {
@@ -303,7 +306,76 @@ test('fails when an allowlisted oversized module exceeds its baseline ceiling an
   assert.match(issues[0]!.message, /exceeding its recorded baseline ceiling/);
 });
 
-test('repository manifest, runtime pins, script targets, and module LOC budgets pass', () => {
+test('runtime import cycle budget allows recorded legacy cycles, shrunk subsets, and type-only cycles', (t) => {
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/legacy-a.ts': "import { b } from './legacy-b.ts';\nexport const a = b + 1;\n",
+      'src/legacy-b.ts': "import { a } from './legacy-a.ts';\nexport const b = a + 1;\n",
+      'src/type-a.ts': "import type { TypeB } from './type-b.ts';\nexport type TypeA = { b?: TypeB };\n",
+      'src/type-b.ts': "import { type TypeA } from './type-a.ts';\nexport type TypeB = { a?: TypeA };\n",
+    },
+  });
+
+  const exactBaseline = {
+    'legacy-loop': ['src/legacy-a.ts', 'src/legacy-b.ts'],
+  };
+  assert.deepEqual(checkRuntimeImportCycleBudget(root, exactBaseline), []);
+
+  const shrunkBaseline = {
+    'legacy-loop': ['src/legacy-a.ts', 'src/legacy-b.ts', 'src/legacy-c.ts'],
+  };
+  assert.deepEqual(checkRuntimeImportCycleBudget(root, shrunkBaseline), []);
+});
+
+test('runtime import cycle budget rejects new unlisted cycles via API and CLI', (t) => {
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/new-a.ts': "import { b } from './new-b.ts';\nexport const a = b;\n",
+      'src/new-b.ts': "import { a } from './new-a.ts';\nexport const b = a;\n",
+    },
+  });
+
+  const issues = checkRuntimeImportCycleBudget(root, {});
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0]!.invariant, 'runtime-import-cycle-budget');
+  assert.match(issues[0]!.message, /Unlisted runtime import cycle \(2 modules\)/);
+  assert.match(issues[0]!.message, /src\/new-a\.ts <-> src\/new-b\.ts/);
+
+  const cli = spawnSync(
+    process.execPath,
+    ['scripts/check-toolchain-hygiene.ts', root],
+    { cwd: process.cwd(), encoding: 'utf8' },
+  );
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /\[runtime-import-cycle-budget\].*src\/new-a\.ts/);
+});
+
+test('runtime import cycle budget rejects growth in recorded cycles and stale baseline entries', (t) => {
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/loop-a.ts': "import { b } from './loop-b.ts';\nexport const a = b;\n",
+      'src/loop-b.ts': "import { c } from './loop-c.ts';\nexport const b = c;\n",
+      'src/loop-c.ts': "import { a } from './loop-a.ts';\nexport const c = a;\n",
+    },
+  });
+
+  const baseline = {
+    'recorded-loop': ['src/loop-a.ts', 'src/loop-b.ts'],
+    'resolved-loop': ['src/resolved-x.ts', 'src/resolved-y.ts'],
+  };
+  const issues = checkRuntimeImportCycleBudget(root, baseline);
+  assert.equal(issues.length, 2);
+  assert.ok(
+    issues.some((issue) => /"recorded-loop" grew to 3 modules \(baseline ceiling: 2\); added: src\/loop-c\.ts/.test(issue.message)),
+    `expected growth issue, got: ${JSON.stringify(issues)}`,
+  );
+  assert.ok(
+    issues.some((issue) => /Stale runtime import cycle baseline "resolved-loop"/.test(issue.message)),
+    `expected stale baseline issue, got: ${JSON.stringify(issues)}`,
+  );
+});
+
+test('repository manifest, runtime pins, script targets, module LOC, and runtime import cycle budgets pass', () => {
   const repoRoot = process.cwd();
   const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
 
@@ -311,6 +383,15 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
   assert.deepEqual(checkRuntimePins(repoRoot, manifest), []);
   assert.deepEqual(checkScriptTargets(repoRoot, manifest), []);
   assert.deepEqual(checkModuleLocBudget(repoRoot), []);
+  assert.deepEqual(checkRuntimeImportCycleBudget(repoRoot), []);
+
+  const activeCycleMembers = new Set(findRuntimeImportCycles(repoRoot).flat());
+  assert.equal(activeCycleMembers.has('src/server/repository.ts'), false);
+  assert.equal(activeCycleMembers.has('src/server/writer-authority.ts'), false);
+
+  const baselineMembers = new Set(Object.values(RUNTIME_IMPORT_CYCLE_BASELINE).flat());
+  assert.equal(baselineMembers.has('src/server/repository.ts'), false);
+  assert.equal(baselineMembers.has('src/server/writer-authority.ts'), false);
 
   assert.equal(
     'packages/native-bridge/src/native-publishing-engine.ts' in OVERSIZED_MODULE_LOC_BASELINE,

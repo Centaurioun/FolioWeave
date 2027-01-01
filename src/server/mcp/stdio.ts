@@ -20,7 +20,7 @@ import { enforceReadOnlyRegistrations } from './read-adapter.ts';
 import { createReadBoundaryStdio } from './read-boundary-stdio.ts';
 import { createHostMcpBoundaryTransport, READ_BOUNDARY } from './read-boundary.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
-import { automaticDraftMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './auto-local-mode.ts';
 import {
   formatPreflightError,
   McpPreflightError,

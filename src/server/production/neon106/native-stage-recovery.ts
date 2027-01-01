@@ -9,7 +9,7 @@ import { assertHostIdleAndClean } from '../../../../packages/native-bridge/src/p
 import { isAppProcessRunning } from '../../../../packages/native-bridge/src/live-bridge-status.ts';
 import { createMacOSHostInventorySource, inspectLocalInDesignHost } from '../../../../packages/native-bridge/src/pilot-preflight.ts';
 import { ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
-import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
+import { isExplicitAutoLocalMode } from '../../mcp/auto-local-mode.ts';
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import { ProjectRepository } from '../../repository.ts';

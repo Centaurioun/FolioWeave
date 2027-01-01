@@ -23,7 +23,7 @@ import { NativeRunControls } from './native-stage-input.ts';
 import { reconcileFailedNativeDraft } from '../../production/neon106/native-stage-recovery.ts';
 import { inspectNativeDraft } from '../../production/native-draft.ts';
 import { packageNativeDraft } from '../../production/package-native-draft.ts';
-import { automaticDraftMode, isExplicitAutoLocalMode } from '../standalone-auto-writer.ts';
+import { automaticDraftMode, isExplicitAutoLocalMode } from '../auto-local-mode.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 
