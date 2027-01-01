@@ -350,7 +350,7 @@ test('stdio bridge requires proposal session for writes, exposes all 19 write to
         kind: 'new',
         projectId: project.projectId,
         issueTitle: 'Bridge Issue',
-        issueNumber: '1',
+        issueNumber: '2',
         targetPageBudget: 16,
         manuscripts: [{ fileId: word.fileId, sourceSha256: word.sha256, section: 'News' }],
       },

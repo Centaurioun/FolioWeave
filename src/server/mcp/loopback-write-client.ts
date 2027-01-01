@@ -22,6 +22,8 @@ export const PROPOSAL_WRITE_TOOLS = [
   'advance_issue_run',
   'run_controlled_issue',
   'advance_native_stage',
+  'package_native_draft',
+  'reconcile_failed_native_draft',
 ] as const;
 
 export const RECIPE_WRITE_TOOLS = [

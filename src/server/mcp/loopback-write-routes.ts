@@ -57,7 +57,15 @@ import {
   type ProposalWriteToolName,
   type RecipeWriteToolName,
 } from './loopback-write-client.ts';
-import { ADVANCE_NATIVE_STAGE_SCHEMA } from './neon106/native-stage-tools.ts';
+import { nativeStageReply } from './production-responses.ts';
+import { NativeRunControls } from './neon106/native-stage-input.ts';
+import {
+  ADVANCE_NATIVE_STAGE_SCHEMA,
+  PACKAGE_NATIVE_DRAFT_SCHEMA,
+  RECONCILE_FAILED_NATIVE_DRAFT_SCHEMA,
+} from './neon106/native-stage-tools.ts';
+import { reconcileFailedNativeDraft } from '../production/neon106/native-stage-recovery.ts';
+import { packageNativeDraft } from '../production/package-native-draft.ts';
 import {
   buildImportedIssueSummary,
   ImportedIssueSchema,
@@ -83,14 +91,17 @@ const InboxImportPayloadSchema = z.object({
 }).strict();
 
 const ControlledIssueSchema = RunSelection.extend({
+  ...NativeRunControls.shape,
   expectedFirstDigest: ProposalHash.optional(),
   allowedStages: z.array(z.enum(RUN_STEPS)).min(1).max(RUN_STEPS.length),
   waitSeconds: z.number().int().min(0).max(40).default(0),
   maxProposals: z.number().int().positive().max(RUN_STEPS.length).default(1),
 });
 
+const importedRecipeOptions = Recipe.omit({ source: true, intake: true, parentRunRef: true }).strip();
+
 const StartImportedIssueSchema = ImportedIssueSchema.extend({
-  ...Recipe.omit({ source: true, intake: true, parentRunRef: true }).shape,
+  ...importedRecipeOptions.shape,
   expectedDigest: ProposalHash,
   deferredImages: z.array(z.object({
     sourceSha256: ProposalHash,
@@ -441,10 +452,9 @@ async function handleAdvanceIssueRun(ctx: ProposalExecutionContext): Promise<unk
 }
 
 async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<unknown> {
-  const { allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection } = parseOrThrow(
-    ControlledIssueSchema,
-    ctx.payload,
-  );
+  const input = parseOrThrow(ControlledIssueSchema, ctx.payload);
+  const { projectId, runRef, allowedStages, waitSeconds, maxProposals, expectedFirstDigest } = input;
+  const selection = { projectId, runRef };
   if (ctx.activeRuns.has(selection.projectId)) throw new LoopbackDomainError('PROJECT_ALREADY_ADVANCING', 409);
   ctx.activeRuns.add(selection.projectId);
   try {
@@ -456,6 +466,8 @@ async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<
         content: [{ type: 'text' as const, text: JSON.stringify(await submitValidatedProposal(ctx.root, ctx.repo, key, action)) }],
       }),
       selection,
+      env: process.env,
+      nativeControls: NativeRunControls.parse(input),
       allowedStages,
       expectedFirstDigest,
       waitSeconds,
@@ -471,36 +483,34 @@ async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<
 }
 
 async function handleAdvanceNativeStage(ctx: ProposalExecutionContext): Promise<unknown> {
-  const {
-    expectedDigest,
-    stage,
-    allowLaunch,
-    nativeDocumentId,
-    nativeDocumentPath,
-    minimumPpi,
-    retouchedLayoutFileId,
-    retouchedLayoutSha256,
-    ...selection
-  } = parseOrThrow(ADVANCE_NATIVE_STAGE_SCHEMA, ctx.payload);
+  const { projectId, runRef, ...controls } = parseOrThrow(ADVANCE_NATIVE_STAGE_SCHEMA, ctx.payload);
+  const selection = { projectId, runRef };
   const result = await advanceNativeStage(ctx.root, ctx.repo, selection, {
-    expectedDigest,
-    stage,
-    allowLaunch,
-    nativeDocumentId,
-    nativeDocumentPath,
-    minimumPpi,
-    retouchedLayoutFileId,
-    retouchedLayoutSha256,
+    ...controls,
+    env: process.env,
   });
   return {
     projectId: selection.projectId,
     runRef: selection.runRef,
     stage: result.stage,
-    record: result.record,
+    record: nativeStageReply(result.record),
     nextStage: result.nextStage,
     publicationApproved: false,
     printReady: false,
   };
+}
+
+async function handlePackageNativeDraft(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { projectId, runRef, ...expected } = parseOrThrow(PACKAGE_NATIVE_DRAFT_SCHEMA, ctx.payload);
+  return packageNativeDraft(ctx.root, { projectId, runRef }, expected, process.env);
+}
+
+async function handleReconcileFailedNativeDraft(ctx: ProposalExecutionContext): Promise<unknown> {
+  const { projectId, runRef, executionRunId, expectedDigest } = parseOrThrow(
+    RECONCILE_FAILED_NATIVE_DRAFT_SCHEMA,
+    ctx.payload,
+  );
+  return reconcileFailedNativeDraft(ctx.root, { projectId, runRef }, { executionRunId, expectedDigest }, process.env);
 }
 
 const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToolHandler>> = {
@@ -521,6 +531,8 @@ const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToo
   advance_issue_run: handleAdvanceIssueRun,
   run_controlled_issue: handleRunControlledIssue,
   advance_native_stage: handleAdvanceNativeStage,
+  package_native_draft: handlePackageNativeDraft,
+  reconcile_failed_native_draft: handleReconcileFailedNativeDraft,
 };
 
 async function handleStartIssueRun(ctx: RecipeExecutionContext): Promise<unknown> {
@@ -543,18 +555,9 @@ async function handleStartImportedIssue(ctx: RecipeExecutionContext): Promise<un
     importedImages: assets,
     manuscriptCount: draft.manuscripts.length,
   });
-  const { requestKey, layout, references, policy, images, styleHistory, excludedStories, overrides } = input;
   const parsed = Recipe.parse({
-    requestKey,
-    layout,
-    references,
-    policy,
-    images,
-    styleHistory,
-    styleProfile: input.styleProfile,
-    excludedStories,
+    ...importedRecipeOptions.parse(input),
     intake: { receipts: input.importRequests, digest: expectedDigest, deferredImages: input.deferredImages },
-    overrides,
     source: { ...draft, kind: 'new' },
   });
   return saveRecipe(ctx.root, ctx.repo, parsed);
@@ -651,10 +654,10 @@ async function handleRecipeWriteRoute(
 
 export function registerMcpLoopbackWriteRoutes(options: RegisterMcpLoopbackWriteRoutesOptions): void {
   const activeRuns = new Set<string>();
-  options.app.post('/api/mcp/proposals', strictJsonPreflightMiddleware, (req, res) => {
-    void handleProposalWriteRoute(req, res, options, activeRuns);
+  options.app.post('/api/mcp/proposals', strictJsonPreflightMiddleware, async (req, res) => {
+    await handleProposalWriteRoute(req, res, options, activeRuns);
   });
-  options.app.post('/api/mcp/recipes', strictJsonPreflightMiddleware, (req, res) => {
-    void handleRecipeWriteRoute(req, res, options);
+  options.app.post('/api/mcp/recipes', strictJsonPreflightMiddleware, async (req, res) => {
+    await handleRecipeWriteRoute(req, res, options);
   });
 }

@@ -18,6 +18,9 @@ import type { ProjectRepository } from '../repository.ts';
 import { IssueError, IssueKey } from './issue.ts';
 import { ImageBatch, AutomaticStyles } from './drafts.ts';
 import { plannedImageSource } from '../issue-image-plan.ts';
+import { checkNativeWordLayoutSources, resolveNativeWordLayout } from './neon106/native-word-layout.ts';
+import { NativeWordStyleReview } from './neon106/native-word-styles.ts';
+import { resolveFixedPageAssets } from './fixed-page-assets.ts';
 import { PagePolicy, planPages } from './pages.ts';
 import {
   lookupPastStep,
@@ -41,6 +44,7 @@ export {
 } from './neon106/native-stage-inspector.ts';
 import {
   buildCompletedOutputStop,
+  buildNativeStageStop,
   checkConfirmedLayoutAndImages,
   checkPlanAndSourceReadiness,
   checkRequestQueues,
@@ -85,6 +89,8 @@ export const Recipe = z.object({
   layout: template.optional(),
   references: TemplateComparison.shape.references.optional(),
   policy: PagePolicy.optional(),
+  nativeWordStructures: z.literal(true).optional(),
+  allowDraftFontWarnings: z.literal(true).optional(),
   excludedStories: z.array(ProposalHash).max(200).default([]),
   images: ImageBatch.pick({ sources: true, allowedFrames: true, minimumPpi: true, maximumEmptyPercent: true }).optional(),
   styleHistory: StyleHistory.optional(),
@@ -113,7 +119,8 @@ function validateNewRecipeSource(ctx: {
   if (images?.sources.some((s) => s.position > plan.articles.length)) {
     throw new IssueError('IMAGE_POSITION_UNAVAILABLE');
   }
-  if (repo.getIssuePlan(plan.planId)) throw new IssueError('USE_EXISTING_PLAN');
+  const duplicateNumber = repo.getProjectOverview(projectId)?.issuePlans.some(other => other.issueNumber === source.issueNumber);
+  if (duplicateNumber || repo.getIssuePlan(plan.planId)) throw new IssueError('USE_EXISTING_PLAN');
   for (const item of plan.articles) sourceForPlan(repo, projectId, item.articleId);
 }
 
@@ -149,12 +156,17 @@ async function hasExistingSavedRecipe(ctx: { root: string; selection: Selection 
   }
 }
 
+function assertPinnedStyleProfile(recipe: RecipeData) {
+  if (!recipe.styleProfile) return;
+  if (recipe.styleHistory || recipe.overrides) throw new IssueError('REVIEW_STYLE_PROFILE');
+  if (recipe.layout?.layoutSha256 !== recipe.styleProfile.layoutSha256) throw new IssueError('REVIEW_STYLE_PROFILE');
+}
+
 function assertSaveRecipePreconditions(ctx: { repo: ProjectRepository; recipe: RecipeData }): string {
   const { repo, recipe } = ctx;
   const projectId = recipe.source.projectId;
   if (repo.getProject(projectId)?.isSampleData !== false) throw new IssueError('REAL_PROJECT_REQUIRED');
-  if (recipe.styleProfile && (recipe.styleHistory || recipe.overrides || recipe.layout?.layoutSha256!==recipe.styleProfile.layoutSha256))
-    throw new IssueError('REVIEW_STYLE_PROFILE');
+  assertPinnedStyleProfile(recipe);
   if (!recipe.layout && !recipe.references) throw new IssueError('LAYOUT_OR_REFERENCES_REQUIRED');
   return projectId;
 }
@@ -173,6 +185,7 @@ function verifyPlannedRecipeImages(ctx: {
 // The immutable recipe is a cursor, never an approval. Live plan versions and proposal receipts determine progress.
 export async function saveRecipe(root: string, repo: ProjectRepository, recipe: RecipeData) {
   const projectId = assertSaveRecipePreconditions({ repo, recipe });
+  if (recipe.policy?.fixedPageAssets?.length) resolveFixedPageAssets(repo, projectId, recipe.policy);
   const runRef = fingerprint(recipe);
   const folder = await recipeDirectory(root);
   const name = path.join(folder, runRef + '.json');
@@ -242,8 +255,17 @@ async function checkPreLayoutReadiness(ctx: {
   rules: PolicyRules;
 }): Promise<StepResult | null> {
   const { repo, plan, selection, key, recipe, receipts, rules } = ctx;
-  const readinessStop = checkPlanAndSourceReadiness({ repo, plan, selection, key, rules });
+  if (recipe.nativeWordStructures) {
+    const finding = await checkNativeWordLayoutSources(repo, plan);
+    if (finding) return makeStopResult(selection, 'review-word-transfer', {
+      ...key, ...finding, next: 'inspect_word_objects',
+    });
+  }
+  const readinessStop = checkPlanAndSourceReadiness({
+    repo, plan, selection, key, rules, nativeSourcesVerified: recipe.nativeWordStructures,
+  });
   if (readinessStop) return readinessStop;
+  if (recipe.nativeWordStructures) return null;
   if (receipts.has('bind_stories') || receipts.has('plan_images')) return null;
   return reviewPendingManuscripts({
     repo,
@@ -254,7 +276,7 @@ async function checkPreLayoutReadiness(ctx: {
   });
 }
 
-async function advanceWithLayout(ctx: {
+type LayoutRunContext = {
   root: string;
   repo: ProjectRepository;
   plan: IssuePlan;
@@ -263,7 +285,42 @@ async function advanceWithLayout(ctx: {
   recipe: RecipeData;
   receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
-}): Promise<StepResult> {
+  automaticLocal: boolean;
+};
+
+function styleReviewStop(selection: Selection, selected: PlanScopeKey & LayoutRef, error: NativeWordStyleReview) {
+  const profile = error.reason === 'profile-changed';
+  const history = profile || error.reason === 'unresolved-history';
+  return makeStopResult(selection, profile ? 'review-style-profile' : 'review-style-conflicts', {
+    ...selected, conflicts: [{ reason: error.reason, sourceRef: error.sourceRef, position: error.position }],
+    next: history ? 'preview_issue_style_history' : 'inspect_manuscript_styles',
+    nativeLayoutVerified: false,
+  });
+}
+
+async function boundWordStep(ctx: LayoutRunContext, selected: PlanScopeKey & LayoutRef): Promise<StepResult> {
+  const { root, repo, plan, selection, key, recipe, automaticLocal } = ctx;
+  try {
+    const layout = await resolveNativeWordLayout(root, repo, selection, plan);
+    if (!layout || layout.idmlSourceFileId !== selected.layoutFileId) throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
+    return buildNativeStageStop({
+      root, selection, key, plan, automaticLocal,
+      compositionId: layout.compositionId,
+      derivativeSha256: layout.derivativeSha256,
+      details: {
+        ...selected,
+        inputKind: layout.inputKind,
+        styleProfileDigest: layout.styles.profileDigest,
+        deferredImages: recipe.intake?.deferredImages.length ?? 0,
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof NativeWordStyleReview)) throw error;
+    return styleReviewStop(selection, selected, error);
+  }
+}
+
+async function advanceWithLayout(ctx: LayoutRunContext): Promise<StepResult> {
   const { root, repo, plan, selection, key, recipe, receipts, rules } = ctx;
   const { layout, stopResult: layoutStop } = await resolveRunLayout({
     root,
@@ -309,6 +366,13 @@ async function advanceWithLayout(ctx: {
     recipeImages: recipe.images,
   });
   if (layoutAndImageResult) return layoutAndImageResult;
+
+  return offerPreparedLayout(ctx, selected);
+}
+
+function offerPreparedLayout(ctx: LayoutRunContext, selected: PlanScopeKey & LayoutRef) {
+  const { recipe, root, repo, selection } = ctx;
+  if (recipe.nativeWordStructures) return boundWordStep(ctx, selected);
 
   return finalizeComposeOffer({
     root,
@@ -369,7 +433,7 @@ async function advanceResolvedPlan(ctx: {
   const readinessStop = await checkPreLayoutReadiness({ repo, plan, selection, key, recipe, receipts, rules });
   if (readinessStop) return readinessStop;
 
-  return advanceWithLayout({ root, repo, plan, selection, key, recipe, receipts, rules });
+  return advanceWithLayout({ root, repo, plan, selection, key, recipe, receipts, rules, automaticLocal });
 }
 
 export async function nextRunStep(
