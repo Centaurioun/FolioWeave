@@ -22,6 +22,7 @@ const stages: Record<string, readonly string[]> = {
   production: [
     'list_issue_runs', 'run_controlled_issue', 'review_issue_run', 'inspect_issue_run',
     'inspect_native_stages', 'resume_issue_run', 'advance_issue_run', 'advance_native_stage',
+    'inspect_native_draft', 'package_native_draft',
   ],
   exceptions: [
     'preview_issue_adjustment', 'adjust_issue_run', 'preview_ordered_bindings',
@@ -30,7 +31,7 @@ const stages: Record<string, readonly string[]> = {
   ],
   recovery: [
     'get_issue_run_history', 'lookup_proposal_key', 'list_interrupted_requests',
-    'inspect_proposal_effects', 'get_proposal_status',
+    'inspect_proposal_effects', 'get_proposal_status', 'reconcile_failed_native_draft',
   ],
   revision: [
     'preview_revision_impact', 'preview_retouch_revision', 'propose_issue_revision',
@@ -79,8 +80,9 @@ function buildWorkflowLines(settings: Settings): string[] {
     ? [
         'In FOLIOWEAVE_LOCAL_MODE=auto, standalone MCP and CLI execute local drafts and native stages under the single-writer lease without pairing secrets. In manual mode, proposals require paired editor approval.',
         'For a new issue, use preview_imported_issue with applied import receipts, then pass the reviewed digest to start_imported_issue. For an existing plan use start_issue_run.',
-        'Use resume_issue_run and run_controlled_issue across all 10 RUN_STEPS (create_issue, bind_stories, plan_images, compose_idml, native_compose, native_reflow, native_image_qc, native_toc_convergence, native_proof_render, three_way_revision).',
-        'Both MCP and CLI share FOLIOWEAVE_DATA_DIR recipes and stage ledgers, so any run started in MCP can be resumed in CLI (`folioweave issue auto` / `folioweave issue resume`) and vice versa using projectId + runRef.',
+        'Use nativeWordStructures: true for verified Word structures on a bound template. This route skips compose_idml. Review saved flags with inspect_issue_run.',
+        'Call resume_issue_run before advancing. Pin expectedDigest as expectedFirstDigest in run_controlled_issue. Set allowedStages and maxProposals explicitly. Only pass allowLaunch: true with permission to launch InDesign.',
+        'Use the same projectId and runRef in MCP and CLI. Read with folioweave issue continue, advance with folioweave issue auto. Inspect uncertain native stages before further work.',
       ]
     : ['Read-only session. Use prepare_issue and inspect_native_stages for versioned read-only inspection. Do not simulate proposals or report changes.'];
   return [
@@ -89,6 +91,7 @@ function buildWorkflowLines(settings: Settings): string[] {
     inboxLine,
     ...proposalLines,
     'Inspect intermediate artifacts with inspect_native_stages, get_issue_content_ledger, inspect_native_image_qc, inspect_native_toc_and_folios, review_native_proof, and inspect_three_way_revision.',
+    'For local automatic runs, pin the current PDF hash from inspect_native_stages with inspect_native_draft. Use package_native_draft with both verified hashes. Keep the archive local.',
     'Return the exact output version, unresolved items by page or article, and remaining checks. Never claim publicationApproved or printReady.',
   ];
 }

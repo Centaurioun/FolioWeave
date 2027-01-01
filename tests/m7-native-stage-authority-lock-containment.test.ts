@@ -18,7 +18,7 @@ import { advanceNativeStage } from '../src/server/production/run.ts';
 import {
   ensurePrivateRunDir,
 } from '../src/server/production/neon106/native-stage-executor.ts';
-import { readNativeStageLedger } from '../src/server/production/neon106/native-run-stages.ts';
+import { readNativeStageLedger, writeNativeStageLedger } from '../src/server/production/neon106/native-run-stages.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import {
   cleanupCoordinatedHostLock,
@@ -217,7 +217,20 @@ test('Authority enforcement: missing IDs, invalid HMAC, wrong stage, and replay 
   const callsAfterFirst = runnerCalls;
   assert.ok(callsAfterFirst > 0);
 
-  // 6. Replaying the consumed admissionId/executionRunId fails closed before any AppleEvent
+  // 6. Replaying the consumed admissionId/executionRunId fails closed before any AppleEvent:
+  //    first at sequential stage order (STEP_CHANGED_RESUME_FIRST), and even if the stage
+  //    ledger is rolled back, ExecutionCoordinator still refuses the consumed authority grant.
+  await assert.rejects(
+    () =>
+      advanceNativeStage(ctx.root, ctx.repo, ctx.selection, {
+        ...validGrant,
+        stage: 'native_compose',
+        popplerSearchDirs,
+        runner: countingRunner,
+      }),
+    /STEP_CHANGED_RESUME_FIRST/,
+  );
+  await writeNativeStageLedger(ctx.root, { ...completed.ledger, stages: {} });
   await assert.rejects(
     () =>
       advanceNativeStage(ctx.root, ctx.repo, ctx.selection, {
@@ -276,19 +289,9 @@ test('Path containment: nativeDocumentPath outside runDir or via symlinks is rej
   for (const mode of ['outside-file', 'symlink-inside-to-outside', 'symlink-outside-to-inside'] as const) {
     const ctx = await setupComposedRun(t);
     const popplerSearchDirs = await createPopplerFixture(ctx.root);
-    const composeGrant = await provisionNativeStageGrant({
-      root: ctx.root,
-      repo: ctx.repo,
-      selection: ctx.selection,
-      stage: 'native_compose',
-    });
-    const composed = await advanceNativeStage(ctx.root, ctx.repo, ctx.selection, {
-      ...composeGrant,
-      popplerSearchDirs,
-      runner: baseRunner,
-    });
-    const validWorkingPath = composed.record.workingDocumentPath!;
-    const runDir = path.dirname(validWorkingPath);
+    const runDir = await ensurePrivateRunDir(ctx.root, ctx.selection.runRef);
+    const validWorkingPath = path.join(runDir, 'valid-working.idml');
+    await writeFile(validWorkingPath, 'inside-run-dir');
 
     let badPath: string;
     if (mode === 'outside-file') {
@@ -306,16 +309,17 @@ test('Path containment: nativeDocumentPath outside runDir or via symlinks is rej
       runnerCalls += 1;
       return baseRunner(req);
     };
-    const reflowGrant = await provisionNativeStageGrant({
+    const composeGrant = await provisionNativeStageGrant({
       root: ctx.root,
       repo: ctx.repo,
       selection: ctx.selection,
-      stage: 'native_reflow',
+      stage: 'native_compose',
     });
     await assert.rejects(
       () =>
         advanceNativeStage(ctx.root, ctx.repo, ctx.selection, {
-          ...reflowGrant,
+          ...composeGrant,
+          nativeDocumentId: 42,
           nativeDocumentPath: badPath,
           popplerSearchDirs,
           runner: countingRunner,

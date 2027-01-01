@@ -29,6 +29,7 @@ import {
   resolveNextNativeStageFromLedger,
   resolvePlanIdFromSavedRecipe,
 } from '../../src/server/production/neon106/native-run-stages.ts';
+import { resolveNativeWordLayout } from '../../src/server/production/neon106/native-word-layout.ts';
 import { lookupPastStep, type NativeRunStep, type RunSelectionData } from '../../src/server/production/neon106/run-storage.ts';
 import type { ProjectRepository } from '../../src/server/repository.ts';
 
@@ -142,6 +143,20 @@ async function resolvePlanAndComposition(
   if (!planId) throw new Error('TEST_FIXTURE_PLAN_NOT_FOUND');
   const plan = repo.getIssuePlan(planId);
   if (!plan) throw new Error('TEST_FIXTURE_PLAN_NOT_FOUND');
+  const wordLayout = await resolveNativeWordLayout(root, repo, selection, plan);
+  if (wordLayout) {
+    return { plan, composition: wordLayout };
+  }
+  const applied = await lookupPastStep(root, selection, 'compose_idml');
+  if (applied && 'compositionId' in applied && applied.compositionId) {
+    const byId = repo.getIssueComposition(applied.compositionId);
+    if (byId && isIssueCompositionRecordComplete(byId) && byId.derivativeSha256) {
+      return {
+        plan,
+        composition: byId as IssueCompositionRecordV2 & { derivativeSha256: string },
+      };
+    }
+  }
   const composition = repo
     .listIssueCompositions(plan.projectId)
     .filter(
@@ -196,7 +211,10 @@ export async function provisionNativeStageGrant(params: {
     derivativeSha256: composition.derivativeSha256,
     stage,
   });
-  const sourceArtifactId = composition.derivativeArtifactId ?? `art-${randomUUID()}`;
+  const sourceArtifactId =
+    'derivativeArtifactId' in composition && composition.derivativeArtifactId
+      ? composition.derivativeArtifactId
+      : `art-${randomUUID()}`;
   const resolvedTargetDigest = sha256Utf8NfcJson({
     projectId: params.selection.projectId,
     runRef: params.selection.runRef,

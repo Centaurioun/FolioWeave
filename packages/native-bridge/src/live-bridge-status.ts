@@ -83,7 +83,7 @@ async function isCoordinatedHostLockPresent(): Promise<boolean> {
   }
 }
 
-async function isAppProcessRunning(appName: string): Promise<boolean> {
+export async function isAppProcessRunning(appName: string): Promise<boolean> {
   if (process.platform !== 'darwin') return false;
   try {
     await execFileAsync('/usr/bin/pgrep', ['-f', `${appName}.app/Contents/MacOS/`], {
