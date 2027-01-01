@@ -162,6 +162,12 @@ export function createMockNativeRunner(): AppleEventScriptRunner {
         oversetStoryIds: [],
       };
     },
+    'verify-reopened-article-stories': async (params) => ({
+      ok: true,
+      operation: 'verify-reopened-article-stories',
+      documentId: String(params.expectedNativeDocumentId),
+      verified: (params.articles as unknown[]).length,
+    }),
     'adjust-story-fit': async (p) => ({
       ok: true,
       operation: 'adjust-story-fit',
@@ -188,6 +194,7 @@ export function createMockNativeRunner(): AppleEventScriptRunner {
       iterations: 1,
       maxIterations: 3,
       tocEntriesCount: 1,
+      articleStarts: (p.articleStoryIds as string[] | undefined)?.map(storyId => ({ storyId, pageIndex: 0, pageLabel: '1' })),
       tocEntries: ['Article 1 .... 1'],
       pages: [{ pageIndex: 0, pageNumber: 1, pageLabel: '1', itemCount: 1 }],
       mismatchedFolios: [],
@@ -202,6 +209,11 @@ export function createMockNativeRunner(): AppleEventScriptRunner {
       return {
         ok: true,
         pdfExportPreset: '[High Quality Print]',
+        documentId: String(p.expectedNativeDocumentId), outputPath: p.destinationPath,
+        ...(p.prepareRevision ? { continuation: {
+          ok: true, operation: 'open-target-document', saved: true, modified: false,
+          documentId: String(p.expectedNativeDocumentId), filePath: p.expectedPath, pageCount: 2,
+        } } : {}),
         pageCount: 2,
         preflightSummary: {
           hasOverset: false,

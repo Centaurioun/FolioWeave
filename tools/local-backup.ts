@@ -72,6 +72,7 @@ async function runBackupOrRestore(operation: string, source: string, destination
     fileCount: result.fileCount,
     totalBytes: result.totalBytes,
     manifestPath: result.manifestPath,
+    ...('productionRecovery' in result ? { productionRecovery: result.productionRecovery } : {}),
     applicationEncryptionAtRest: 'not-implemented',
   })}\n`);
 }

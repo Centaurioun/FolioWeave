@@ -75,8 +75,8 @@ export const DesignOverrideAndRecommendationsPanel: React.FC<
       <span className="font-mono text-[11px] text-[#57534E]">
         {designDna
           ? designDna.chainVerification.valid
-            ? `Açık Kayıt · Zincir Doğrulandı (${designDna.chainVerification.count})`
-            : 'Zincir Doğrulama Hatası'
+            ? `Proje kayıt zinciri doğrulandı (${designDna.chainVerification.count})`
+            : 'Proje kayıt zinciri doğrulanamadı'
           : 'Açık Kayıt'}
       </span>
     </div>
@@ -173,32 +173,8 @@ export const DesignOverrideAndRecommendationsPanel: React.FC<
       </form>
     )}
 
-    {/* Override Trace Audit History */}
-    {designDna && overrideTraces.length > 0 && (
-      <div className="space-y-2 pt-3 border-t border-[#E7E2D8]">
-        <h3 className="text-xs font-semibold text-[#1C1917]">
-          Editoryal Değişiklik İzleri (Hash Zinciri · {overrideTraces.length})
-        </h3>
-        <div className="space-y-2">
-          {overrideTraces.map((trace) => (
-            <div
-              key={trace.traceId}
-              className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-            >
-              <div className="space-y-0.5">
-                <div className="font-medium text-[#1C1917]">
-                  Seçilen Arketip: <code className="font-mono">{trace.selectedArchetypeId}</code>{' '}
-                  <span className="text-[#57534E]">({trace.selectedDesignEraId})</span>
-                </div>
-                <p className="text-[#57534E]">{trace.reason}</p>
-              </div>
-              <div className="font-mono text-[11px] text-[#625C56] tabular-nums shrink-0">
-                #{trace.auditSha256.slice(0, 12)} · mutatesHistoricalVectors: false
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
+    {designDna && (
+      <EraOverrideHistory traces={overrideTraces} selectedEraId={selectedEraId} />
     )}
 
     {/* Article Structural Recommendations */}
@@ -240,12 +216,12 @@ export const DesignOverrideAndRecommendationsPanel: React.FC<
                     </span>
                   </div>
                   <p className="text-[#57534E]">{option.rationale}</p>
-                  <p className="font-mono text-[11px] text-[#625C56]">
-                    Kaynak:{' '}
+                  <details className="font-mono text-[11px] text-[#625C56]">
+                    <summary>Kaynak ayrıntıları</summary>{' '}
                     {option.sourceEvidence
                       .map((ref) => `${ref.issueId}, s.${ref.pageIndex} (${ref.sourceFileHash.slice(0, 12)}…)`)
                       .join(' · ')}
-                  </p>
+                  </details>
                 </div>
               ))
             )}
@@ -255,3 +231,43 @@ export const DesignOverrideAndRecommendationsPanel: React.FC<
     </div>
   </section>
 );
+
+const EraOverrideHistory = React.memo(function EraOverrideHistory({
+  traces,
+  selectedEraId,
+}: {
+  traces: readonly EditorialOverrideTraceDto[];
+  selectedEraId: string;
+}) {
+  const visibleTraces = traces.filter(
+    (trace) => trace.targetDesignEraId === selectedEraId && trace.selectedDesignEraId === selectedEraId,
+  );
+  if (!visibleTraces.length) return null;
+  return (
+    <div className="space-y-2 pt-3 border-t border-[#E7E2D8]">
+      <h3 className="text-xs font-semibold text-[#1C1917]">
+        Seçili dönemdeki değişiklikler ({visibleTraces.length})
+      </h3>
+      <div className="space-y-2">
+        {visibleTraces.map((trace) => (
+          <div
+            key={trace.traceId}
+            className="p-3 bg-[#FBF9F5] border border-[#E7E2D8] rounded-md text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+          >
+            <div className="space-y-0.5">
+              <div className="font-medium text-[#1C1917]">
+                Seçilen Arketip: <code className="font-mono">{trace.selectedArchetypeId}</code>{' '}
+                <span className="text-[#57534E]">({trace.selectedDesignEraId})</span>
+              </div>
+              <p className="text-[#57534E]">{trace.reason}</p>
+            </div>
+            <details className="text-[11px] text-[#625C56] shrink-0">
+              <summary>Kayıt ayrıntıları</summary>
+              <code className="break-all">{trace.auditSha256}</code>
+            </details>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+});

@@ -56,7 +56,7 @@ function parseRestoreStateMarker(bytes: Buffer): z.infer<typeof RestoreStateMark
   }
 }
 
-async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
+export async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
   const markerPath = join(dataRoot, APPLICATION_RESTORE_STATE);
   let bytes: Buffer;
   try {
@@ -109,7 +109,11 @@ async function ensureAndVerifyFreshAuthority(
   }
   try {
     const store = openExecutionAuthority({ dataRoot: resolved });
-    store.close();
+    try {
+      if (store.recoveryState().hasHistory) throw Error('RESTORED_AUTHORITY_NOT_FRESH');
+    } finally {
+      store.close();
+    }
   } catch (error) {
     throw new Error('PREMATURE_RESTORE_MARKER_REMOVAL: execution authority verification failed', { cause: error });
   }
