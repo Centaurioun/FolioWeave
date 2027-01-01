@@ -289,6 +289,9 @@ export interface SolveOverflowLayoutInput {
   readonly pageBoundsPt?: BoundsPt;
   readonly reservedRegions?: readonly ReservedRegion[];
   readonly occupiedFrames?: readonly OccupiedFrame[];
+  readonly reservedFrameIds?: ReadonlySet<string> | readonly string[];
+  readonly reservedPageIds?: ReadonlySet<string> | readonly string[];
+  readonly reservedSpreadIds?: ReadonlySet<string> | readonly string[];
   readonly continuationFrameGapPt?: number;
   readonly planRevision?: number;
   readonly sourceDocumentSha256?: string;

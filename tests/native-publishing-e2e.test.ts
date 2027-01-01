@@ -13,6 +13,7 @@ import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
   acquireDurableHostLock,
   HostLockConflictError,
+  HostRecoveryBarrierError,
   type HostLockPayload,
 } from '../packages/native-bridge/src/durable-host-lock.ts';
 import { inspectExportedPdfFile } from '../packages/native-bridge/src/pdf-proof-service.ts';
@@ -1449,7 +1450,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
   }
 });
 
-test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, and retains host lock in reconciliation-required', async () => {
+test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, throws HostRecoveryBarrierError, and retains host lock in reconciliation-required', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-template-mut-')));
   const lockDir = path.join(tempDir, 'locks');
@@ -1543,7 +1544,12 @@ test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onU
           jobLifecycleHooks: hooks,
         },
       }),
-      /TEMPLATE MUTATION DETECTED/,
+      (err: unknown) => {
+        assert.ok(err instanceof HostRecoveryBarrierError);
+        assert.match(err.message, /TEMPLATE MUTATION DETECTED/);
+        assert.equal(err.stage, 'source-immutability-check');
+        return true;
+      },
     );
 
     const record = await recoveryStore.getJobRecord(jobId);
@@ -1697,7 +1703,7 @@ test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_B
   }
 });
 
-test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, and retains host lock in reconciliation-required', async () => {
+test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invokes onUnknownOutcome, throws HostRecoveryBarrierError, and retains host lock in reconciliation-required', async () => {
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-leaked-doc-')));
   const lockDir = path.join(tempDir, 'locks');
@@ -1790,7 +1796,12 @@ test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invok
           jobLifecycleHooks: hooks,
         },
       }),
-      /Host cleanup failed: 1 document\(s\) remained open after close/,
+      (err: unknown) => {
+        assert.ok(err instanceof HostRecoveryBarrierError);
+        assert.match(err.message, /Host cleanup failed: 1 document\(s\) remained open after close/);
+        assert.equal(err.stage, 'target-cleanup-incomplete');
+        return true;
+      },
     );
 
     const record = await recoveryStore.getJobRecord(jobId);

@@ -615,6 +615,7 @@ export default function App({ initialHealth }: AppProps) {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView key={activeIssuePlan?.planId}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
+              articleTypographyAudits={snapshot.articleTypographyAudits}
               plan={activeIssuePlan}
               onOpenFinding={openDesignerSelection}
             /></Suspense>

@@ -203,7 +203,10 @@ export async function parseDocxBuffer(
 
   const sourceSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
+  const { entries, directoryEntries } = await loadAndValidateZipArchive(buffer, limits, {
+    entryFilter: (entry) => !entry.path.startsWith('word/media/'),
+    copyStoreEntries: false,
+  });
 
   if (!entries.has('word/document.xml')) {
     throw new Error(
@@ -213,12 +216,9 @@ export async function parseDocxBuffer(
 
   const decodedXmlEntries = scanArchiveXmlEntries(entries);
 
-  let embeddedMediaCount = 0;
-  for (const name of entries.keys()) {
-    if (name.startsWith('word/media/')) {
-      embeddedMediaCount++;
-    }
-  }
+  const embeddedMediaCount = directoryEntries.filter(
+    (entry) => !entry.isDirectory && entry.path.startsWith('word/media/')
+  ).length;
 
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
   const relEntries = parseRelationships(entries, 'word/document.xml');

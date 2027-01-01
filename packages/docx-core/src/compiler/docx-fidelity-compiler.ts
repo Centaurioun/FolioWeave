@@ -343,7 +343,7 @@ export async function compileDocxFidelity(
     maxCompressionRatio: options.maxCompressionRatio ?? 120,
   };
 
-  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits);
+  const { entries } = await loadAndValidateZipArchive(docxBuffer, limits, { copyStoreEntries: false });
   if (!entries.has('word/document.xml')) {
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }
