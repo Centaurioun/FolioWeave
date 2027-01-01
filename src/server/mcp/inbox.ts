@@ -290,7 +290,7 @@ function registerProposeImportTool(server: McpServer, runtime: InboxRuntime, sub
     {
       title: 'Request import of selected issue sources',
       description:
-        'Use 1–40 explicit references from preview_inbox and its metadata snapshot. Proposes local DOCX, IDML, PDF, PNG or JPEG copies. A paired editor must approve. No paths or filenames accepted.',
+        'Use 1–40 explicit references from preview_inbox and its metadata snapshot. Proposes local DOCX, IDML, PDF, PNG or JPEG copies. Auto mode imports local copies. Manual mode requires paired editor approval. No paths or filenames accepted.',
       annotations: proposalHints,
       inputSchema: z
         .object({
