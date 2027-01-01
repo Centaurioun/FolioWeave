@@ -1,5 +1,4 @@
-import { localDraftWriterRunning } from '../agent-proposal-store.ts';
-import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
+import { automaticDraftMode } from '../mcp/standalone-auto-writer.ts';
 import { StyleHistory, ReusableStyleProfile } from './style-consensus.ts';
 import path from 'node:path';
 import { z } from 'zod';
@@ -448,9 +447,9 @@ export async function nextRunStep(
   selection: Selection,
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
 ) {
-  const automaticLocal = (await localDraftWriterRunning(root)) || isExplicitAutoLocalMode(env);
+  const automaticLocal = await automaticDraftMode(root, env);
   const step = await computeRunStep(root, repo, selection, automaticLocal);
-  if (step.proposal && automaticLocal) {
+  if (automaticLocal && (step.proposal || step.view.reason === 'await-editor')) {
     step.view.requiresPairedEditor = false;
     step.view.automaticLocal = true;
   }

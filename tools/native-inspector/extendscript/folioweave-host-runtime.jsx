@@ -1122,6 +1122,34 @@
     };
   }
 
+  // InDesign may mark a document modified solely by exporting a PDF.
+  // Only a newly generated, clean baseline may be reloaded, synchronously
+  // inside this dispatch. Never close a document on a later retry.
+  function checkRevisionProofScope(doc, params) {
+    if (app.documents.length !== 1 || getModalState() !== false) throw new Error("revision-proof-host");
+    if (doc.saved !== true || doc.modified !== false) throw new Error("revision-proof-dirty");
+    var source = resolveDocumentFilePaths(doc).fullName;
+    if (!source || source !== params.expectedPath) throw new Error("revision-proof-target");
+    var match = /\/derivative-([a-f0-9]{12}-[a-f0-9-]{36})\.indd$/.exec(source);
+    if (!match || source !== params.allowedFolder + match[0]) throw new Error("revision-proof-source");
+    if (params.destinationPath !== params.allowedFolder + "/proof-" + match[1] + ".pdf") {
+      throw new Error("revision-proof-output");
+    }
+  }
+
+  function reloadRevisionProof(doc, params) {
+    if (app.documents.length !== 1 || getModalState() !== false) throw new Error("revision-proof-host-changed");
+    var id = params.expectedNativeDocumentId;
+    if (numericId(doc.id) !== String(id) || doc.saved !== true) throw new Error("revision-proof-identity");
+    var target = { filePath: params.expectedPath, allowedFolder: params.allowedFolder, allowUnsaved: false };
+    validateOpenTargetFile(target);
+    handleCloseTargetDocument(params);
+    if (app.documents.length !== 0) throw new Error("revision-proof-close");
+    var reply = handleOpenTargetDocument(target);
+    if (reply.filePath !== target.filePath || reply.modified) throw new Error("revision-proof-reopen");
+    return reply;
+  }
+
   function handleExportPdfProof(params, heartbeatPath) {
     if (!params || typeof params !== "object") throw new Error("missing-export-pdf-params");
     var expectedOutputDir = params.expectedOutputDir || params.allowedFolder;
@@ -1139,6 +1167,7 @@
     var docs = app && app.documents;
     var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
 
+    if (params.prepareRevision === true) checkRevisionProofScope(doc, params);
     var preset = null;
     try {
       preset = app.pdfExportPresets.itemByName(presetName);
@@ -1218,7 +1247,7 @@
       }
     } catch (_eFnt) {}
 
-    return {
+    var proof = {
       ok: true,
       operation: "export-pdf-proof",
       capturedAt: isoNow(),
@@ -1237,6 +1266,8 @@
         missingFonts: missingFonts
       }
     };
+    if (params.prepareRevision === true) proof.continuation = reloadRevisionProof(doc, params);
+    return proof;
   }
 
   function extractEffectivePpiPair(graphic) {

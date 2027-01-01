@@ -65,6 +65,8 @@ test('the selected IDML rectangle carries its plan-bound identity into the deriv
   assert.equal((await reader(layout)).includes(label), false);
   assert.equal(images.instructions[0]!.frameAnchor, token);
   assert.equal(images.instructions[0]!.articleId, 'article');
+  assert.deepEqual(images.instructions, JSON.parse(JSON.stringify(images.instructions)),
+    'absent editorial fields must be omitted from the strict Adobe dispatch payload');
   assert.deepEqual(images.instructions[0]!.rect, [220, 56, 760, 540]);
   assert.notEqual(nativeImageFrameAnchors(repo, {...plan, version: 4}, 'layout').get(frame.frameId), token);
   await assert.rejects(stampNativeStoryAnchors(anchored.bytes, [], anchors), /RESERVED_NATIVE_IMAGE_ANCHOR_PRESENT/);
@@ -162,6 +164,33 @@ test('actual JSX rechecks the same frame and file after reflow and reopen withou
   await assert.rejects(reopen(), /image-placement-changed/);
   assert.deepEqual(writes, ['relink', 'fit', 'fit']);
   assert.equal(app.scriptPreferences.measurementUnit, 'mm');
+});
+
+test('JSX checks only requested XMP bindings, preserving whitespace and the complete caption', async t => {
+  const {images} = await fixture();
+  const item = images.instructions[0]!;
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'fw-image-xmp-')));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  await stageImages(dir, images);
+  const host = await simulatedHost(item);
+  const target = {nativeDocumentId: 42, filePath: null};
+  const metadata = {author: ' Kredi ', description: 'A'.repeat(512) + ' İstanbul'};
+  Object.assign(host.link, {linkXmp: metadata});
+  const [unrequested] = await placeOrInspectImages(host.runner, dir, target, images, 'place');
+  assert.equal(unrequested.creditText, undefined);
+  assert.equal(unrequested.captionText, undefined);
+  item.creditText = metadata.author;
+  item.captionText = metadata.description;
+  const inspect = () => placeOrInspectImages(host.runner, dir, target, images, 'inspect');
+  const [verified] = await inspect();
+  assert.equal(verified.creditText, ' Kredi ');
+  assert.equal(verified.captionText, metadata.description);
+  metadata.author = 'Kredi';
+  await assert.rejects(inspect(), /image-credit-mismatch/);
+  metadata.author = ' Kredi ';
+  metadata.description = metadata.description.slice(0, 512);
+  await assert.rejects(inspect(), /image-caption-mismatch/);
+  assert.deepEqual(host.writes, ['relink', 'fit', 'fit']);
 });
 
 test('the bridge refuses incomplete host evidence, geometry drift and a staged file changed during inspection', async t => {

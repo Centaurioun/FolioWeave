@@ -18,7 +18,7 @@ import {
   saveRecipe,
 } from '../production/run.ts';
 import type { ProjectRepository } from '../repository.ts';
-import { bounded, failure, readHints } from './production-responses.ts';
+import { bounded, failure, readHints, sessionRunView } from './production-responses.ts';
 import { proposalHints, proposalReply, type registerAgentProposals } from './agent-proposals.ts';
 import {
   buildImportedIssueSummary,
@@ -189,7 +189,7 @@ function registerImportedIssueStart({ server, read, root }: RunTools): void {
   );
 }
 
-function registerRunHistoryAndStart({ server, read, root }: RunTools): void {
+function registerRunHistoryAndStart({ server, read, root, submit }: ExecutionTools): void {
   server.registerTool(
     'start_issue_run',
     {
@@ -236,7 +236,13 @@ function registerRunHistoryAndStart({ server, read, root }: RunTools): void {
     async (selection) => {
       try {
         await readProject(read, selection.projectId);
-        return bounded(await runHistory(root, selection));
+        const history = await runHistory(root, selection);
+        if (history.blocked && !(await submit.requiresEditorApproval())) {
+          for (const row of history.items) {
+            if (row.resolution === 'await-editor') row.resolution = 'reconcile-do-not-retry';
+          }
+        }
+        return bounded(history);
       } catch (e) {
         return failure(e);
       }
@@ -393,7 +399,7 @@ function registerSingleStepTools({ server, read, root, submit, env }: ExecutionT
     },
     async (input) => {
       try {
-        return bounded((await nextRunStep(root, await read(), input, env)).view);
+        return bounded(sessionRunView((await nextRunStep(root, await read(), input, env)).view));
       } catch (e) {
         return failure(e);
       }
@@ -404,14 +410,14 @@ function registerSingleStepTools({ server, read, root, submit, env }: ExecutionT
     'advance_issue_run',
     {
       description:
-        'Recompute and queue at most the single reviewed next proposal. Never approves it. Use resume_issue_run after approval, interruption or lost response. No retry of uncertain work.',
+        'Recompute and submit one reviewed proposal. Auto mode applies drafts. Manual mode requires paired editor approval. Use resume_issue_run after submission, interruption or lost response. No retry of uncertain work.',
       annotations: proposalHints,
       inputSchema: RunSelection.extend({ expectedDigest: ProposalHash }),
     },
     async ({ expectedDigest, ...input }) => {
       try {
         const { view, proposal } = await nextRunStep(root, await read(), input, env);
-        if (!proposal) return bounded(view);
+        if (!proposal) return bounded(sessionRunView(view));
         if (proposal.expectedDigest !== expectedDigest) {
           return proposalReply('STEP_CHANGED_RESUME_FIRST', true);
         }

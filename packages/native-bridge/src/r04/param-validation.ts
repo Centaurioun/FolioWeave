@@ -36,6 +36,7 @@ export interface ValidatedRunnerPreflight {
   readonly verifiedJsx: FileDigestAndStat;
   readonly verifiedR14Jsx?: FileDigestAndStat;
   readonly verifiedImageJsx?: FileDigestAndStat;
+  readonly verifiedTocJsx?: FileDigestAndStat;
   readonly safeRunDir: string;
 }
 
@@ -448,13 +449,18 @@ export async function validateRunnerPreflight(
   const verifiedJsx = await verifyHostRuntimeScript(config.rawHostRuntimeJsxPath, config.rawAllowedScriptRoot);
   let verifiedR14Jsx: FileDigestAndStat | undefined;
   let verifiedImageJsx: FileDigestAndStat | undefined;
+  let verifiedTocJsx: FileDigestAndStat | undefined;
   if (path.basename(verifiedJsx.canonicalPath) === 'folioweave-host-runtime.jsx') {
     if (input.params.operation === 'issue-images') {
       const imageModule = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-issue-images.jsx');
       verifiedImageJsx = await verifyHostRuntimeScript(imageModule, config.rawAllowedScriptRoot);
     }
+    if (input.params.operation === 'update-toc-and-folios') {
+      const tocModule = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-issue-contents.jsx');
+      verifiedTocJsx = await verifyHostRuntimeScript(tocModule, config.rawAllowedScriptRoot);
+    }
     const candidateR14 = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-r14-operations.jsx');
-    if (existsSync(candidateR14)) {
+    if (verifiedTocJsx || existsSync(candidateR14)) {
       verifiedR14Jsx = await verifyHostRuntimeScript(candidateR14, config.rawAllowedScriptRoot);
     }
   }
@@ -474,6 +480,7 @@ export async function validateRunnerPreflight(
     verifiedJsx,
     ...(verifiedR14Jsx ? { verifiedR14Jsx } : {}),
     ...(verifiedImageJsx ? { verifiedImageJsx } : {}),
+    ...(verifiedTocJsx ? { verifiedTocJsx } : {}),
     safeRunDir,
   };
 }

@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { tocDispatch as dispatchFor } from './helpers/native-toc-jsx.ts';
 import { NativeTocAndFolioConvergenceSchema } from '../packages/contracts/src/r14/native-composition-delivery.ts';
 import { updateTocAndFolios } from '../packages/native-bridge/src/r14/native-composition-primitives.ts';
 
-const runtime = readFileSync('tools/native-inspector/extendscript/folioweave-host-runtime.jsx', 'utf8');
-const operations = readFileSync('tools/native-inspector/extendscript/folioweave-r14-operations.jsx', 'utf8');
 const target = { label: 'Ön Söz', expectedPage: 'ii', pageIndex: 1 };
 const requested = { tocStoryId: '7', expectedEntries: [target] };
 
@@ -23,18 +20,6 @@ function host(lines: string[], visible = true) {
     recompose() {},
   };
   return dispatchFor(doc);
-}
-
-function dispatchFor(doc: object) {
-  const rt = runInNewContext(runtime.replace('return main();',
-    'return { isArray: isArray, isSafeInt: isSafeInt, isNothing: isNothing, numericId: numericId, boundedText: boundedText, boundedTextSafe: boundedTextSafe };'
-  ), {}, { timeout: 1000 });
-  Object.assign(rt, {
-    isoNow: () => '2026-12-01T00:00:00.000Z', writeHeartbeat() {},
-    getModalState: () => false, findExactTargetDocument: () => doc,
-  });
-  runInNewContext(operations, { $: { global: { __fwRuntime: rt } }, app: { documents: [doc] } }, { timeout: 1000 });
-  return (params: object) => rt.dispatchR14('update-toc-and-folios', params);
 }
 
 function articleHost() {
