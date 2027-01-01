@@ -28,6 +28,9 @@ export {
 export {
   quarantineOrphanArtifacts,
   type QuarantinedArtifactEntry,
+  type QuarantineJournalRecord,
+  type QuarantineManifestDocument,
+  type QuarantineManifestStatus,
   type QuarantineOrphanArtifactsOptions,
   type QuarantineOrphanArtifactsResult,
 } from './r03/artifact-quarantine.ts';
