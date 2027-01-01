@@ -2,7 +2,11 @@ import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { ApprovalClaimState } from '../../../packages/contracts/src/index.ts';
-import { inspectAuthorityStorage } from '../execution-authority-files.ts';
+import {
+  assertNoUncheckpointedWal,
+  encodeSqliteImmutableUri,
+  inspectAuthorityStorage,
+} from '../execution-authority-files.ts';
 import { decodeAndVerifyClaimJournalLine } from '../r02/claim-journal-codec.ts';
 import {
   CLAIM_JOURNAL_FILENAME,
@@ -103,7 +107,9 @@ async function assertExecutionAuthorityQuiescent(sourceRoot: string): Promise<vo
   const dbPath = join(authorityRoot, 'execution-authority-v1.sqlite');
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    assertNoUncheckpointedWal(dbPath);
+    db = new DatabaseSync(encodeSqliteImmutableUri(dbPath), { readOnly: true });
+    db.exec('PRAGMA query_only=ON;');
     const nonTerminalRuns = readCountRow(
       db,
       "SELECT COUNT(*) AS count FROM runs WHERE state NOT IN ('succeeded', 'failed', 'retired')",
