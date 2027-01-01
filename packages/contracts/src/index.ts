@@ -1,4 +1,10 @@
-export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+export {
+  normalizeStyleName,
+  collapseStyleName,
+  classifyEditorialSlotRole,
+  type EditorialSlotRole,
+  type ClassifyEditorialSlotRoleOptions,
+} from './style-normalization.ts';
 
 export { SCHEMA_VERSION } from './r14/schema-version.ts';
 

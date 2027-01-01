@@ -24,6 +24,7 @@ import {
   Settings,
 } from 'lucide-react';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
+import { SidebarIssuePlanSwitcher } from './components/SidebarIssuePlanSwitcher.tsx';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -108,6 +109,8 @@ export default function App({ initialHealth }: AppProps) {
     handleImportFolder,
     handleLoadFixture,
     handleCreateProject,
+    handleCreateIssuePlan,
+    handleLoadIssuePlanTransitions,
     handleSaveIssuePlan,
     handlePreviewIssuePlanOptimization,
     handleComposeIssue,
@@ -234,6 +237,15 @@ export default function App({ initialHealth }: AppProps) {
                 </p>
               )}
             </div>
+
+            {/* Active Issue Plan Switcher */}
+            {snapshot && (
+              <SidebarIssuePlanSwitcher
+                issuePlans={snapshot.issuePlans}
+                activeIssuePlan={activeIssuePlan}
+                onSelectIssuePlan={selectIssuePlan}
+              />
+            )}
 
             {/* 9 Editorial Navigation Items */}
             <nav aria-label="Ana Çalışma Alanı Bölümleri" className="-mx-4 flex gap-1.5 overflow-x-auto px-4 pb-2 lg:mx-0 lg:flex-col lg:overflow-visible lg:px-0 lg:pb-0">
@@ -576,9 +588,14 @@ export default function App({ initialHealth }: AppProps) {
           {activeNav === 'sayi-planlayici' && snapshot && (
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><IssuePlannerView key={activeIssuePlan?.planId}
               plan={activeIssuePlan}
+              issuePlans={snapshot.issuePlans}
+              isSampleProject={snapshot.project.isSampleData}
               articles={snapshot.articles}
               archetypes={snapshot.archetypes}
               idmlReports={snapshot.idmlReports}
+              onSelectIssuePlan={selectIssuePlan}
+              onCreateIssuePlan={handleCreateIssuePlan}
+              onLoadTransitions={handleLoadIssuePlanTransitions}
               onSavePlan={handleSaveIssuePlan}
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}

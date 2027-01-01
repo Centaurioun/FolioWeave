@@ -3,6 +3,7 @@ import {
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
+  CompositionProfileRef,
   DesignEra,
   DesignProfile,
   EditOperation,
@@ -269,6 +270,19 @@ export interface StoryFlowRequestIdentity {
   expectedPlanVersion: number;
   expectedIdmlSha256: string;
   expectedArticleSha256: string;
+}
+
+export interface IssuePlanCreatePayload {
+  projectId: string;
+  planId?: string;
+  publicationId?: string;
+  issueTitle?: string;
+  issueNumber?: string;
+  targetPageBudget?: number;
+  articles?: IssuePlanArticleItem[];
+  sectionConstraints?: IssueSectionConstraint[];
+  compositionProfileRef?: CompositionProfileRef;
+  isSampleData?: boolean;
 }
 
 export interface IssuePlanOptimizePreviewPayload {
@@ -565,6 +579,26 @@ export const api = {
       body: JSON.stringify(payload),
       cache: 'no-store',
     }).then((r) => handleJson<IssuePlanOptimizePreviewResponse>(r));
+  },
+
+  createIssuePlan(
+    payload: IssuePlanCreatePayload
+  ): Promise<{ plan: VersionedIssuePlan; warnings: string[] }> {
+    return apiFetch('/api/issue-plans', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then((r) => handleJson<{ plan: VersionedIssuePlan; warnings: string[] }>(r));
+  },
+
+  listIssuePlanTransitions(
+    planId: string,
+    signal?: AbortSignal
+  ): Promise<{ transitions: IssuePlanTransitionAuditRecord[] }> {
+    return apiFetch(`/api/issue-plans/${encodeURIComponent(planId)}/transitions`, {
+      cache: 'no-store',
+      signal,
+    }).then((r) => handleJson<{ transitions: IssuePlanTransitionAuditRecord[] }>(r));
   },
 
   updateIssuePlan(
