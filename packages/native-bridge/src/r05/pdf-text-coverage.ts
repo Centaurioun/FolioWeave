@@ -19,6 +19,7 @@ interface NormalizedPageStream {
 interface SearchableText {
   readonly combinedText: string;
   readonly hyphenBoundaries: HyphenBoundaries;
+  readonly hyphenBoundaryOffsets: readonly number[];
 }
 
 interface NormalizedPdfStream extends SearchableText {
@@ -201,12 +202,21 @@ function buildNormalizedPageStreams(pagesText: readonly string[]): NormalizedPdf
   // Both kinds of separators occupy one UTF-16 unit. Record physical breaks
   // before flattening them so ordinary spaces cannot become discretionary.
   const hyphenBoundaries = new Map<number, 'word' | 'literal'>();
+  const hyphenBoundaryOffsets: number[] = [];
   const wraps = /([\p{L}\p{N}]\p{M}*)[-\u00ad\u2010]\n(?=([\p{L}\p{N}]))/gu;
   for (const match of markedText.matchAll(wraps)) {
     const word = /^\p{L}/u.test(match[1]!) && /^\p{L}/u.test(match[2]!);
-    hyphenBoundaries.set(match.index! + match[1]!.length, word ? 'word' : 'literal');
+    const offset = match.index! + match[1]!.length;
+    hyphenBoundaries.set(offset, word ? 'word' : 'literal');
+    hyphenBoundaryOffsets.push(offset);
   }
-  return { pageStreams, markedText, combinedText: markedText.replaceAll('\n', ' '), hyphenBoundaries };
+  return {
+    pageStreams,
+    markedText,
+    combinedText: markedText.replaceAll('\n', ' '),
+    hyphenBoundaries,
+    hyphenBoundaryOffsets,
+  };
 }
 
 // A previously claimed span is masked with NULs. A wrap is usable only
@@ -243,23 +253,126 @@ function matchTextAt(
   return actual;
 }
 
+interface BoundaryWindowOptions {
+  readonly stream: SearchableText;
+  readonly expected: string;
+  readonly boundary: number;
+  readonly from: number;
+  readonly maxStart: number;
+  readonly effectiveLimit: number;
+  readonly requireTokenBoundary: boolean;
+}
+
+interface WrappedSearchOptions {
+  readonly stream: SearchableText;
+  readonly expected: string;
+  readonly from: number;
+  readonly effectiveLimit: number;
+  readonly plainMatch: TextSpan | undefined;
+  readonly requireTokenBoundary: boolean;
+}
+
+function findFirstBoundaryAfter(offsets: readonly number[], from: number): number {
+  let low = 0;
+  let high = offsets.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (offsets[mid]! <= from) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+function hasLeftTokenBoundary(text: string, start: number): boolean {
+  return start === 0 || text.charCodeAt(start - 1) === 0x20;
+}
+
+function matchesWrapBridge(
+  text: string,
+  boundary: number,
+  expected: string,
+  index: number,
+): boolean {
+  if (expected.charCodeAt(index - 1) !== text.charCodeAt(boundary - 1)) return false;
+  if (expected.charCodeAt(index) === text.charCodeAt(boundary + 2)) return true;
+  if (expected.charCodeAt(index) !== text.charCodeAt(boundary)) return false;
+  return expected.charCodeAt(index + 1) === text.charCodeAt(boundary + 2);
+}
+
+function findWrappedMatchAtBoundary(options: BoundaryWindowOptions): TextSpan | undefined {
+  const { stream, expected, boundary, from, maxStart, effectiveLimit, requireTokenBoundary } = options;
+  if (!availableWrap(stream, boundary)) return undefined;
+  const text = stream.combinedText;
+  const minStart = Math.max(from, boundary - expected.length + 1);
+  const lastStart = Math.min(boundary - 1, maxStart);
+  for (let start = minStart; start <= lastStart; start += 1) {
+    if (requireTokenBoundary && !hasLeftTokenBoundary(text, start)) continue;
+    if (!matchesWrapBridge(text, boundary, expected, boundary - start)) continue;
+    const end = matchTextAt(stream, expected, start, effectiveLimit);
+    if (end === undefined) continue;
+    if (!requireTokenBoundary || hasTokenBoundaries(text, start, end)) {
+      return { start, end };
+    }
+  }
+  return undefined;
+}
+
+function findEarlierWrappedMatch(options: WrappedSearchOptions): TextSpan | undefined {
+  const { stream, expected, from, effectiveLimit, plainMatch, requireTokenBoundary } = options;
+  const offsets = stream.hyphenBoundaryOffsets;
+  if (offsets.length === 0 || expected.length < 2) return plainMatch;
+
+  let best = plainMatch;
+  let searchEnd = best ? best.start + expected.length - 1 : effectiveLimit;
+  const startIndex = findFirstBoundaryAfter(offsets, from);
+
+  for (let idx = startIndex; idx < offsets.length; idx += 1) {
+    const boundary = offsets[idx]!;
+    if (boundary >= searchEnd) break;
+    const maxStart = best ? best.start - 1 : effectiveLimit - expected.length;
+    const candidate = findWrappedMatchAtBoundary({
+      stream,
+      expected,
+      boundary,
+      from,
+      maxStart,
+      effectiveLimit,
+      requireTokenBoundary,
+    });
+    if (!candidate) continue;
+    best = candidate;
+    searchEnd = best.start + expected.length - 1;
+  }
+  return best;
+}
+
+function findPlainTextMatch(
+  text: string, expected: string, from: number, effectiveLimit: number,
+): TextSpan | undefined {
+  const start = text.indexOf(expected, from);
+  if (start < 0 || start + expected.length > effectiveLimit) return undefined;
+  return { start, end: start + expected.length };
+}
+
 function findTextMatch(
   stream: SearchableText, expected: string, from: number, limit = stream.combinedText.length,
 ): TextSpan | undefined {
   if (!expected) return undefined;
-  const text = stream.combinedText;
-  if (!stream.hyphenBoundaries.size) {
-    const start = text.indexOf(expected, from);
-    return start >= 0 && start + expected.length <= limit ? { start, end: start + expected.length } : undefined;
-  }
-  // Prefer the earliest occurrence, even if a later one matches verbatim.
-  let start = text.indexOf(expected[0]!, from);
-  while (start >= 0 && start + expected.length <= limit) {
-    const end = matchTextAt(stream, expected, start, limit);
-    if (end !== undefined) return { start, end };
-    start = text.indexOf(expected[0]!, start + 1);
-  }
-  return undefined;
+  const effectiveFrom = Math.max(0, from);
+  const effectiveLimit = Math.min(limit, stream.combinedText.length);
+  if (effectiveFrom + expected.length > effectiveLimit) return undefined;
+  const plainMatch = findPlainTextMatch(stream.combinedText, expected, effectiveFrom, effectiveLimit);
+  return findEarlierWrappedMatch({
+    stream,
+    expected,
+    from: effectiveFrom,
+    effectiveLimit,
+    plainMatch,
+    requireTokenBoundary: false,
+  });
 }
 
 function hasTokenBoundaries(text: string, start: number, end: number): boolean {
@@ -287,18 +400,18 @@ function findTokenBoundaryMatch(
   stream: SearchableText, expected: string, from: number, limit = stream.combinedText.length,
 ): TextSpan | undefined {
   if (!expected) return undefined;
-  const text = stream.combinedText;
-  const effectiveLimit = Math.min(limit, text.length);
-  if (!stream.hyphenBoundaries.size) {
-    return findPlainTokenBoundaryMatch(text, expected, from, effectiveLimit);
-  }
-  let start = text.indexOf(expected[0]!, Math.max(0, from));
-  while (start >= 0 && start + expected.length <= effectiveLimit) {
-    const end = matchTextAt(stream, expected, start, effectiveLimit);
-    if (end !== undefined && hasTokenBoundaries(text, start, end)) return { start, end };
-    start = text.indexOf(expected[0]!, start + 1);
-  }
-  return undefined;
+  const effectiveFrom = Math.max(0, from);
+  const effectiveLimit = Math.min(limit, stream.combinedText.length);
+  if (effectiveFrom + expected.length > effectiveLimit) return undefined;
+  const plainMatch = findPlainTokenBoundaryMatch(stream.combinedText, expected, effectiveFrom, effectiveLimit);
+  return findEarlierWrappedMatch({
+    stream,
+    expected,
+    from: effectiveFrom,
+    effectiveLimit,
+    plainMatch,
+    requireTokenBoundary: true,
+  });
 }
 
 function collectUncoveredRanges(
@@ -538,7 +651,7 @@ export function verifyOrderedPdfTextCoverage(
 
   const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
   const stream = buildNormalizedPageStreams(input.pagesText);
-  const { pageStreams, combinedText, hyphenBoundaries } = stream;
+  const { pageStreams, combinedText, hyphenBoundaries, hyphenBoundaryOffsets } = stream;
   const { normalizedExpected, expectedCounts, indicesByText } = indexExpectedParagraphs(
     input.expectedTextParagraphs,
   );
@@ -546,7 +659,12 @@ export function verifyOrderedPdfTextCoverage(
   const matchResult = matchExpectedParagraphs(stream, normalizedExpected);
 
   const supplementalSpans = supplementalStreams.length === 0 ? [] : matchSupplementalStreams(
-    { combinedText: maskClaimedSpans(combinedText, matchResult.matchedSpans), hyphenBoundaries }, supplementalStreams,
+    {
+      combinedText: maskClaimedSpans(combinedText, matchResult.matchedSpans),
+      hyphenBoundaries,
+      hyphenBoundaryOffsets,
+    },
+    supplementalStreams,
   );
   const occupied = [...matchResult.matchedSpans, ...supplementalSpans].sort((a, b) => a.start - b.start);
   const uncoveredRanges = collectUncoveredRanges(combinedText, occupied);
@@ -558,6 +676,7 @@ export function verifyOrderedPdfTextCoverage(
     matchedSpans: matchResult.matchedSpans,
     uncoveredRanges,
     hyphenBoundaries,
+    hyphenBoundaryOffsets,
   });
   const unexpectedTextSegments = rejectUnexpectedText
     ? collectUnexpectedTextSegments(combinedText, uncoveredRanges)
