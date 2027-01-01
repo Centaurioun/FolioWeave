@@ -1,16 +1,11 @@
-import { Suspense, lazy } from 'react';
+import { Suspense } from 'react';
+import { lazyView } from './components/lazyView.tsx';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 
-const LocalPairingPage = lazy(() =>
-  import('./components/LocalPairingPage.tsx').then((module) => ({ default: module.LocalPairingPage })),
-);
-const NativeDiscoveryOperatorConsole = lazy(() =>
-  import('./components/NativeDiscoveryOperatorConsole.tsx').then((module) => ({
-    default: module.NativeDiscoveryOperatorConsole,
-  })),
-);
+const LocalPairingPage = lazyView(async () => (await import('./components/LocalPairingPage.tsx')).LocalPairingPage);
+const NativeDiscoveryOperatorConsole = lazyView(async () => (await import('./components/NativeDiscoveryOperatorConsole.tsx')).NativeDiscoveryOperatorConsole);
 
 const rootElement =
   window.location.pathname === '/local-pairing' ? (
