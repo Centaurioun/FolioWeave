@@ -82,6 +82,7 @@ export interface NativePdfProofRequest {
   readonly destinationPdfPath: string;
   readonly allowedFolder: string;
   readonly pdfExportPreset?: string;
+  readonly prepareRevision?: boolean;
   readonly jobId: string;
   readonly sourceSha256: string;
   readonly derivativeSha256: string;
@@ -106,6 +107,7 @@ export interface NativePdfProofRequest {
 }
 
 export interface NativePdfProofReceipt {
+  readonly continuationDocumentId?: string;
   readonly ok: true;
   readonly pdfPath: string;
   readonly pdfSha256: string;

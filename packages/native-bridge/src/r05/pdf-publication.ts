@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { separateContentsRows } from './pdf-contents.ts';
 import { verifyAndHashRegularFile } from '../appleevent-runner.ts';
 import {
@@ -159,6 +160,25 @@ async function inspectAndEvaluateExportedPdf(
   };
 }
 
+async function verifiedContinuation(request: NativePdfProofRequest, proof: NativePdfProofReceipt, raw: unknown) {
+  const { filePath, nativeDocumentId } = request.targetDocument;
+  const reply = z.object({
+    documentId: z.literal(String(nativeDocumentId)), outputPath: z.literal(request.destinationPdfPath),
+    continuation: z.object({
+      ok: z.literal(true), operation: z.literal('open-target-document'), saved: z.literal(true), modified: z.literal(false),
+      documentId: z.string().regex(/^[1-9][0-9]*$/), filePath: z.literal(filePath), pageCount: z.number().int().positive(),
+    }),
+  }).safeParse(raw);
+  if (!reply.success || reply.data.continuation.pageCount !== proof.pageCount) {
+    throw new PdfProofExportError('PDF_EXPORT_FAILED', 'Revision baseline could not be reopened after proof export.');
+  }
+  const current = await verifyAndHashRegularFile(filePath);
+  if (current.canonicalPath !== filePath || current.sha256 !== request.derivativeSha256) {
+    throw new PdfProofExportError('PDF_EXPORT_FAILED', 'Revision baseline changed during proof export.');
+  }
+  return { ...proof, continuationDocumentId: reply.data.continuation.documentId };
+}
+
 export async function exportNativePdfProof(
   request: NativePdfProofRequest,
 ): Promise<NativePdfProofReceipt> {
@@ -177,6 +197,7 @@ export async function exportNativePdfProof(
       destinationPath: request.destinationPdfPath,
       allowedFolder: request.allowedFolder,
       pdfExportPreset: preset,
+      ...(request.prepareRevision ? { prepareRevision: true } : {}),
     },
     timeoutMs: request.timeoutMs ?? 20_000,
   });
@@ -230,7 +251,7 @@ export async function exportNativePdfProof(
   }
 
   // 5. Assemble honest proof receipt & provenance digest
-  return buildNativePdfProofReceipt({
+  const proof = buildNativePdfProofReceipt({
     jobId: request.jobId,
     hostVersion: request.hostVersion,
     sourceSha256: request.sourceSha256,
@@ -246,4 +267,5 @@ export async function exportNativePdfProof(
     durationMs: exportDispatch.durationMs,
     reportedCapturedAt: exportResult.capturedAt,
   });
+  return request.prepareRevision ? verifiedContinuation(request, proof, exportResult) : proof;
 }
