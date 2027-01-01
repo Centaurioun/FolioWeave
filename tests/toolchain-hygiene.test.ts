@@ -127,13 +127,13 @@ jobs:
 
 test('clean fixture passes all four toolchain hygiene invariants and CLI exits 0', (t) => {
   const root = createHygieneFixture(t);
-  const report = checkToolchainHygiene(root);
+  const report = checkToolchainHygiene(root, { locBaseline: {} });
   assert.equal(report.ok, true, `unexpected issues: ${JSON.stringify(report.issues)}`);
   assert.deepEqual(report.issues, []);
 
   const cli = spawnSync(
     process.execPath,
-    ['scripts/check-toolchain-hygiene.ts', root],
+    ['scripts/check-toolchain-hygiene.ts', '--no-loc-baseline', root],
     { cwd: process.cwd(), encoding: 'utf8' },
   );
   assert.equal(cli.status, 0, cli.stderr);
@@ -167,7 +167,7 @@ test('fails when an unused dependency or devDependency is declared', (t) => {
     },
   });
 
-  const report = checkToolchainHygiene(root);
+  const report = checkToolchainHygiene(root, { locBaseline: {} });
   assert.equal(report.ok, false);
   const depIssues = report.issues.filter((issue) => issue.invariant === 'dependencies');
   assert.equal(depIssues.length, 2);
@@ -176,7 +176,7 @@ test('fails when an unused dependency or devDependency is declared', (t) => {
 
   const cli = spawnSync(
     process.execPath,
-    ['scripts/check-toolchain-hygiene.ts', root],
+    ['scripts/check-toolchain-hygiene.ts', '--no-loc-baseline', root],
     { cwd: process.cwd(), encoding: 'utf8' },
   );
   assert.equal(cli.status, 1);
@@ -231,6 +231,33 @@ test('fails on runtime pin drift across package.json, .node-version, .bun-versio
   assert.ok(issues.some((i) => /ci\.yml node-version/.test(i.message)));
 });
 
+test('fails when a second CI job has a drifted bun-version or node-version pin', (t) => {
+  const root = createHygieneFixture(t, {
+    nodeVersion: '22.23.3',
+    bunVersion: '1.4.0',
+    ciYml: `jobs:
+  typecheck-build-e2e:
+    steps:
+      - with:
+          bun-version: '1.4.0'
+      - with:
+          node-version: '22.23.3'
+  unit-tests:
+    steps:
+      - with:
+          bun-version: '1.3.9'
+      - with:
+          node-version: '22.20.0'
+`,
+  });
+
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const issues = checkRuntimePins(root, manifest);
+  assert.equal(issues.length, 2);
+  assert.ok(issues.some((i) => /ci\.yml bun-version \(1\.3\.9\)/.test(i.message)));
+  assert.ok(issues.some((i) => /ci\.yml node-version \(22\.20\.0\)/.test(i.message)));
+});
+
 test('fails when a script references a missing file or the retired native publishing CLI', (t) => {
   const root = createHygieneFixture(t, {
     files: {
@@ -266,7 +293,7 @@ test('fails when a new non-test production TS/TSX module exceeds the 1,000-LOC b
     },
   });
 
-  const issues = checkModuleLocBudget(root);
+  const issues = checkModuleLocBudget(root, {});
   assert.equal(issues.length, 1);
   assert.equal(issues[0]!.invariant, 'module-loc-budget');
   assert.match(issues[0]!.message, /src\/oversized-new-module\.ts/);
@@ -274,7 +301,7 @@ test('fails when a new non-test production TS/TSX module exceeds the 1,000-LOC b
 
   const cli = spawnSync(
     process.execPath,
-    ['scripts/check-toolchain-hygiene.ts', root],
+    ['scripts/check-toolchain-hygiene.ts', '--no-loc-baseline', root],
     { cwd: process.cwd(), encoding: 'utf8' },
   );
   assert.equal(cli.status, 1);
@@ -303,6 +330,28 @@ test('fails when an allowlisted oversized module exceeds its baseline ceiling an
   assert.match(issues[0]!.message, /exceeding its recorded baseline ceiling/);
 });
 
+test('fails when a baseline entry is missing, at or below max LOC, or looser than actual LOC', (t) => {
+  const atBudgetContent = `${Array.from({ length: PRODUCTION_MODULE_MAX_LOC }, (_, i) => `export const b_${i} = ${i};`).join('\n')}\n`;
+  const shrunkContent = `${Array.from({ length: PRODUCTION_MODULE_MAX_LOC + 10 }, (_, i) => `export const s_${i} = ${i};`).join('\n')}\n`;
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/under-budget.ts': atBudgetContent,
+      'src/shrunk-module.ts': shrunkContent,
+    },
+  });
+
+  const staleBaseline = {
+    'src/deleted-module.ts': 1150,
+    'src/under-budget.ts': 1200,
+    'src/shrunk-module.ts': 1050,
+  };
+  const issues = checkModuleLocBudget(root, staleBaseline);
+  assert.equal(issues.length, 3);
+  assert.ok(issues.some((i) => /src\/deleted-module\.ts/.test(i.message) && /does not match any production/.test(i.message)));
+  assert.ok(issues.some((i) => /src\/under-budget\.ts/.test(i.message) && /at or below 1000-LOC budget/.test(i.message)));
+  assert.ok(issues.some((i) => /src\/shrunk-module\.ts/.test(i.message) && /shrunk to 1010 LOC/.test(i.message)));
+});
+
 test('repository manifest, runtime pins, script targets, and module LOC budgets pass', () => {
   const repoRoot = process.cwd();
   const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
@@ -311,6 +360,13 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
   assert.deepEqual(checkRuntimePins(repoRoot, manifest), []);
   assert.deepEqual(checkScriptTargets(repoRoot, manifest), []);
   assert.deepEqual(checkModuleLocBudget(repoRoot), []);
+
+  assert.deepEqual(OVERSIZED_MODULE_LOC_BASELINE, {
+    'scripts/benchmark-synthetic-issue.ts': 2365,
+    'packages/fixtures/src/corpus-fixtures.ts': 1526,
+    'packages/fixtures/src/index.ts': 1451,
+    'src/server/repository.ts': 1240,
+  });
 
   assert.equal(
     'packages/native-bridge/src/native-publishing-engine.ts' in OVERSIZED_MODULE_LOC_BASELINE,

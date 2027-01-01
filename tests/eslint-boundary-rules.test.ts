@@ -102,3 +102,83 @@ test('ESLint boundary rules allow valid browser globals, type-only server import
   );
   assert.deepEqual(serverMessages, []);
 });
+
+test('ESLint boundary rules reject browser globals in r01/ server modules and tools/*.mjs CLI scripts', async () => {
+  const r01Messages = await lintSynthetic(
+    'r01/__synthetic-browser-global__.ts',
+    'export const href = window.location.href;\nexport const title = document.title;\n',
+  );
+  assert.equal(
+    r01Messages.filter((m) => m.ruleId === 'no-restricted-globals' && m.severity === 2).length,
+    2,
+    `Expected 2 no-restricted-globals errors in r01/, got: ${JSON.stringify(r01Messages)}`,
+  );
+
+  const toolMjsMessages = await lintSynthetic(
+    'tools/__synthetic-cli__.mjs',
+    'export const href = window.location.href;\nexport const token = localStorage.getItem("k");\n',
+  );
+  assert.equal(
+    toolMjsMessages.filter((m) => m.ruleId === 'no-restricted-globals' && m.severity === 2).length,
+    2,
+    `Expected 2 no-restricted-globals errors in tools/*.mjs, got: ${JSON.stringify(toolMjsMessages)}`,
+  );
+});
+
+test('ESLint boundary rules reject dynamic server/ai-provider imports and node:* imports in browser src/', async () => {
+  const dynamicServer = await lintSynthetic(
+    'src/components/__synthetic-dynamic-server__.tsx',
+    "export const loadRepo = () => import('../server/repository.ts');\n",
+  );
+  assert.ok(
+    dynamicServer.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary error for dynamic src/server import, got: ${JSON.stringify(dynamicServer)}`,
+  );
+
+  const dynamicAi = await lintSynthetic(
+    'src/components/__synthetic-dynamic-ai__.tsx',
+    "export const loadAi = () => import('../../packages/ai-provider/src/index.ts');\n",
+  );
+  assert.ok(
+    dynamicAi.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary error for dynamic packages/ai-provider import, got: ${JSON.stringify(dynamicAi)}`,
+  );
+
+  const staticNode = await lintSynthetic(
+    'src/lib/__synthetic-node-static__.ts',
+    "import { readFileSync } from 'node:fs';\nexport const fn = readFileSync;\n",
+  );
+  assert.ok(
+    staticNode.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary error for static node:* import, got: ${JSON.stringify(staticNode)}`,
+  );
+
+  const dynamicNode = await lintSynthetic(
+    'src/lib/__synthetic-node-dynamic__.ts',
+    "export const loadPath = () => import('node:path');\n",
+  );
+  assert.ok(
+    dynamicNode.some((m) => m.ruleId === 'folioweave-boundary/no-restricted-imports' && m.severity === 2),
+    `Expected boundary error for dynamic node:* import, got: ${JSON.stringify(dynamicNode)}`,
+  );
+});
+
+test('ESLint boundary rules allow lazy client imports, isomorphic allowlist, and type-only node:* imports in src/', async () => {
+  const lazyComponent = await lintSynthetic(
+    'src/components/__synthetic-lazy-ui__.tsx',
+    "export const loadView = () => import('./IdmlInspectorView.tsx');\n",
+  );
+  assert.deepEqual(lazyComponent, []);
+
+  const isomorphicImport = await lintSynthetic(
+    'src/components/__synthetic-isomorphic__.tsx',
+    "import { evaluateProofReview } from '../server/production/proof-review.ts';\nexport const fn = evaluateProofReview;\n",
+  );
+  assert.deepEqual(isomorphicImport, []);
+
+  const typeOnlyNode = await lintSynthetic(
+    'src/lib/__synthetic-node-type__.ts',
+    "import type { Stats } from 'node:fs';\nexport type FileStats = Stats;\n",
+  );
+  assert.deepEqual(typeOnlyNode, []);
+});

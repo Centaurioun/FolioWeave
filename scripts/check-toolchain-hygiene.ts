@@ -12,6 +12,10 @@ export interface HygieneReport {
   issues: HygieneIssue[];
 }
 
+export interface ToolchainHygieneOptions {
+  locBaseline?: Readonly<Record<string, number>>;
+}
+
 interface PackageManifest {
   packageManager?: unknown;
   engines?: Record<string, unknown>;
@@ -50,24 +54,10 @@ export const PRODUCTION_MODULE_MAX_LOC = 1000;
  * any growth above the recorded ceiling fails `bun run lint`.
  */
 export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = Object.freeze({
-  'packages/contracts/src/index.ts': 3970,
-  'server.ts': 3270,
-  'packages/story-flow/src/overflow-layout.ts': 2374,
   'scripts/benchmark-synthetic-issue.ts': 2365,
-  'src/server/approval-claim-journal.ts': 1758,
-  'packages/idml-core/src/composer/multi-frame.ts': 1724,
-  'src/server/repository.ts': 1787,
-  'src/components/EditableIssueComposerPanel.tsx': 1884,
-  'src/components/DesignDnaAndQualityViews.tsx': 1865,
-  'src/components/IssuePlannerView.tsx': 1534,
   'packages/fixtures/src/corpus-fixtures.ts': 1526,
-  'packages/fixtures/src/index.ts': 1452,
-  'packages/docx-core/src/index.ts': 1426,
-  'packages/native-bridge/src/pdf-proof-service.ts': 1306,
-  'packages/idml-core/src/index.ts': 1358,
-  'packages/native-bridge/src/appleevent-runner.ts': 1265,
-  'src/hooks/useFolioWeaveWorkbench.ts': 1492,
-  'src/server/local-backup.ts': 1043,
+  'packages/fixtures/src/index.ts': 1451,
+  'src/server/repository.ts': 1240,
 });
 
 const SKIPPED_DIRS = new Set([
@@ -350,6 +340,35 @@ function readTrimmedVersionFile(repositoryRoot: string, filename: string, issues
   return value;
 }
 
+function checkWorkflowRuntimePins(
+  ciContent: string,
+  key: 'bun-version' | 'node-version',
+  expectedPin: string | null,
+  versionFile: '.bun-version' | '.node-version',
+): HygieneIssue[] {
+  const issues: HygieneIssue[] = [];
+  const pattern = new RegExp(`^\\s*${key}:\\s*['"]?([^'"\\s#]+)['"]?`, 'gm');
+  const foundVersions = [...ciContent.matchAll(pattern)].map((match) => match[1]);
+
+  if (foundVersions.length === 0) {
+    issues.push({ invariant: 'runtime-pins', message: `.github/workflows/ci.yml is missing a ${key} pin.` });
+    return issues;
+  }
+
+  if (!expectedPin) return issues;
+
+  for (const foundVersion of foundVersions) {
+    if (foundVersion !== expectedPin) {
+      issues.push({
+        invariant: 'runtime-pins',
+        message: `.github/workflows/ci.yml ${key} (${foundVersion}) does not match ${versionFile} (${expectedPin}).`,
+      });
+    }
+  }
+
+  return issues;
+}
+
 export function checkRuntimePins(repositoryRoot: string, manifest: PackageManifest): HygieneIssue[] {
   const issues: HygieneIssue[] = [];
 
@@ -404,26 +423,8 @@ export function checkRuntimePins(repositoryRoot: string, manifest: PackageManife
     issues.push({ invariant: 'runtime-pins', message: 'Missing .github/workflows/ci.yml.' });
   } else {
     const ciContent = readFileSync(ciWorkflowPath, 'utf8');
-    const ciBunMatch = ciContent.match(/bun-version:\s*['"]?([^'"\s#]+)['"]?/);
-    const ciNodeMatch = ciContent.match(/node-version:\s*['"]?([^'"\s#]+)['"]?/);
-
-    if (!ciBunMatch) {
-      issues.push({ invariant: 'runtime-pins', message: '.github/workflows/ci.yml is missing a bun-version pin.' });
-    } else if (bunVersionPin && ciBunMatch[1] !== bunVersionPin) {
-      issues.push({
-        invariant: 'runtime-pins',
-        message: `.github/workflows/ci.yml bun-version (${ciBunMatch[1]}) does not match .bun-version (${bunVersionPin}).`,
-      });
-    }
-
-    if (!ciNodeMatch) {
-      issues.push({ invariant: 'runtime-pins', message: '.github/workflows/ci.yml is missing a node-version pin.' });
-    } else if (nodeVersionPin && ciNodeMatch[1] !== nodeVersionPin) {
-      issues.push({
-        invariant: 'runtime-pins',
-        message: `.github/workflows/ci.yml node-version (${ciNodeMatch[1]}) does not match .node-version (${nodeVersionPin}).`,
-      });
-    }
+    issues.push(...checkWorkflowRuntimePins(ciContent, 'bun-version', bunVersionPin, '.bun-version'));
+    issues.push(...checkWorkflowRuntimePins(ciContent, 'node-version', nodeVersionPin, '.node-version'));
   }
 
   return issues;
@@ -539,16 +540,55 @@ function collectProductionTsFiles(repositoryRoot: string): string[] {
   return files;
 }
 
+function checkBaselineRatchet(
+  locByFile: ReadonlyMap<string, number>,
+  baseline: Readonly<Record<string, number>>,
+  maxLoc: number,
+): HygieneIssue[] {
+  const issues: HygieneIssue[] = [];
+  const sortedEntries = Object.entries(baseline).sort(([a], [b]) => a.localeCompare(b));
+
+  for (const [relPath, recordedCeiling] of sortedEntries) {
+    const actualLoc = locByFile.get(relPath);
+    if (actualLoc === undefined) {
+      issues.push({
+        invariant: 'module-loc-budget',
+        message: `Baseline entry "${relPath}" (${recordedCeiling} LOC) does not match any production TS/TSX module; remove it from OVERSIZED_MODULE_LOC_BASELINE.`,
+      });
+      continue;
+    }
+
+    if (actualLoc <= maxLoc) {
+      issues.push({
+        invariant: 'module-loc-budget',
+        message: `Baseline entry "${relPath}" has ${actualLoc} LOC (at or below ${maxLoc}-LOC budget); remove it from OVERSIZED_MODULE_LOC_BASELINE.`,
+      });
+      continue;
+    }
+
+    if (actualLoc < recordedCeiling) {
+      issues.push({
+        invariant: 'module-loc-budget',
+        message: `Baseline entry "${relPath}" shrunk to ${actualLoc} LOC (below recorded ceiling ${recordedCeiling} LOC); tighten OVERSIZED_MODULE_LOC_BASELINE to ${actualLoc}.`,
+      });
+    }
+  }
+
+  return issues;
+}
+
 export function checkModuleLocBudget(
   repositoryRoot: string,
   baseline: Readonly<Record<string, number>> = OVERSIZED_MODULE_LOC_BASELINE,
   maxLoc: number = PRODUCTION_MODULE_MAX_LOC,
 ): HygieneIssue[] {
   const issues: HygieneIssue[] = [];
+  const locByFile = new Map<string, number>();
 
   for (const relPath of collectProductionTsFiles(repositoryRoot)) {
     const content = readFileSync(join(repositoryRoot, relPath), 'utf8');
     const loc = countSourceLines(content);
+    locByFile.set(relPath, loc);
     if (loc <= maxLoc) continue;
 
     const recordedCeiling = baseline[relPath];
@@ -565,17 +605,22 @@ export function checkModuleLocBudget(
     }
   }
 
+  issues.push(...checkBaselineRatchet(locByFile, baseline, maxLoc));
   return issues;
 }
 
-export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
+export function checkToolchainHygiene(
+  repositoryRoot: string,
+  options?: ToolchainHygieneOptions,
+): HygieneReport {
   const manifest = readPackageManifest(repositoryRoot);
+  const locBaseline = options?.locBaseline ?? OVERSIZED_MODULE_LOC_BASELINE;
   const issues: HygieneIssue[] = [
     ...checkDeclaredDependencies(repositoryRoot, manifest),
     ...checkBunLockHygiene(repositoryRoot),
     ...checkRuntimePins(repositoryRoot, manifest),
     ...checkScriptTargets(repositoryRoot, manifest),
-    ...checkModuleLocBudget(repositoryRoot),
+    ...checkModuleLocBudget(repositoryRoot, locBaseline),
   ];
 
   return {
@@ -584,8 +629,11 @@ export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
   };
 }
 
-export function runCli(repositoryRoot: string): number {
-  const report = checkToolchainHygiene(repositoryRoot);
+export function runCli(
+  repositoryRoot: string,
+  options?: ToolchainHygieneOptions,
+): number {
+  const report = checkToolchainHygiene(repositoryRoot, options);
   if (report.ok) {
     process.stdout.write('Toolchain hygiene check passed (0 issues).\n');
     return 0;
@@ -601,9 +649,13 @@ export function runCli(repositoryRoot: string): number {
 const scriptPath = fileURLToPath(import.meta.url);
 if (process.argv[1] && resolve(process.argv[1]) === scriptPath) {
   const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
-  const targetRoot = process.argv[2] ? resolve(process.argv[2]) : defaultRoot;
+  const args = process.argv.slice(2);
+  const noLocBaseline = args.includes('--no-loc-baseline');
+  const targetArg = args.find((arg) => !arg.startsWith('--'));
+  const targetRoot = targetArg ? resolve(targetArg) : defaultRoot;
+  const options = noLocBaseline ? { locBaseline: {} } : undefined;
   try {
-    process.exitCode = runCli(targetRoot);
+    process.exitCode = runCli(targetRoot, options);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
