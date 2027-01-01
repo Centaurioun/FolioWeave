@@ -21,9 +21,19 @@ function descendants(nodes:Node[]) {
   }
   return all;
 }
+function isLocalTargetMode(node:Node):boolean {
+  const raw=attr(node,'TargetMode');
+  if(raw==='') return true;
+  return raw.trim().toLowerCase()==='internal';
+}
+function isUnsafeTarget(target:string):boolean {
+  if(!target||target.startsWith('/')) return true;
+  if(/[:%\\?#]/.test(target)) return true;
+  return target.split('/').includes('..');
+}
 function localTarget(node:Node,folder:string,entries:Entries) {
   const target=attr(node,'Target');
-  if(attr(node,'TargetMode')==='External'||/[:%\\?#]/.test(target)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
+  if(!isLocalTargetMode(node)||isUnsafeTarget(target)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
   const path=posix.join(folder,target);
   if(!entries.has(path)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
   return path;
@@ -50,6 +60,7 @@ function preview(n:Node,rels:Map<string,string>,entries:Entries,audit:Audit) {
   const objects=children(n).filter(c=>tag(c)==='o:OLEObject');
   if(children(n).length!==2) throw Error('WORD_PRINT_OBJECT_REVIEW');
   if(shape.length!==1||objects.length!==1) throw Error('WORD_PRINT_OBJECT_REVIEW');
+  checkReferences(objects[0]);
   const images=children(shape[0]).filter(c=>tag(c)==='v:imagedata');
   if(images.length!==1||attr(objects[0],'Type')!=='Embed') throw Error('WORD_PRINT_PREVIEW_REQUIRED');
   const source=asset(objects[0],rels,entries), image=asset(images[0],rels,entries);
@@ -66,41 +77,78 @@ function field(instr:string,audit:Audit) {
   audit.fields.push(kind);
 }
 type Context={entries:Entries;audit:Audit;rels:Map<string,string>;note:boolean};
-const held=new Set(['w:altChunk','w:ins','w:del','w:moveFrom','w:moveTo','w:subDoc','w:control']);
+const held=new Set([
+  'w:altChunk','w:ins','w:del','w:moveFrom','w:moveTo','w:subDoc','w:control',
+  'w:attachedTemplate','w:mailMerge','w:dataSource','w:odso','w:sourceFileName','w:fldData','w:framePr',
+]);
+const externalRefAttrs=new Set(['src','href','link']);
+function attrLocalName(key:string):string {
+  const stripped=key.startsWith('@_')?key.slice(2):key;
+  const colon=stripped.lastIndexOf(':');
+  return (colon===-1?stripped:stripped.slice(colon+1)).toLowerCase();
+}
 function checkReferences(n:Node) {
-  if(['src','href','r:link'].some(key=>attr(n,key))) throw Error('WORD_PRINT_EXTERNAL_REFERENCE');
+  const attrs=n[':@'];
+  if(!attrs) return;
+  for(const key of Object.keys(attrs)) {
+    if(externalRefAttrs.has(attrLocalName(key))) throw Error('WORD_PRINT_EXTERNAL_REFERENCE');
+  }
+}
+function isOleObjectTag(t:string|null):boolean {
+  if(!t) return false;
+  const colon=t.lastIndexOf(':');
+  return (colon===-1?t:t.slice(colon+1)).toLowerCase()==='oleobject';
 }
 
 const mediaTags=new Set(['a:blip','v:imagedata']);
-function inspectNode(n:Node,ctx:Context) {
+function recordAuditNode(n:Node,t:string|null,ctx:Context) {
   const {note,rels,entries,audit}=ctx;
-  const t=tag(n);
-  if(held.has(t??'')) throw Error('WORD_PRINT_EDITOR_REVIEW');
-  checkReferences(n);
-  if(t==='w:object') preview(n,rels,entries,audit);
   if(t==='m:oMath') audit.equations++;
   if(t==='w:fldSimple') field(attr(n,'w:instr'),audit);
   if(t==='w:instrText') field(extractDirectText(children(n)),audit);
   if(t==='w:t') audit.text.push(extractDirectText(children(n)));
-  if(note && t && mediaTags.has(t)) {
+  if(note && mediaTags.has(t??'')) {
     asset(n,rels,entries);
     audit.noteImages++;
   }
 }
+function inspectNode(n:Node,ctx:Context) {
+  const {rels,entries,audit}=ctx;
+  const t=tag(n);
+  if(held.has(t??'')) throw Error('WORD_PRINT_EDITOR_REVIEW');
+  if(isOleObjectTag(t)) throw Error('WORD_PRINT_OBJECT_REVIEW');
+  checkReferences(n);
+  if(t==='w:object') preview(n,rels,entries,audit);
+  recordAuditNode(n,t,ctx);
+}
 
+const strippedRelTypes=/(oleobject|package|attachedtemplate|mailmergesource|subdocument)$/i;
+function shouldKeepRelationship(n:Node):boolean {
+  if(!isLocalTargetMode(n)) return false;
+  return !strippedRelTypes.test(attr(n,'Type'));
+}
 function stripEmbeddedRelationships(nodes:Node[]) {
   for(const root of nodes) {
     if(tag(root)!=='Relationships') continue;
-    root.Relationships=children(root).filter(n=>!/(oleObject|package)$/.test(attr(n,'Type')));
+    root.Relationships=children(root).filter(shouldKeepRelationship);
   }
   return writer.build(nodes);
+}
+
+function walkAndInspect(nodes:Node[],ctx:Context) {
+  const queue=nodes.slice();
+  for(const node of queue) {
+    if(queue.length>300000) throw Error('WORD_PRINT_XML_LIMIT');
+    inspectNode(node,ctx);
+    for(const child of children(node)) queue.push(child);
+  }
 }
 
 function packagePart(name:string,data:Buffer,ctx:Context) {
   if(/^word\/media\/[\w .-]+\.(png|jpe?g|emf|wmf|tiff?)$/i.test(name)) return data;
   if(!name.endsWith('.xml')) throw Error('WORD_PRINT_UNKNOWN_PART');
   const nodes=xml(data,name);
-  for(const node of descendants(nodes)) inspectNode(node,ctx);
+  walkAndInspect(nodes,ctx);
   return writer.build(nodes);
 }
 
