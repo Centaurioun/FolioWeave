@@ -10,7 +10,7 @@ import {
   CanonicalizationError,
   canonicalizeUtf8NfcJson,
 } from '../../packages/contracts/src/index.js';
-import type { openExecutionAuthority } from './execution-authority-store.js';
+import type { ExecutionAuthorityOpenMode, openExecutionAuthority } from './execution-authority-store.js';
 import { strictJsonPreflightMiddleware } from './strict-json-preflight.js';
 import { isProjectWriterAuthorityError } from './writer-authority.js';
 
@@ -19,7 +19,7 @@ type Authority = ReturnType<typeof openExecutionAuthority>;
 export interface ExecutionAuthorityRouteDependencies {
   authenticate(req: Request): string | null | Promise<string | null>;
   resolveScope(input: unknown, actorId: string): Promise<unknown>;
-  openAuthority(): Authority;
+  openAuthority(options?: { mode?: ExecutionAuthorityOpenMode }): Authority;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
   runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -77,7 +77,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         if (isMutatingAction) {
           deps.assertWritable?.();
         }
-        const authority = deps.openAuthority();
+        const authority = deps.openAuthority({ mode: isMutatingAction ? 'read-write' : 'read-only' });
         try {
           const result = await handle(authority, actorId, parsed.data as never);
           if (!res.headersSent && !res.destroyed) res.json(result);

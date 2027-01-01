@@ -46,13 +46,12 @@ type SharedProofQuery = Parameters<Parameters<typeof shareProof>[4]>[0];
 
 function readRunStatus(
   executionAuthorityRoot: string,
-  writerFenceToken: ServerRouteContext['writerFenceToken'],
   runId: string,
   actorId: string,
 ) {
   const authority = openExecutionAuthority({
     dataRoot: executionAuthorityRoot,
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+    mode: 'read-only',
   });
   try {
     return authority.getRunStatus(runId, actorId);
@@ -424,7 +423,7 @@ function createMonitorProofAccess(
     if (query.action !== 'status' || !isSharedProofQueryValid(query, input, scope, ctx.executionAuthorityRoot)) {
       throw new Error('STATUS_SCOPE_CHANGED');
     }
-    const current = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, actorId);
+    const current = readRunStatus(ctx.executionAuthorityRoot, input.runId, actorId);
     if (current.scopeDigest !== scopeDigest) throw new Error('STATUS_SCOPE_CHANGED');
     const observed = ['unknown', 'failed'].includes(current.state) ? productionFailures.get(input.runId) : undefined;
     const failure = observed instanceof MeasuredOverflow ? observed.code : observed;
@@ -471,7 +470,7 @@ async function openProofAccessForRun(
   },
 ) {
   const { actorId, key, valid, input } = params;
-  const status = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, actorId);
+  const status = readRunStatus(ctx.executionAuthorityRoot, input.runId, actorId);
   const scope = status.scope as ExecutionProjection;
   const monitoring = input.action === 'monitor';
   if (!isProofRunAuthorized({ status, monitoring, valid, scope, executionAuthorityRoot: ctx.executionAuthorityRoot, input })) {
@@ -631,7 +630,7 @@ async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express
 
   try {
     const input = parsed.data;
-    const status = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, auth.actor.actorId);
+    const status = readRunStatus(ctx.executionAuthorityRoot, input.runId, auth.actor.actorId);
     const scope = status.scope as ExecutionProjection;
     if (!isDeliveryRunReady(status, scope, ctx.executionAuthorityRoot, input) || !status.jobId) {
       throw new Error('DELIVERY_CHANGED');
