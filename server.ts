@@ -32,7 +32,6 @@ import { NativeHostChannelService } from './src/server/native-channel-service.ts
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
-import { isApiPath } from './src/server/api-request-path.ts';
 import {
   buildLocalApiTokenCookieHeader,
   cleanupOwnedLocalApiTokenFileSync,
@@ -69,6 +68,7 @@ import {
   createApiErrorHandler,
   createLoopbackOriginGuards,
   createReadOnlyApiGate,
+  isApiRequestPath,
   installWriterRouteWrapper,
 } from './r01/server-security-middleware.ts';
 
@@ -434,7 +434,7 @@ export async function attachSpaFrontend(
     app.use(vite.middlewares);
     const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
     app.get('*', async (req, res, next) => {
-      if (isApiPath(req.path)) return next();
+      if (isApiRequestPath(req)) return next();
       try {
         const rawHtml = await readFile(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -450,7 +450,7 @@ export async function attachSpaFrontend(
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
-    if (isApiPath(req.path)) return next();
+    if (isApiRequestPath(req)) return next();
     try {
       const rawHtml = await readFile(indexPath, 'utf8');
       return sendInjectedHtml(req, res, rawHtml);

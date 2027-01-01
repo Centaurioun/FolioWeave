@@ -1,6 +1,8 @@
 import type { IdmlInspectionReport } from '../../packages/contracts/src/index.ts';
 import { fingerprint } from './agent-proposal-store.ts';
 import { imageTargets } from './issue-image-plan.ts';
+import { isContentsPlaceholder } from './production/native-contents-target.ts';
+import { articlePlaceholder, verifiedStoryFrames } from './template-targets.ts';
 
 export interface TemplateRemaindersOptions {
   confirmedImageFrameRefs?: Iterable<string>;
@@ -10,26 +12,25 @@ function collectLeftoverImageFrames(
   report: IdmlInspectionReport,
   confirmedImageFrameRefs: ReadonlySet<string>,
 ) {
-  const imageRemainders: Array<{
-    frameRef: string;
-    frameId: string;
-    pageId: string | null;
-    untrustedUri: string;
-    requiresReview: boolean;
-  }> = [];
-
-  for (const [frameRef, frame] of imageTargets(report)) {
-    if (!frame.isVisible || frame.spreadType !== 'document-spread') continue;
-    if (confirmedImageFrameRefs.has(frameRef)) continue;
-    if (!frame.linkedResourceUri && !frame.emptyGraphicRectangle) continue;
-    imageRemainders.push({
+  // The assignment pool deliberately omits hidden, parent, ambiguous and
+  // unlocated images. All of them can survive in a derivative.
+  const eligible = imageTargets(report);
+  const imageRemainders = report.imageFrames.flatMap((frame, index) => {
+    const frameRef = fingerprint([report.sha256, 'image-frame', index, frame.frameId]);
+    const assignable = eligible.has(frameRef);
+    if (assignable && confirmedImageFrameRefs.has(frameRef)) return [];
+    return [{
       frameRef,
       frameId: frame.frameId,
       pageId: frame.pageId ?? null,
       untrustedUri: (frame.linkedResourceUri ?? '').slice(0, 160),
-      requiresReview: Boolean(frame.linkedResourceUri),
-    });
-  }
+      linked: Boolean(frame.linkedResourceUri),
+      isVisible: frame.isVisible,
+      spreadType: frame.spreadType,
+      assignable,
+      requiresReview: Boolean(frame.linkedResourceUri) || !frame.emptyGraphicRectangle,
+    }];
+  });
   return imageRemainders.sort((a, b) => a.frameRef.localeCompare(b.frameRef));
 }
 
@@ -38,7 +39,13 @@ export function templateRemainders(
   confirmed: Iterable<string>,
   options?: TemplateRemaindersOptions,
 ) {
-  const assigned = new Set(confirmed);
+  const storyClaims = [...confirmed];
+  const assigned = new Set(storyClaims);
+  const duplicateClaims = storyClaims.length - assigned.size;
+  const verified = verifiedStoryFrames(report);
+  const contents = report.stories.filter(isContentsPlaceholder);
+  const numbered = report.stories.map(articlePlaceholder).filter(position => position !== null);
+  const invalidArticleMarkers = numbered.length - new Set(numbered.filter(position => position > 0)).size;
   const confirmedImages = new Set(options?.confirmedImageFrameRefs ?? []);
   const counts = new Map<string, number>();
   for (const story of report.stories) counts.set(story.storyId, (counts.get(story.storyId) ?? 0) + 1);
@@ -49,7 +56,7 @@ export function templateRemainders(
     const resolvedUnique =
       Boolean(frame.parentStoryId) &&
       frame.parentStoryResolved &&
-      frame.resolutionConfidence !== 'ambiguous' &&
+      frame.resolutionConfidence === 'exact' &&
       counts.get(frame.parentStoryId!) === 1;
     if (!resolvedUnique) {
       unresolvedFrames++;
@@ -64,9 +71,14 @@ export function templateRemainders(
     const unique = counts.get(story.storyId) === 1;
     const linked = unique ? frames.get(story.storyId) ?? [] : [];
     const visible = linked.filter((frame) => frame.isVisible && frame.spreadType === 'document-spread');
+    const isContents = isContentsPlaceholder(story);
+    const reserved = isContents && contents.length === 1 && !assigned.has(story.storyId) &&
+      story.referencedByFrameIds.length === 1 && !story.referencedByMasterFrameIds.length;
     const cleanlyAssigned =
       unique &&
-      assigned.has(story.storyId) &&
+      (reserved || (!isContents && assigned.has(story.storyId))) &&
+      verified.has(story.storyId) &&
+      verified.get(story.storyId)!.length === story.referencedByFrameIds.length &&
       visible.length > 0 &&
       story.isActive &&
       story.storyContext === 'document-active' &&
@@ -85,6 +97,7 @@ export function templateRemainders(
         pageCount: pages.length,
         untrustedPages: pages.slice(0, 8),
         untrustedStyles: story.appliedParagraphStyles.slice(0, 3).map((s) => s.slice(0, 80)),
+        unsupported: story.unsupportedConstructs.length > 0,
         requiresReview: story.characterCount > 0 || !unique || story.unsupportedConstructs.length > 0,
       },
     ];
@@ -103,7 +116,11 @@ export function templateRemainders(
   const ambiguousStories = rows.filter((row) => row.ambiguousIdentity).length;
   const unexplainedImageLeftovers = imageRemainders.filter((img) => img.requiresReview).length;
 
+  const unsupportedEmpty = rows.filter(row => row.unsupported && !row.characters).length;
   const blockingReasons: string[] = [];
+  if (invalidArticleMarkers > 0) blockingReasons.push(`INVALID_ARTICLE_PLACEHOLDERS:${invalidArticleMarkers}`);
+  if (duplicateClaims > 0) blockingReasons.push(`DUPLICATE_STORY_CLAIMS:${duplicateClaims}`);
+  if (unsupportedEmpty > 0) blockingReasons.push(`UNSUPPORTED_EMPTY_STORIES:${unsupportedEmpty}`);
   if (visibleWithText > 0) blockingReasons.push(`UNEXPLAINED_VISIBLE_TEXT:${visibleWithText}`);
   if (otherWithText > 0) blockingReasons.push(`UNEXPLAINED_OTHER_TEXT:${otherWithText}`);
   if (unexplainedImageLeftovers > 0) blockingReasons.push(`UNEXPLAINED_IMAGE_LEFTOVERS:${unexplainedImageLeftovers}`);
@@ -113,6 +130,7 @@ export function templateRemainders(
   const summary = {
     total: rows.length,
     unresolvedFrames,
+    duplicateClaims,
     reviewCount: rows.filter((row) => row.requiresReview).length,
     visibleWithText,
     otherWithText,

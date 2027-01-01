@@ -158,7 +158,7 @@ function attachAutoPairedSession(
   return true;
 }
 
-function isApiRequestPath(req: express.Request): boolean {
+export function isApiRequestPath(req: express.Request): boolean {
   return isApiPath(req.path);
 }
 
