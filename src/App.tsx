@@ -1,9 +1,9 @@
+import { EditorialDashboard } from './components/EditorialDashboard.tsx';
 import { RetouchedRevision } from './components/RetouchedRevision.tsx';
 import { ProductionHandoff } from './components/ProductionHandoff.tsx';
 import { PublicationTemplates } from './components/PublicationTemplates.tsx';
 import { ContinuationRequest } from './components/ContinuationRequest.tsx';
 import { ActiveIssuePlanBar } from './components/ActiveIssuePlanBar.tsx';
-import { ControlCenterView } from './components/ControlCenterView.tsx';
 import { IssueImagePicker } from './components/IssueImagePicker.tsx';
 import { IssueImageReview } from './components/IssueImageReview.tsx';
 import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
@@ -134,6 +134,16 @@ export default function App({ initialHealth }: AppProps) {
 
   const effectiveHealth = health ?? initialHealth ?? null;
   const healthVm = normalizeHealthDiagnostics(effectiveHealth);
+  const [guideTarget, setGuideTarget] = React.useState<NavSectionId | null>(null);
+  function followGuide(section: NavSectionId) {
+    if (requestNavigation(section)) setGuideTarget(section);
+  }
+  React.useEffect(() => {
+    if (!guideTarget) return;
+    if (guideTarget === activeNav && activeNav === 'icerik-kutuphanesi') return;
+    if (guideTarget === activeNav) document.getElementById('fw-workspace-view')?.focus();
+    setGuideTarget(null);
+  }, [activeNav, guideTarget]);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F7F4EE] text-[#1C1917]">
@@ -203,12 +213,14 @@ export default function App({ initialHealth }: AppProps) {
               </label>
               <select
                 id="active-project-select"
+                disabled={!projects.length}
                 value={selectedProjectId}
                 onChange={(e) => {
                   selectProject(e.target.value);
                 }}
                 className="w-full px-2.5 py-2 text-xs font-medium bg-white border border-[#D6CEBE] rounded-md text-[#1C1917] focus:outline-none focus:border-[#9A3412]"
               >
+                {!projects.length && <option value="">{health ? 'Yayın seçilmedi' : 'Yayınlar yükleniyor…'}</option>}
                 {projects.map((p) => (
                   <option key={p.projectId} value={p.projectId}>
                     {p.name}
@@ -284,7 +296,7 @@ export default function App({ initialHealth }: AppProps) {
           )}
           {effectiveHealth?.agentProposalsEnabled && effectiveHealth.automaticLocal && snapshot && !snapshot.project.isSampleData &&
             <EditorIssueBuilder key={snapshot.project.projectId} automatic snapshot={snapshot}
-              disabled={isBusy || hasUnsavedIssuePlanChanges} review={async()=>{await refreshAfterProposal();}} />}
+              disabled={isBusy || hasUnsavedIssuePlanChanges} review={refreshAfterProposal} />}
           {effectiveHealth?.agentProposalsEnabled && !effectiveHealth.automaticLocal && (
             <EditorProposals snapshot={snapshot} disabled={isBusy || hasUnsavedIssuePlanChanges} onChanged={refreshAfterProposal} />
           )}
@@ -330,7 +342,15 @@ export default function App({ initialHealth }: AppProps) {
                 ) : (
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
                 )}
-                <span>{statusBanner.text}</span>
+                <div className="min-w-0 [overflow-wrap:anywhere]">
+                  <span>{statusBanner.text}</span>
+                  {statusBanner.type === 'error' && !snapshot && (
+                    <button type="button" disabled={isBusy} className="block mt-2 underline"
+                      onClick={() => { clearStatusBanner(); void refreshAfterProposal(); }}>
+                      Yayınları yeniden yükle
+                    </button>
+                  )}
+                </div>
               </div>
               <button
                 type="button"
@@ -368,6 +388,7 @@ export default function App({ initialHealth }: AppProps) {
                     Proje Çalışma Adı *
                   </label>
                   <input
+                    autoFocus
                     id="new-proj-name"
                     type="text"
                     required
@@ -418,17 +439,24 @@ export default function App({ initialHealth }: AppProps) {
             </form>
           )}
 
+          {!snapshot && health && !projects.length && !isBusy && !showNewProjectForm && statusBanner?.type !== 'error' && (
+            <section className="space-y-3 rounded-md border border-[#D6CEBE] bg-[#FBF9F5] p-5">
+              <h1 className="text-2xl font-semibold">İlk sayınızı hazırlayın</h1>
+              <p className="text-sm text-[#57534E]">
+                Yayın projesi oluşturun. Ardından Word belgelerini, görselleri ve önceki sayıların IDML kopyalarını seçin.
+              </p>
+              <button type="button" className="rounded bg-stone-900 px-3 py-2 text-sm text-white"
+                onClick={() => openNewProjectPanel('open')}>İlk yayını oluştur</button>
+            </section>
+          )}
+
+          <div id="fw-workspace-view" tabIndex={-1} className="space-y-6"
+            role="group" aria-label={NAV_SECTIONS.find(section => section.id === activeNav)?.label}>
           {/* VIEW 01: KONTROL MERKEZİ */}
           {activeNav === 'kontrol-merkezi' && snapshot && (
-            <ControlCenterView
-              snapshot={snapshot}
-              activeIssuePlan={activeIssuePlan}
-              isBusy={isBusy}
-              hasStatusBanner={Boolean(statusBanner)}
-              onNavigate={requestNavigation}
-              onUploadFile={handleUploadFile}
-              onLoadFixture={handleLoadFixture}
-            />
+            <EditorialDashboard snapshot={snapshot} activeIssuePlan={activeIssuePlan}
+              statusBanner={Boolean(statusBanner)} isBusy={isBusy} canDraft={Boolean(effectiveHealth?.agentProposalsEnabled)}
+              handleUploadFile={handleUploadFile} handleLoadFixture={handleLoadFixture} followGuide={followGuide} />
           )}
 
           {/* VIEW 02: DERGİ ARŞİVİ & IDML INSPECTOR */}
@@ -446,7 +474,8 @@ export default function App({ initialHealth }: AppProps) {
 
           {/* VIEW 03: TASARIM DNA'SI */}
           {activeNav === 'tasarim-dnasi' && snapshot && effectiveHealth?.agentProposalsEnabled && !snapshot.project.isSampleData &&
-            <PublicationTemplates snapshot={snapshot} plan={activeIssuePlan} disabled={isBusy || hasUnsavedIssuePlanChanges}
+            <PublicationTemplates snapshot={snapshot} plan={activeIssuePlan}
+              automatic={effectiveHealth.automaticLocal} onChanged={refreshAfterProposal} disabled={isBusy || hasUnsavedIssuePlanChanges}
               key={[snapshot.project.projectId, snapshot.designDna?.stateVersion, activeIssuePlan?.planId,
                 activeIssuePlan?.version, snapshot.files.length, snapshot.issuePlans.length].join(':')} />}
           {activeNav === 'tasarim-dnasi' && snapshot && (
@@ -480,6 +509,8 @@ export default function App({ initialHealth }: AppProps) {
               onSelectArticle={setSelectedArticleId}
               onUploadDocx={handleUploadFile}
               onImportFolder={handleImportFolder}
+              focusFolder={guideTarget === 'icerik-kutuphanesi'}
+              onReviewImport={() => followGuide('kontrol-merkezi')}
               onLoadFixture={handleLoadFixture}
               onRequestAISuggestion={handleRequestAISuggestion}
               aiProposalsByArticleId={aiProposals}
@@ -532,7 +563,8 @@ export default function App({ initialHealth }: AppProps) {
 
           {activeNav === 'kalite-kontrol' && snapshot && activeIssuePlan && effectiveHealth?.agentProposalsEnabled &&
             <ContinuationRequest key={activeIssuePlan.planId + ':' + activeIssuePlan.version}
-              plan={activeIssuePlan} snapshot={snapshot} disabled={isBusy || hasUnsavedIssuePlanChanges} />}
+              plan={activeIssuePlan} snapshot={snapshot} automatic={effectiveHealth.automaticLocal}
+              onChanged={refreshAfterProposal} disabled={isBusy || hasUnsavedIssuePlanChanges} />}
 
           {activeNav === 'kalite-kontrol' && snapshot && activeIssuePlan && effectiveHealth?.agentProposalsEnabled &&
             <IssueImagePicker key={activeIssuePlan.planId + ':' + activeIssuePlan.version} plan={activeIssuePlan}
@@ -574,6 +606,7 @@ export default function App({ initialHealth }: AppProps) {
 
           {/* VIEW 09: AYARLAR */}
           {activeNav === 'ayarlar' && <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><SettingsView health={effectiveHealth} /></Suspense>}
+          </div>
         </main>
       </div>
     </div>

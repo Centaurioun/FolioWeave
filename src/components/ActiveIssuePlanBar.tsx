@@ -110,6 +110,7 @@ export const ActiveIssuePlanBar: React.FC<ActiveIssuePlanBarProps> = ({
       <label className="flex flex-wrap items-center gap-2 font-semibold">
         Çalışılan sayı
         <select
+          id="fw-active-issue"
           className="max-w-full rounded border px-2 py-1 font-normal"
           value={activeIssuePlan.planId}
           disabled={disabled}
