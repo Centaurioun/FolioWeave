@@ -1,6 +1,6 @@
 import { returnedWordReview } from '../production/returned-word.ts';
 import { editableWord } from '../production/editable-word.ts';
-import { wordReviewMaterial } from '../word-review-material.ts';
+import { wordNativeTransferReview, wordReviewMaterial } from '../word-review-material.ts';
 import { compareManuscripts } from '../manuscript-revisions.ts';
 import { SafeIssuePlanIdSchema } from '../../../packages/contracts/src/index.ts';
 import { reviewIssueSources } from '../issue-source-review.ts';
@@ -44,11 +44,17 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
   });
   server.registerTool('inspect_word_objects', {
     title: 'Locate Word notes, tables, media, revisions and link references',
-    description: 'Use findings for unplaced Word structures across parts and paragraphs for source text hashes, whitespace and compiler alignment. Does not return manuscript text or open links. Project media matches compare stored digests only. Placement and reproduction rights are not implied.',
+    description: 'Use findings for unplaced Word structures and paragraphs for text hashes, whitespace and compiler alignment. nativeTransfer checks candidate PAGE folios, template typography and UTF-16 emphasis spans before template mapping. Block, cell and object numbers start at one. No manuscript text, opened links, approvals or verified placement. Media matches compare digests only and grant no rights.',
     annotations: hints, inputSchema: z.object({ projectId: identifier, fileId: identifier, sourceSha256: digest,
-      view: z.enum(['objects', 'media', 'notes', 'paragraphs', 'findings','readback']), ...page }).strict(),
+      view: z.enum(['objects', 'media', 'notes', 'paragraphs', 'textBoxes', 'findings', 'readback', 'nativeTransfer']), ...page }).strict(),
   }, async options => {
     try {
+      if (options.view === 'nativeTransfer') {
+        const { summary, items } = await wordNativeTransferReview(await read(), options.projectId, options.fileId, options.sourceSha256);
+        const scope = JSON.stringify([options.projectId, options.fileId, options.view, summary]);
+        const result = slicePage(items, scope, options);
+        return result ? reply({ summary, ...result }) : reply('RESTART_PAGINATION', true);
+      }
       const material = await wordReviewMaterial(await read(), options.projectId, options.fileId, options.sourceSha256);
       const { editorialFindings, ...summary } = material.summary;
       if(options.view==='readback'){
@@ -60,7 +66,7 @@ export function registerManuscriptTools(server: McpServer, read: () => Promise<P
       const rows = options.view === 'findings' ? editorialFindings : material[options.view];
       const result = slicePage<unknown>(rows, JSON.stringify([options.projectId, options.fileId,
         options.sourceSha256, options.view, material.lossReportDigest]), options);
-      return result ? reply({ summary, editorialFindingGroups: editorialFindings.length, ...result }) : reply('RESTART_PAGINATION', true);
+      return result ? reply({ summary, omittedTextBoxes: material.omittedTextBoxes, editorialFindingGroups: editorialFindings.length, ...result }) : reply('RESTART_PAGINATION', true);
     } catch { return reply('WORD_OBJECTS_UNAVAILABLE', true); }
   });
   server.registerTool('list_project_page', {
