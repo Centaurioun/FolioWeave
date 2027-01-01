@@ -43,13 +43,9 @@ export function deriveSourceProseSnapshotsForPlan(
   return snapshots;
 }
 
-function resolveWritingDirection(flags: {
-  hasLtr: boolean;
-  hasRtl: boolean;
-  hasMixed: boolean;
-}): WritingDirection {
-  if (flags.hasMixed || (flags.hasLtr && flags.hasRtl)) return 'mixed';
-  if (flags.hasRtl) return 'rtl';
+function resolveWritingDirection(directions: ReadonlySet<string>): WritingDirection {
+  if (directions.has('mixed') || (directions.has('ltr') && directions.has('rtl'))) return 'mixed';
+  if (directions.has('rtl')) return 'rtl';
   return 'ltr';
 }
 
@@ -58,7 +54,7 @@ function collectFingerprintsAndDirection(
   repository: ProjectRepository,
 ): { sourceDocumentFingerprints: Record<string, string>; writingDirection: WritingDirection } {
   const sourceDocumentFingerprints: Record<string, string> = {};
-  const flags = { hasLtr: false, hasRtl: false, hasMixed: false };
+  const directions = new Set<string>();
 
   for (const item of plan.articles) {
     const article = repository.getArticle(item.articleId);
@@ -66,21 +62,17 @@ function collectFingerprintsAndDirection(
     if (article && sourceFile?.projectId === plan.projectId) {
       sourceDocumentFingerprints[`article:${article.articleId}`] = article.sourceSha256;
       const detected = repository.getArticleTypographyAudit(article)?.scriptDirectionality.detectedDirection;
-      if (detected === 'mixed') flags.hasMixed = true;
-      else if (detected === 'rtl') flags.hasRtl = true;
-      else if (detected === 'ltr') flags.hasLtr = true;
+      if (detected) directions.add(detected);
     }
-    if (item.targetIssueFileId) {
-      const targetFile = repository.getFile(item.targetIssueFileId);
-      if (targetFile && targetFile.projectId === plan.projectId) {
-        sourceDocumentFingerprints[`file:${targetFile.fileId}`] = targetFile.sha256;
-      }
-    }
+    if (!item.targetIssueFileId) continue;
+    const targetFile = repository.getFile(item.targetIssueFileId);
+    if (targetFile?.projectId !== plan.projectId) continue;
+    sourceDocumentFingerprints[`file:${targetFile.fileId}`] = targetFile.sha256;
   }
 
   return {
     sourceDocumentFingerprints,
-    writingDirection: resolveWritingDirection(flags),
+    writingDirection: resolveWritingDirection(directions),
   };
 }
 
