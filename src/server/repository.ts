@@ -1,3 +1,4 @@
+import { wordIntakeStatus } from './production/word-intake-status.ts';
 import {sourceImageType} from './print-images.ts';
 import crypto from 'node:crypto';
 import os from 'node:os';
@@ -690,12 +691,13 @@ export class ProjectRepository {
       throw err;
     }
 
+    const status = await wordIntakeStatus(article, buffer);
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'docx',
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+      status,
       proofKind: 'none',
       statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
     };
