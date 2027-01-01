@@ -7,6 +7,7 @@ export {
   type RenderStatusPresentation,
   type ExportRenderStatusPresentation,
 } from './r25/qualityIndicators.ts';
+export { filterRecommendableActiveEraArchetypes } from './DesignDnaNewEraForm.tsx';
 export {
   ExportRenderResultPanel,
   type DurableInspectionResult,

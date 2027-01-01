@@ -163,11 +163,47 @@ function readValidatedRestoreMarker(restoreMarker: string): string | null {
   return validateRestoreMarkerPayload(parsed);
 }
 
-export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+export type RestoreQuarantineState =
+  | { readonly quarantined: false }
+  | { readonly quarantined: true; readonly approvalStoreId: string };
+
+export function inspectRestoreQuarantineMarker(dataRoot: string): RestoreQuarantineState {
   const root = path.resolve(dataRoot);
   const restoredId = readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE));
   if (restoredId) {
-    return path.join(root, `approval-records-restored-${restoredId}.json`);
+    return { quarantined: true, approvalStoreId: restoredId };
+  }
+  return { quarantined: false };
+}
+
+export function resolveStartupRestoreQuarantine(params: {
+  dataRoot: string;
+  readOnly: boolean;
+  explicitExecutionAuthorityRoot?: string;
+}): { restoreQuarantine: boolean; executionAuthorityRoot: string } {
+  const restoreQuarantine = inspectRestoreQuarantineMarker(params.dataRoot).quarantined;
+  if (restoreQuarantine && !params.readOnly) {
+    throw new Error(
+      'RESTORE_REPROVISION_REQUIRED: Restored data root is quarantined pending offline reprovisioning. ' +
+      'Start with readOnly: true to inspect restored projects and jobs, or run ' +
+      '`tools/local-backup.ts reprovision-restored <data-root> [--init-missing]` while the server is stopped.',
+    );
+  }
+  const defaultAuthorityRoot = resolveDefaultExecutionAuthorityRoot(params.dataRoot);
+  const selectedAuthorityRoot = restoreQuarantine
+    ? defaultAuthorityRoot
+    : (params.explicitExecutionAuthorityRoot ?? defaultAuthorityRoot);
+  return {
+    restoreQuarantine,
+    executionAuthorityRoot: path.resolve(selectedAuthorityRoot),
+  };
+}
+
+export function resolveApprovalStorePath(dataRoot: string, configuredPath?: string): string {
+  const root = path.resolve(dataRoot);
+  const quarantine = inspectRestoreQuarantineMarker(root);
+  if (quarantine.quarantined) {
+    return path.join(root, `approval-records-restored-${quarantine.approvalStoreId}.json`);
   }
   return path.resolve(configuredPath || path.join(root, 'approval-records-v1.json'));
 }
@@ -241,9 +277,11 @@ export async function initializeAutoModeAuthority(params: {
   envApprovalHmacKey?: string;
   automaticLocal: boolean;
   readOnly: boolean;
+  restoreQuarantine?: boolean;
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<string | undefined> {
+  if (params.restoreQuarantine) return undefined;
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
     envKey: params.envApprovalHmacKey,

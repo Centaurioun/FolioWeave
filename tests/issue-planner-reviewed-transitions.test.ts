@@ -1192,3 +1192,105 @@ test('POST /api/projects/:id/issue-plans/optimize-preview rejects with 409 SURUM
   assert.equal(freshPreview.json.dryRun, true);
   assert.equal(freshPreview.json.planVersion, versionN + 1);
 });
+
+test('POST /api/projects/:id/issue-plans/optimize-preview preserves unlocked IDML story bindings, bindingStatus, and notes across all candidatePlans', async (t) => {
+  const { baseUrl, project, repository } = await makeApiContext(t);
+  const idml = await repository.ingestBuffer(
+    project.projectId,
+    'bindings-layout.idml',
+    await buildSyntheticIdmlBuffer('threaded-story'),
+    false
+  );
+  assert.ok(idml.idmlReport);
+  const activeStory = idml.idmlReport.stories.find((s) => s.isActive && s.editSafety !== 'unsupported-read-only');
+  assert.ok(activeStory, 'Synthetic threaded-story IDML must have an active editable story');
+
+  const d1 = await repository.ingestBuffer(project.projectId, 'bind-a1.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const d2 = await repository.ingestBuffer(project.projectId, 'bind-a2.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const d3 = await repository.ingestBuffer(project.projectId, 'bind-a3.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  assert.ok(d1.article && d2.article && d3.article);
+
+  const created = await apiRequest(baseUrl, 'POST', '/api/issue-plans', {
+    projectId: project.projectId,
+    planId: 'binding-preservation-plan',
+    issueTitle: 'Binding Preservation Issue',
+    issueNumber: '9',
+    targetPageBudget: 2, // Tight budget triggers primary-balanced, compact-minimum-pages, and defer-unlocked-overflow
+    articles: [
+      makeDraftArticleItem(d1.article.articleId, 1, {
+        sectionLabel: 'Dosya',
+        locked: true,
+        targetIssueFileId: idml.file.fileId,
+        targetStoryId: activeStory.storyId,
+        bindingStatus: 'confirmed',
+        notes: 'Kilitli başyazı bağlantısı',
+      }),
+      makeDraftArticleItem(d2.article.articleId, 2, {
+        sectionLabel: 'Dosya',
+        locked: false,
+        targetIssueFileId: idml.file.fileId,
+        targetStoryId: activeStory.storyId,
+        bindingStatus: 'inferred',
+        notes: 'Kilitsiz makale bağlantısı',
+      }),
+      makeDraftArticleItem(d3.article.articleId, 3, {
+        sectionLabel: 'Deneme',
+        locked: false,
+        targetIssueFileId: idml.file.fileId,
+        targetStoryId: activeStory.storyId,
+        bindingStatus: 'inferred',
+        notes: 'Taşma adayı kilitsiz makale',
+      }),
+    ],
+  });
+  assert.equal(created.response.status, 201, JSON.stringify(created.json));
+
+  const preview = await apiRequest(
+    baseUrl,
+    'POST',
+    `/api/projects/${project.projectId}/issue-plans/optimize-preview`,
+    {
+      planId: 'binding-preservation-plan',
+      expectedVersion: created.json.plan.version,
+      issueTitle: 'Binding Preservation Issue (Draft)',
+      issueNumber: '9',
+      targetPageBudget: 2,
+      articles: created.json.plan.articles,
+    }
+  );
+  assert.equal(preview.response.status, 200, JSON.stringify(preview.json));
+  assert.equal(preview.json.dryRun, true);
+  assert.equal(preview.json.readOnlyPreview, true);
+  assert.equal(preview.json.evidenceClassification, 'heuristic-unmeasured');
+  assert.equal(preview.json.nativeLayoutVerified, false);
+  assert.equal(preview.json.humanApprovalRequired, true);
+  assert.equal(preview.json.planVersion, created.json.plan.version);
+
+  const strategies = (preview.json.candidatePlans as Array<{ strategy: string }>).map((c) => c.strategy);
+  assert.ok(strategies.includes('primary-balanced'), `Missing primary-balanced in ${strategies.join(', ')}`);
+  assert.ok(strategies.includes('compact-minimum-pages'), `Missing compact-minimum-pages in ${strategies.join(', ')}`);
+  assert.ok(strategies.includes('defer-unlocked-overflow'), `Missing defer-unlocked-overflow in ${strategies.join(', ')}`);
+
+  for (const candidate of preview.json.candidatePlans as Array<{
+    strategy: string;
+    deferredArticleIds: string[];
+    plan: { articles: Array<Record<string, unknown>> };
+  }>) {
+    const lockedItem = candidate.plan.articles.find((a) => a.articleId === d1.article!.articleId);
+    assert.ok(lockedItem, `${candidate.strategy} must keep locked article`);
+    assert.equal(lockedItem.targetIssueFileId, idml.file.fileId);
+    assert.equal(lockedItem.targetStoryId, activeStory.storyId);
+    assert.equal(lockedItem.bindingStatus, 'confirmed');
+    assert.equal(lockedItem.notes, 'Kilitli başyazı bağlantısı');
+
+    const unlockedItem = candidate.plan.articles.find((a) => a.articleId === d2.article!.articleId);
+    if (!candidate.deferredArticleIds.includes(d2.article!.articleId)) {
+      assert.ok(unlockedItem, `${candidate.strategy} must include non-deferred unlocked article`);
+      assert.equal(unlockedItem.locked, false);
+      assert.equal(unlockedItem.targetIssueFileId, idml.file.fileId);
+      assert.equal(unlockedItem.targetStoryId, activeStory.storyId);
+      assert.equal(unlockedItem.bindingStatus, 'inferred');
+      assert.equal(unlockedItem.notes, 'Kilitsiz makale bağlantısı');
+    }
+  }
+});

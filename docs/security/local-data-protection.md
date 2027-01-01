@@ -9,6 +9,7 @@ Use a new destination path for each backup and restore. Existing destinations ar
 ```sh
 ./node_modules/.bin/tsx tools/local-backup.ts create-application "$FOLIOWEAVE_DATA_DIR" "/secure/location/folio-backup-20261026"
 ./node_modules/.bin/tsx tools/local-backup.ts restore-application "/secure/location/folio-backup-20261026" "/new/private/folio-data"
+./node_modules/.bin/tsx tools/local-backup.ts reprovision-restored "/new/private/folio-data" --init-missing
 ```
 
 The legacy `create` and `restore` operations continue to handle one `ProjectRepository` workspace. The application operations are bounded to 1 GiB and 20,000 files by default. Payload and manifest files are SHA-256 checked; files and directories are created with owner-only permissions. Symlinks, hard links, traversal paths, unmanifested content, incomplete backups, corrupt hashes and existing destinations are refused. Restore builds a private staging tree and publishes it atomically.
@@ -32,14 +33,17 @@ This observation command does not change the existing lease requirements for bac
 | `projects-v1` | Included and validated | Workspace metadata and immutable source blobs; project references and source hashes are checked. |
 | `artifacts-v1` | Included and validated | Artifact manifest and source, derivative and report objects; content hashes and job/project references are checked. Materialization inode/path references are removed because the copies are excluded and can be regenerated. |
 | `native-jobs-v1` | Included and recovered without replay | Snapshot, hash-chained journal and recovery-tail sidecars preserve audit/reconciliation evidence. No native operation is replayed. Queued work becomes failed with a restore-required reason; running/unknown outcomes require reconciliation. A writer lock makes backup refuse. |
-| Approval records | Excluded; reauthorization required | Persisted grants must not reactivate after restore. A private restore marker selects a new empty approval file on every restart and overrides `FOLIOWEAVE_APPROVAL_STORE_PATH` while the marker remains. The external file is not read, copied, or modified. |
+| Approval records | Excluded; reauthorization required | Persisted grants must not reactivate after restore. Restore writes a private `application-restore-state-v1.json` marker that fences startup into strict quarantine until offline reprovisioning completes. |
+| `execution-authority-v1` | Excluded; quiescence checked before backup, reprovisioned offline | SQLite authority state is inode-bound and never carried over. Cold backup refuses non-terminal runs, active reservations, or pending `recovery-receipts/`. Offline `reprovision-restored` verifies or initializes a fresh authority store before removing the restore marker. |
+| `approval-claims-v1` | Excluded; quiescence checked before backup, must be clean before reprovision | Claim journals and `claims.writer-lock` are never carried over. Cold backup refuses active writer locks, torn tails, corrupt chains, or unreconciled claims. Offline `reprovision-restored` refuses marker removal if carried-over claim journals or locks exist. |
+| `native-approval-hmac.key` | Excluded; reprovisioned offline | Signing keys are never copied into backups or restored roots. Offline `reprovision-restored` verifies or initializes a fresh owner-only key before removing the restore marker. |
 | Native discovery/session journal | Excluded; recreate empty | Credentials and one-use session state are not portable recovery state. |
 | `native-materializations` | Excluded; regenerate | Derived copies are rebuildable from included source/artifact evidence. |
 | `native-worker` locks | Excluded as ephemeral | Runtime locks must not be carried into a new process. |
 | Configured stores outside `dataRoot` | Excluded | The bundle does not follow arbitrary path configuration or copy external files. |
 | Unclassified data-root entries | Excluded | Only the three explicit store roots above are copied. Existing application data remains untouched. |
 
-After restore, review interrupted jobs and reauthorize any action through the normal approval flow. The restore marker intentionally remains until an operator has reviewed the authorization boundary. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured approval file.
+After restore, `application-restore-state-v1.json` places the restored data root in **strict quarantine mode**. Normal read-write server startup fails closed with `RESTORE_REPROVISION_REQUIRED` before opening any external `executionAuthorityRoot`, HMAC key, or mutable approval store. Operators may start the server with `readOnly: true` to inspect restored projects and interrupted jobs safely (`GET /api/health` reports `restoreQuarantine: true` with authority and approval key unloaded). Once inspection is complete and the server is stopped, run `tools/local-backup.ts reprovision-restored <restored-data-root> [--init-missing]` to verify clean native jobs, clean `approval-claims-v1`, no carried-over approval grants, and freshly provisioned `execution-authority-v1` and `native-approval-hmac.key` before the restore marker is unlinked. Malformed or unsafe restore markers always fail closed.
 
 ## Restore marker and future authority checks
 

@@ -48,7 +48,7 @@ function buildBridgeAuthorityContext(ctx: ServerRouteContext, req: express.Reque
     automaticLocal: Boolean(ctx.app.locals.automaticLocal),
     localPairingEnabled: ctx.localPairing.enabled,
     sessionAuthenticated: Boolean(ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'))),
-    executionAuthorityProvisioned: inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
+    executionAuthorityProvisioned: ctx.restoreQuarantine ? false : inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present',
     approvalKeyConfigured: Boolean(ctx.approvalHmacKey),
   };
 }

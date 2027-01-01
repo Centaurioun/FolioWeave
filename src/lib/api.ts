@@ -1,5 +1,7 @@
+import { z } from 'zod';
 import {
   AIArticleProposal,
+  AIArticleProposalSchema,
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
@@ -29,6 +31,7 @@ import {
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { apiFetch } from './local-api-token.ts';
+import { fetchWithTimeout } from './timed-fetch.ts';
 
 export interface EditorialOverrideTraceDto {
   schemaVersion: string;
@@ -316,6 +319,8 @@ export interface StoryFlowRequestIdentity {
   expectedArticleSha256: string;
 }
 
+export const DEFAULT_AI_FETCH_TIMEOUT_MS = 20_000;
+
 export interface IssuePlanCreatePayload {
   projectId: string;
   planId?: string;
@@ -341,8 +346,11 @@ export interface IssuePlanOptimizePreviewPayload {
 
 export interface IssuePlanOptimizePreviewResponse {
   dryRun: true;
+  readOnlyPreview: true;
   evidenceClassification: 'heuristic-unmeasured';
   nativeLayoutVerified: false;
+  humanApprovalRequired: true;
+  planVersion: number | null;
   placements: PlannedArticlePlacement[];
   sections: PlannedSectionSummary[];
   budgetReport: BudgetValidationAndOptimizationReport;
@@ -355,6 +363,43 @@ async function handleJson<T>(res: Response): Promise<T> {
     throw new Error(data.error || `İstek başarısız oldu (HTTP ${res.status})`);
   }
   return data as T;
+}
+
+function updateDesignProfile(projectId: string, operation: 'extract' | 'active-era', payload: object) {
+  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/${operation}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    cache: 'no-store',
+  }).then(handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>);
+}
+
+const disclosureText = z.string().trim().min(1);
+const aiDisclosureSchema = z.object({
+  provider: disclosureText,
+  purpose: disclosureText,
+  scope: disclosureText,
+  retention: disclosureText,
+  disclosureVersion: z.literal('gemini-minimized-v1'),
+});
+const aiGrantSchema = z.object({ grant: z.string().regex(/^\S+$/), expiresInMs: z.number().int().positive() });
+const aiSuggestionSchema = z.object({ proposal: AIArticleProposalSchema });
+
+function fetchAIJson<T>(
+  input: string,
+  schema: z.ZodType<T>,
+  init: RequestInit = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
+  return fetchWithTimeout(input, init, async response => {
+    const result = schema.safeParse(await handleJson<unknown>(response));
+    if (!result.success) throw new Error('Gemini isteği için geçersiz yanıt alındı. İşlem durduruldu.');
+    return result.data;
+  }, {
+    ...options,
+    defaultTimeoutMs: DEFAULT_AI_FETCH_TIMEOUT_MS,
+    timeoutErrorCode: 'AI_REQUEST_TIMEOUT',
+  });
 }
 
 export const api = {
@@ -625,26 +670,30 @@ export const api = {
     return apiFetch(`/api/compositions/${encodeURIComponent(compositionId)}?${query}`).then((response) => handleJson(response));
   },
 
-  suggestArticleWithAI(payload: {
-    projectId: string;
-    articleId: string;
-    grant: string;
-  }): Promise<{ proposal: AIArticleProposal }> {
-    return apiFetch('/api/ai/suggest-article', {
+  suggestArticleWithAI(
+    payload: {
+      projectId: string;
+      articleId: string;
+      grant: string;
+    },
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ proposal: AIArticleProposal }> {
+    return fetchAIJson('/api/ai/suggest-article', aiSuggestionSchema, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    }).then((r) => handleJson<{ proposal: AIArticleProposal }>(r));
+    }, options);
   },
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
-    const disclosure = await apiFetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
+    const disclosure = await fetchAIJson('/api/ai/disclosure', aiDisclosureSchema);
+    // The editor's decision has no deadline. Each network exchange has its own timer.
     const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
     if (!approved) throw new Error('AI_CONSENT_CANCELLED');
-    return apiFetch('/api/ai/consent', {
+    return fetchAIJson('/api/ai/consent', aiGrantSchema, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
-    }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+    });
   },
 
   getDesignDna(
@@ -676,14 +725,14 @@ export const api = {
     projectId: string,
     payload: { eraId?: string; eraLabel?: string } = {}
   ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
-    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/extract`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      cache: 'no-store',
-    }).then((r) =>
-      handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>(r)
-    );
+    return updateDesignProfile(projectId, 'extract', payload);
+  },
+
+  setActiveDesignEra(
+    projectId: string,
+    payload: { eraId: string; expectedStateVersion: number }
+  ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
+    return updateDesignProfile(projectId, 'active-era', payload);
   },
 
   reviewDesignDnaRule(

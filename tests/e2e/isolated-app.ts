@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { proposalBaseline } from '../../src/server/agent-proposal-actions.ts';
-import { enqueueProposal } from '../../src/server/agent-proposal-store.ts';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { attachSpaFrontend, createAppServer } from '../../server.ts';
+import { proposalBaseline } from '../../src/server/agent-proposal-actions.ts';
+import { enqueueProposal } from '../../src/server/agent-proposal-store.ts';
 import { LocalApprovalStore } from '../../src/server/approval-store.ts';
 import { closeServerAndDrainWriter } from '../../src/server/graceful-shutdown.ts';
 import { ProjectRepository } from '../../src/server/repository.ts';
@@ -22,12 +22,21 @@ import {
 const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'folioweave-g2-e2e-'));
 const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
 const port = Number(process.env.E2E_PORT);
+const useViteDev = process.env.E2E_USE_VITE_DEV === '1';
 
 async function start() {
   let lease: Awaited<ReturnType<typeof acquireProjectWriterLease>> | undefined;
   let closeAfterStartupFailure: (() => Promise<void>) | undefined;
   let closeSpaAfterStartupFailure: (() => Promise<void>) | undefined;
   try {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    const distIndexPath = path.join(distPath, 'index.html');
+    if (!useViteDev && !existsSync(distIndexPath)) {
+      throw new Error(
+        `Production frontend build not found at ${distIndexPath}. Run "bun run build" before "bun run e2e", or set E2E_USE_VITE_DEV=1 for local Vite dev debugging.`,
+      );
+    }
+
     lease = await acquireProjectWriterLease(dataRoot, { createRoot: false, adjustRootPermissions: false });
     const activeLease = lease;
     const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
@@ -48,6 +57,34 @@ async function start() {
       const token = app.locals.localApiToken as string;
       response.type('html').send(html.replace('<head>', `<head><meta name="folioweave-local-token" content="${token}" />`));
     });
+    if (!useViteDev) {
+      let cachedComposerHarnessJs: Promise<string> | undefined;
+      app.get('/tests/e2e/composer-context-harness.tsx', async (_request, response, next) => {
+        try {
+          cachedComposerHarnessJs ??= import('esbuild').then(async ({ build }) => {
+            const result = await build({
+              entryPoints: [path.resolve('tests/e2e/composer-context-harness.tsx')],
+              bundle: true,
+              format: 'esm',
+              platform: 'browser',
+              jsx: 'automatic',
+              write: false,
+              define: { 'process.env.NODE_ENV': '"production"' },
+            });
+            const output = result.outputFiles?.[0]?.text;
+            if (!output) {
+              throw new Error('esbuild produced no output for composer-context-harness.tsx');
+            }
+            return output;
+          });
+          const js = await cachedComposerHarnessJs;
+          response.type('application/javascript').send(js);
+        } catch (error) {
+          cachedComposerHarnessJs = undefined;
+          next(error);
+        }
+      });
+    }
 
     // A clearly synthetic corpus exercises the safe Composer path without private files.
     if (pilot) {
@@ -72,7 +109,9 @@ async function start() {
       await repository.ingestBuffer(legacyProject.projectId, 'G2-synthetic-legacy-layout.idml', await buildSyntheticIdmlBuffer('nested-groups-and-master'), false);
     });
 
-    const spa = await attachSpaFrontend(app, { mode: 'vite', hmr: false });
+    const spa = useViteDev
+      ? await attachSpaFrontend(app, { mode: 'vite', hmr: false })
+      : await attachSpaFrontend(app, { mode: 'static', distPath });
     closeSpaAfterStartupFailure = () => spa.close();
     const listener = app.listen(port, '127.0.0.1');
     closeAfterStartupFailure = async () => {

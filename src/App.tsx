@@ -119,10 +119,10 @@ export default function App({ initialHealth }: AppProps) {
     isLoadingDesignEra,
     designEraError,
     designDnaActionError,
-    selectDesignEra,
     retryDesignEraLoad,
     clearDesignDnaActionError,
     handleExtractDesignDna,
+    handleSelectDesignEra,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
@@ -525,10 +525,10 @@ export default function App({ initialHealth }: AppProps) {
               isEraSynced={isViewedDesignEraSynced}
               eraError={designEraError}
               actionError={designDnaActionError}
-              onSelectEra={selectDesignEra}
               onRetryEraLoad={retryDesignEraLoad}
               onDismissActionError={clearDesignDnaActionError}
               onExtractDesignDna={handleExtractDesignDna}
+              onSelectEra={handleSelectDesignEra}
               onReviewRule={handleReviewDesignDnaRule}
               onReviewArchetype={handleReviewDesignDnaArchetype}
               onRecordOverride={handleRecordDesignDnaOverride}
@@ -552,6 +552,7 @@ export default function App({ initialHealth }: AppProps) {
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
+              onReviewArchetypes={() => requestNavigation('sayi-planlayici')}
             /></Suspense>
           )}
 

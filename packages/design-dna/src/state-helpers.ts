@@ -259,13 +259,11 @@ function deriveBaselineTokensFromEra(
       columnGrid: existingProfile.globalTokens.columnGrid,
     };
   }
-  const refreshFonts = targetEraId !== activeEraId || existingProfile.globalTokens.fontFamilies.length === 0;
-  const fontFamilies = refreshFonts
-    ? uniqueSortedStrings([
-        targetEra.baselineTypography.primaryBodyFontFamily,
-        targetEra.baselineTypography.primaryHeadlineFontFamily,
-      ])
-    : existingProfile.globalTokens.fontFamilies;
+  const eraFonts = uniqueSortedStrings([
+    targetEra.baselineTypography.primaryBodyFontFamily,
+    targetEra.baselineTypography.primaryHeadlineFontFamily,
+  ]);
+  const fontFamilies = eraFonts.length > 0 ? eraFonts : existingProfile.globalTokens.fontFamilies;
   return {
     issueLineageCount: targetEra.issueCount,
     pageDimensionsMm: {

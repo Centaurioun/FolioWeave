@@ -10,6 +10,7 @@ import { evaluateLiveNativeBridgeStatus } from '../packages/native-bridge/src/li
 import { getAIProviderStatus } from '../packages/ai-provider/src/index.ts';
 import { sanitizeFilename } from '../src/server/repository.ts';
 import { registerProposalRoutes } from '../src/server/agent-proposal-routes.ts';
+import { DesignDnaActiveEraRequestSchema } from '../src/server/design-dna-routes.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
 import {
@@ -90,7 +91,10 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     const dryCaps = await dryRunAdapter.capabilities();
     const indesignCaps = await indesignAdapter.capabilities();
     const automaticLocal = Boolean(app.locals.automaticLocal);
-    const executionAuthorityProvisioned = inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present';
+    const restoreQuarantine = ctx.restoreQuarantine;
+    const executionAuthorityProvisioned = restoreQuarantine
+      ? false
+      : inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present';
     const approvalKeyConfigured = Boolean(ctx.approvalHmacKey);
     const sessionAuthenticated = Boolean(localPairing.authenticate(getCookie(req, 'folio_local_session')));
     const probeRequested = req.query.probeNative === '1';
@@ -106,13 +110,15 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       { probe: probeRequested },
     );
 
-    const securityNotice = automaticLocal
-      ? liveBridge.nativeMutationEnabled
-        ? 'Yerel taslak işlemleri ve koordineli Adobe InDesign köprüsü otomatik modda etkin. Yayın kararı editöre aittir.'
-        : 'Yerel taslak işlemleri otomatik uygulanır. Yayın kararı editöre aittir.'
-      : liveBridge.nativeMutationEnabled
-        ? 'Yerel eşleştirme ve koordineli Adobe InDesign yürütme yetkisi etkin. Yayın kararı editöre aittir.'
-        : 'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.';
+    const securityNotice = restoreQuarantine
+      ? 'Geri yüklenen veri kökü salt okunur karantina modundadır. Normal yazma modunda başlatmadan önce çevrimdışı `tools/local-backup.ts reprovision-restored` komutu çalıştırılmalıdır.'
+      : automaticLocal
+        ? liveBridge.nativeMutationEnabled
+          ? 'Yerel taslak işlemleri ve koordineli Adobe InDesign köprüsü otomatik modda etkin. Yayın kararı editöre aittir.'
+          : 'Yerel taslak işlemleri otomatik uygulanır. Yayın kararı editöre aittir.'
+        : liveBridge.nativeMutationEnabled
+          ? 'Yerel eşleştirme ve koordineli Adobe InDesign yürütme yetkisi etkin. Yayın kararı editöre aittir.'
+          : 'Yerel eşleştirme sırrı yalnızca bu iş istasyonunda açıkça yapılandırıldığında onay kaydı oluşturabilir. Yerel belge değişikliği bu sürümde devre dışıdır.';
 
     res.json({
       status: 'ok',
@@ -122,6 +128,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       localPairingEnabled: localPairing.enabled,
       localMode: automaticLocal ? 'auto' : 'manual',
       automaticLocal,
+      restoreQuarantine,
       executionAuthorityProvisioned,
       approvalKeyConfigured,
       ...(agentProposalsEnabled ? { agentProposalsEnabled } : {}),
@@ -251,6 +258,17 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       schema: DesignDnaExtractRequestSchema,
       notFoundPrefixes: ['PROJE_BULUNAMADI'],
       execute: (data) => repository.extractDesignDna(req.params.projectId, data),
+    }),
+  );
+
+  registerRoute('post', '/api/projects/:projectId/design-dna/active-era', { readOnly: false }, (req, res) =>
+    handleDesignDnaMutation({
+      server: ctx,
+      req,
+      res,
+      schema: DesignDnaActiveEraRequestSchema,
+      notFoundPrefixes: ['PROJE_BULUNAMADI', 'DESIGN_DNA_ERA_NOT_FOUND'],
+      execute: (data) => repository.setActiveDesignEra(req.params.projectId, data.eraId, data.expectedStateVersion),
     }),
   );
 
