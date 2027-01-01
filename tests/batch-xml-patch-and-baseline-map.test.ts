@@ -52,6 +52,50 @@ function getParagraphSpans(xml: string): RegExpMatchArray[] {
   return [...xml.matchAll(/<ParagraphStyleRange(?:\s[^<>]*)?>[\s\S]*?<\/ParagraphStyleRange>/g)];
 }
 
+function applySequentialReferencePatches(ctx: {
+  xml: string;
+  beforeBlocks: PatchBlock[];
+  afterBlocks: PatchBlock[];
+  current: ReturnType<typeof extractStoryParagraphsFromXml>;
+  spans: RegExpMatchArray[];
+  position: number;
+  localReview: boolean;
+}) {
+  let xml = ctx.xml;
+  let reviewBytes = 0;
+  const edits: RetouchEditRecord[] = [];
+  const preserved: RetouchPreservedRecord[] = [];
+  const expected = ctx.current.map((p) => p.text);
+
+  for (let i = ctx.beforeBlocks.length - 1; i >= 0; i--) {
+    const before = ctx.beforeBlocks[i];
+    const after = ctx.afterBlocks[i];
+    const currentText = ctx.current[i].text;
+    const paragraph = i + 1;
+    if (before.text === after.text && currentText !== before.text) {
+      preserved.push({ position: ctx.position, paragraph });
+    }
+    if (before.text === after.text) continue;
+    const patched = applyParagraphTextPatch({
+      xml,
+      span: ctx.spans[i],
+      currentText,
+      before,
+      after,
+      position: ctx.position,
+      paragraph,
+      localReview: ctx.localReview,
+      edits,
+      reviewBytes,
+    });
+    xml = patched.xml;
+    reviewBytes = patched.reviewBytes;
+    expected[i] = after.text;
+  }
+
+  return { xml, expected, reviewBytes, edits, preserved };
+}
+
 test('patchStoryParagraphs matches sequential applyParagraphTextPatch byte-for-byte on Turkish UTF-8 & XML entities', () => {
   const beforeTexts = [
     'Başlık: İstanbul & Boğaziçi',
@@ -96,41 +140,21 @@ test('patchStoryParagraphs matches sequential applyParagraphTextPatch byte-for-b
       reviewBytes: 0,
     });
 
-    // Reference sequential application using applyParagraphTextPatch directly.
-    let refXml = xml;
-    let refReviewBytes = 0;
-    const refEdits: RetouchEditRecord[] = [];
-    const refPreserved: RetouchPreservedRecord[] = [];
-    const refExpected = current.map((p) => p.text);
-    for (let i = beforeBlocks.length - 1; i >= 0; i--) {
-      if (beforeBlocks[i].text === afterBlocks[i].text) {
-        if (current[i].text !== beforeBlocks[i].text) {
-          refPreserved.push({ position: 3, paragraph: i + 1 });
-        }
-        continue;
-      }
-      const patched = applyParagraphTextPatch({
-        xml: refXml,
-        span: spans[i],
-        currentText: current[i].text,
-        before: beforeBlocks[i],
-        after: afterBlocks[i],
-        position: 3,
-        paragraph: i + 1,
-        localReview,
-        edits: refEdits,
-        reviewBytes: refReviewBytes,
-      });
-      refXml = patched.xml;
-      refReviewBytes = patched.reviewBytes;
-      refExpected[i] = afterBlocks[i].text;
-    }
+    const ref = applySequentialReferencePatches({
+      xml,
+      beforeBlocks,
+      afterBlocks,
+      current,
+      spans,
+      position: 3,
+      localReview,
+    });
 
-    assert.equal(Buffer.from(batchResult.xml).equals(Buffer.from(refXml)), true);
-    assert.deepEqual(batchResult.expected, refExpected);
-    assert.equal(batchResult.reviewBytes, refReviewBytes);
-    assert.deepEqual(batchEdits, refEdits);
-    assert.deepEqual(batchPreserved, refPreserved);
+    assert.equal(Buffer.from(batchResult.xml).equals(Buffer.from(ref.xml)), true);
+    assert.deepEqual(batchResult.expected, ref.expected);
+    assert.equal(batchResult.reviewBytes, ref.reviewBytes);
+    assert.deepEqual(batchEdits, ref.edits);
+    assert.deepEqual(batchPreserved, ref.preserved);
     assert.deepEqual(
       extractStoryParagraphsFromXml(batchResult.xml).map((p) => p.text),
       batchResult.expected,

@@ -272,6 +272,56 @@ function preserveUnchangedParagraph(before: CompiledBlock, after: CompiledBlock,
   if (text !== before.text) preserved.push({ position, paragraph });
 }
 
+function collectParagraphSplice(ctx: {
+  span: RegExpMatchArray;
+  currentText: string;
+  before: CompiledBlock;
+  after: CompiledBlock;
+  position: number;
+  paragraph: number;
+  localReview: boolean;
+  edits: RetouchEditRecord[];
+  reviewBytes: number;
+  xmlByteLength: number;
+}): { splice: ParagraphContentSplice; reviewBytes: number; xmlByteLength: number } {
+  const splice = resolveParagraphContentSplice({
+    span: ctx.span,
+    currentText: ctx.currentText,
+    before: ctx.before,
+    after: ctx.after,
+    position: ctx.position,
+    paragraph: ctx.paragraph,
+  });
+  const reviewBytes = recordParagraphEdit({
+    before: ctx.before,
+    after: ctx.after,
+    position: ctx.position,
+    paragraph: ctx.paragraph,
+    localReview: ctx.localReview,
+    edits: ctx.edits,
+    reviewBytes: ctx.reviewBytes,
+  });
+  const xmlByteLength =
+    ctx.xmlByteLength + Buffer.byteLength(splice.replacement) - Buffer.byteLength(splice.oldRaw);
+  if (ctx.edits.length > 500 || xmlByteLength > 16 * 1024 * 1024) {
+    throw new IssueError('REVISION_LIMIT');
+  }
+  return { splice, reviewBytes, xmlByteLength };
+}
+
+function applyParagraphSplices(xml: string, splices: ParagraphContentSplice[]): string {
+  if (splices.length === 0) return xml;
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let k = splices.length - 1; k >= 0; k--) {
+    const splice = splices[k];
+    chunks.push(xml.slice(cursor, splice.start), splice.replacement);
+    cursor = splice.end;
+  }
+  chunks.push(xml.slice(cursor));
+  return chunks.join('');
+}
+
 export function patchStoryParagraphs(ctx: {
   xml: string;
   beforeBlocks: CompiledBlock[];
@@ -285,9 +335,9 @@ export function patchStoryParagraphs(ctx: {
   reviewBytes: number;
 }): { xml: string; expected: string[]; reviewBytes: number } {
   const { beforeBlocks, afterBlocks, current, spans, position, localReview, edits, preserved } = ctx;
-  let { xml, reviewBytes } = ctx;
+  let { reviewBytes } = ctx;
   const expected = current.map((p) => p.text);
-  let xmlByteLength = Buffer.byteLength(xml);
+  let xmlByteLength = Buffer.byteLength(ctx.xml);
   const splices: ParagraphContentSplice[] = [];
 
   for (let i = beforeBlocks.length - 1; i >= 0; i--) {
@@ -301,15 +351,9 @@ export function patchStoryParagraphs(ctx: {
       continue;
     }
 
-    const splice = resolveParagraphContentSplice({
+    const step = collectParagraphSplice({
       span: spans[i],
       currentText: current[i].text,
-      before,
-      after,
-      position,
-      paragraph,
-    });
-    reviewBytes = recordParagraphEdit({
       before,
       after,
       position,
@@ -317,28 +361,15 @@ export function patchStoryParagraphs(ctx: {
       localReview,
       edits,
       reviewBytes,
+      xmlByteLength,
     });
-    xmlByteLength += Buffer.byteLength(splice.replacement) - Buffer.byteLength(splice.oldRaw);
-    if (edits.length > 500 || xmlByteLength > 16 * 1024 * 1024) {
-      throw new IssueError('REVISION_LIMIT');
-    }
-    splices.push(splice);
+    reviewBytes = step.reviewBytes;
+    xmlByteLength = step.xmlByteLength;
+    splices.push(step.splice);
     expected[i] = after.text;
   }
 
-  if (splices.length > 0) {
-    const chunks: string[] = [];
-    let cursor = 0;
-    for (let k = splices.length - 1; k >= 0; k--) {
-      const splice = splices[k];
-      chunks.push(xml.slice(cursor, splice.start), splice.replacement);
-      cursor = splice.end;
-    }
-    chunks.push(xml.slice(cursor));
-    xml = chunks.join('');
-  }
-
-  return { xml, expected, reviewBytes };
+  return { xml: applyParagraphSplices(ctx.xml, splices), expected, reviewBytes };
 }
 
 function doReopenedEntriesMatch(
