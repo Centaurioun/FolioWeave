@@ -8,13 +8,14 @@ import {
 } from '../project-store-contract.ts';
 import {
   APP_STORE_ROOTS,
+  PRODUCTION_RECOVERY,
   HASH,
   SOURCE_ID,
   SOURCES,
   WORKSPACE,
 } from './backup-contracts.ts';
 
-const APP_STORE_ROOT_SET: ReadonlySet<string> = new Set(APP_STORE_ROOTS);
+const APP_STORE_ROOT_SET: ReadonlySet<string> = new Set([...APP_STORE_ROOTS, PRODUCTION_RECOVERY]);
 const ARTIFACT_OBJECT_KINDS = new Set(['source', 'derivative', 'report']);
 const ARTIFACT_BLOB_PATTERN = /^art_[a-f0-9-]{36}\.blob$/;
 const ARTIFACT_SHARD_PREFIX_PATTERN = /^[a-f0-9]{2}$/;
@@ -83,6 +84,7 @@ const APPLICATION_STORE_VALIDATORS: ReadonlyMap<string, (parts: string[]) => boo
   ['projects-v1', isValidProjectsFilePath],
   ['artifacts-v1', isValidArtifactsFilePath],
   ['native-jobs-v1', isValidNativeJobsFilePath],
+  [PRODUCTION_RECOVERY, parts => parts.length === 1 && /^[a-f0-9]{64}\.(?:history\.json|blob)$/.test(parts[0])],
 ]);
 
 export function validateApplicationFilePath(value: string): void {

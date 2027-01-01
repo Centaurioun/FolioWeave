@@ -110,7 +110,7 @@ test('Design DNA: Multi-Frame Threading and Cycle Detection (#15)', async () => 
   assert.ok(mainThread.frameCount >= 2, 'Threaded story must have multiple frames');
   assert.equal(mainThread.hasCycle, false, 'Clean threaded story must not have cycles');
   assert.equal(mainThread.isReciprocal, true, 'Clean thread must have reciprocal links');
-  assert.ok(mainThread.estimatedWordCapacity > 0, 'Estimated word capacity must be calculated');
+  assert.ok(mainThread.estimatedWordCapacity !== null && mainThread.estimatedWordCapacity > 0, 'Estimated word capacity must be calculated');
 });
 
 test('Design DNA: Provenance-Rich Layout Archetype Derivation & Zod Validation (#16)', async () => {

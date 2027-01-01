@@ -1,3 +1,4 @@
+import {validPrintSignature} from '../print-images.ts';
 import { createHash } from 'node:crypto';
 import type { z } from 'zod';
 import type { IdmlInspectionReport, UploadedFileRecord, VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
@@ -53,7 +54,7 @@ export function hasSupportedImageSignature(mimeType: string | undefined, bytes: 
   if (mimeType === 'image/jpeg') {
     return isJpegSignature(bytes);
   }
-  return false;
+  return validPrintSignature(mimeType,bytes);
 }
 
 export function sha256Hex(bytes: Buffer): string {
@@ -195,6 +196,10 @@ export function applyImageAssignmentChange(params: {
     file,
     fit: row.fit,
   });
+  if (previous?.sourceSha256 === row.sourceSha256 && previous.editorial && !row.editorial) {
+    throw new Error('IMAGE_EDITORIAL_BINDING_REQUIRED');
+  }
+  if (row.editorial) next.editorial = row.editorial;
   if (previous && fingerprint(previous) === fingerprint(next)) throw new Error('UNCHANGED_IMAGE_ASSIGNMENT');
   byFrame.set(row.frameRef, next);
 
