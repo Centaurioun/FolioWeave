@@ -17,6 +17,7 @@ export const ImageInstruction = z.object({
   pageIndex: z.number().int().nonnegative(), originalName: z.string().min(1).max(255).regex(/^[^/\\:\x00-\x1f]+$/),
   rect: z.tuple([z.number().finite(), z.number().finite(), z.number().finite(), z.number().finite()]),
   minimumPpi: z.number().positive().finite().optional(),
+  expectedGraphicSize: z.tuple([z.number().positive().finite(), z.number().positive().finite()]).optional(),
   captionText: z.string().max(1024).optional(),
   creditText: z.string().max(512).optional(),
   articleId: z.string().trim().min(1).max(160).optional(),
@@ -129,12 +130,38 @@ function matchesFit(frame: ObservedFrame, fit: ImageInstruction['fit']) {
 function matchesPlannedLink(frame: ObservedFrame, row: ImageInstruction, directory: string) {
   if (!row.frameAnchor) return true;
   if (!hasNativeIdentity(frame) || frame.linkedFilePath !== join(directory, imageName(row))) return false;
+  if (!matchesAttribution(frame, row)) return false;
   if (!['jpg', 'jpeg', 'png', 'tif', 'tiff', 'psd'].includes(row.ext)) return true;
   return frame.measuredEffectivePpi !== undefined && frame.measuredEffectivePpi >= (row.minimumPpi ?? 0);
 }
 
+function matchesAttribution(frame: ObservedFrame, row: ImageInstruction) {
+  return (row.captionText === undefined || row.captionText === frame.captionText) &&
+    (row.creditText === undefined || row.creditText === frame.creditText);
+}
+
+// The host reports signed insets (negative on clipped edges), rounded to
+// thousandths of a point. Recompute these from the observed rectangles.
+function matchesCrop(frame: ObservedFrame) {
+  const crop = frame.cropBounds;
+  if (!crop) return false;
+  const b = frame.bounds, g = frame.graphic;
+  const offsets = [g[0] - b[0], g[1] - b[1], b[2] - g[2], b[3] - g[3]];
+  return [crop.topPt, crop.leftPt, crop.bottomPt, crop.rightPt]
+    .every((value, index) => Math.abs(value - offsets[index]) <= 0.001);
+}
+
+function matchesPlannedSize(frame: ObservedFrame, row: ImageInstruction) {
+  if (!row.expectedGraphicSize) return true;
+  const graphic = rectangle(frame.graphic);
+  const [width, height] = row.expectedGraphicSize;
+  return near(width, graphic.width) && near(height, graphic.height);
+}
+
 function matchesGeometry(frame: ObservedFrame, row: ImageInstruction) {
   if (!positiveArea(frame.bounds) || !positiveArea(frame.graphic)) return false;
+  if (row.frameAnchor && !matchesCrop(frame)) return false;
+  if (!matchesPlannedSize(frame, row)) return false;
   return frame.bounds.every((v, i) => near(v, row.rect[i])) && matchesFit(frame, row.fit);
 }
 
