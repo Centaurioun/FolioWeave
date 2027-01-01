@@ -69,7 +69,7 @@ export function classifyEditorialSlotRole(
 ): EditorialSlotRole | null {
   const normalized = collapseStyleName(styleName);
   if (!normalized) return null;
-  if (/caption|altyazi|resimalti|fotografalti|cutline/.test(normalized)) return 'caption';
+  if (/caption|altyazi|resimalt|fotografalti|cutline/.test(normalized)) return 'caption';
   if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) return 'subtitle';
   if (/heading|arabaslik/.test(normalized)) return 'heading';
   if (/headline|title|baslik/.test(normalized)) return 'headline';

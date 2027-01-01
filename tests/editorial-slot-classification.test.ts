@@ -19,6 +19,10 @@ import {
   PersistedProjectDesignDnaState,
   syncDesignProfileFromLibrary,
 } from '../src/server/design-dna-state.ts';
+import {
+  inferEditorialSlotRole,
+  inferSlotFromParagraphStyle,
+} from '../src/server/design-slot-mapping.ts';
 
 const BASE_PROFILE: DesignProfile = {
   schemaVersion: SCHEMA_VERSION,
@@ -170,6 +174,30 @@ function buildIdmlReportForStyles(appliedParagraphStyles: string[]): IdmlInspect
     isSampleData: false,
   };
 }
+
+test('each caption alias alone produces a caption in the profile, planner and paragraph mapping', async () => {
+  const baseArchetype = await buildBaseRichArchetype();
+  for (const style of ['Resim Alt', 'Resim Altı', 'RESIM_ALT', 'Fotoğraf Altı', 'Cutline']) {
+    assert.deepEqual(syncExpectedSlotsForStyles(baseArchetype, [style]), ['caption'], style);
+    const [planned] = deriveArchetypesFromIdml(buildIdmlReportForStyles([style]));
+    assert.deepEqual(planned.expectedSlots, ['caption'], style);
+    assert.equal(inferSlotFromParagraphStyle(style), 'caption', style);
+  }
+});
+
+test('editorial roles fold uppercase ASCII and Turkish styles while retaining their own vocabulary', () => {
+  assert.equal(inferEditorialSlotRole('TITLE'), 'title');
+  assert.equal(inferEditorialSlotRole('SUBTITLE'), 'spot');
+  assert.equal(inferEditorialSlotRole('ALT BAS\u0327LIK'), 'spot');
+  assert.equal(inferEditorialSlotRole('ÜST BAŞLIK'), 'kicker');
+  assert.equal(inferEditorialSlotRole('BYLINE'), 'byline');
+  assert.equal(inferEditorialSlotRole('RESIM_ALT'), 'caption');
+  assert.equal(inferEditorialSlotRole('FOTOĞRAFÇI'), 'credit');
+  assert.equal(inferEditorialSlotRole('FOLIO'), 'folio');
+  assert.equal(inferEditorialSlotRole('İÇİNDEKİLER'), 'fixed');
+  assert.equal(inferEditorialSlotRole('ILAN'), 'ad');
+  assert.equal(inferEditorialSlotRole('METIN'), 'body');
+});
 
 test('syncDesignProfileFromLibrary classifies Turkish subheadings, Turkish aliases, and uppercase ASCII styles without shadowing', async () => {
   const baseArchetype = await buildBaseRichArchetype();

@@ -29,7 +29,7 @@ const EDITORIAL_SLOT_ROLE_PATTERNS: ReadonlyArray<readonly [RegExp, EditorialSlo
 ];
 
 export function normalizeSlotName(value: string): string {
-  return value.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
+  return collapseStyleName(value);
 }
 
 export function inferSlotFromParagraphStyle(styleName: string): string | null {
