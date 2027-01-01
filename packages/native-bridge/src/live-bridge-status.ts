@@ -83,7 +83,7 @@ async function isCoordinatedHostLockPresent(): Promise<boolean> {
   }
 }
 
-async function isAppProcessRunning(appName: string): Promise<boolean> {
+export async function isAppProcessRunning(appName: string): Promise<boolean> {
   if (process.platform !== 'darwin') return false;
   try {
     await execFileAsync('/usr/bin/pgrep', ['-f', `${appName}.app/Contents/MacOS/`], {
@@ -270,7 +270,7 @@ async function runActiveHostBridgeProbe(
   }
   try {
     const runner = createOsascriptAppleEventRunner({ appName });
-    const idle = await assertHostIdleAndClean(runner, { timeoutMs: options.timeoutMs ?? 8000 });
+    const idle = await assertHostIdleAndClean(runner, { timeoutMs: options.timeoutMs ?? (options.allowLaunch ? 60_000 : 8_000) });
     return buildIdleSnapshot(appName, inventory, idle, nowIso);
   } catch (error) {
     return buildProbeFailureSnapshot(appName, inventory, error, nowIso);

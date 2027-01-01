@@ -1,10 +1,11 @@
-import { readFile } from 'node:fs/promises';
-import type {
-  NativePreflightSummary,
-  NativeProofPageImage,
+import {
+  NativeProofPageImageSchema,
+  type NativeCompositionReport,
+  type NativePreflightSummary,
+  type NativeProofPageImage,
 } from '../../../packages/contracts/src/r14/native-composition-delivery.ts';
 import {
-  inspectExportedPdfFile,
+  hasAuthenticatedPopplerBrand, inspectExportedPdfFile,
 } from '../../../packages/native-bridge/src/r05/pdf-inspector.ts';
 import type { PdfInspectionRawResult } from '../../../packages/native-bridge/src/r05/contracts.ts';
 import {
@@ -16,6 +17,8 @@ import {
   evaluatePrintVisualPreflight,
   type PrintVisualPreflightReport,
 } from '../../../packages/renderer-contracts/src/offline-proof-bundle.ts';
+import { readBounded, sha256Hex } from './delivery-files.ts';
+import { summarizeProofText } from './proof-page-coverage.ts';
 
 export type ProofOriginKind =
   | 'approximate-structural-idml'
@@ -97,7 +100,8 @@ export interface RunVisualProofVerificationInput {
 
 export interface VisualProofVerificationReport {
   readonly proofOrigin: ProofOriginKind;
-  readonly proofClassification: 'native-app-verified' | 'approximate-structural-idml' | 'source-proof-pdf';
+  readonly proofClassification: NativeCompositionReport['proofClassification'];
+  readonly renderedProofVerified: boolean;
   readonly nativeLayoutVerified: boolean;
   readonly printReady: false;
   readonly publicationApproved: false;
@@ -105,10 +109,16 @@ export interface VisualProofVerificationReport {
   readonly pdfInfo: PdfInspectionRawResult | null;
   readonly fontCheck: ProofFontCheckSummary | null;
   readonly renderedPages: readonly NativeProofPageImage[];
+  readonly textCoverage: ReturnType<typeof summarizeProofText>;
+  readonly visualApprovalRequired: true;
   readonly preflight: NativePreflightSummary;
   readonly printPreflight: PrintVisualPreflightReport;
   readonly warnings: readonly string[];
   readonly errors: readonly string[];
+}
+
+function validPage(page: number, totalPages = 2000) {
+  return Number.isSafeInteger(page) && page >= 1 && page <= totalPages;
 }
 
 function addPageReasons(
@@ -118,7 +128,7 @@ function addPageReasons(
   totalPages: number,
 ): void {
   for (const page of pages ?? []) {
-    if (!Number.isInteger(page) || page < 1 || page > totalPages) continue;
+    if (!validPage(page, totalPages)) continue;
     const set = map.get(page) ?? new Set<InspectionPageReason>();
     set.add(reason);
     map.set(page, set);
@@ -130,13 +140,14 @@ export function selectVisualProofInspectionPages(
   articleSpans: readonly ArticlePageSpan[],
   signals: PageSuspectSignals = {},
 ): SelectedVisualProofPage[] {
-  if (totalPages < 1) return [];
+  if (!validPage(totalPages)) return [];
   const selected = new Map<number, Set<InspectionPageReason>>();
   addPageReasons(selected, [1], 'opening', totalPages);
 
   for (const span of articleSpans) {
+    if (!validPage(span.startPage, totalPages) || !Number.isSafeInteger(span.endPage)) continue;
     addPageReasons(selected, [span.startPage], 'opening', totalPages);
-    for (let page = span.startPage + 1; page <= span.endPage; page += 1) {
+    for (let page = span.startPage + 1; page <= Math.min(span.endPage, totalPages); page += 1) {
       addPageReasons(selected, [page], 'continuation', totalPages);
     }
   }
@@ -153,6 +164,8 @@ export function selectVisualProofInspectionPages(
     .map(([pageNumber, reasons]) => ({ pageNumber, reasons: [...reasons] }));
 }
 
+// Legacy taxonomy for the requested proof kind only. A request is not a host
+// attestation. The report below classifies the actual measurements separately.
 export function classifyProofOrigin(
   proofOrigin: ProofOriginKind,
 ): { proofClassification: VisualProofVerificationReport['proofClassification']; nativeLayoutVerified: boolean } {
@@ -175,8 +188,8 @@ async function runPdfInspection(
   const inspect = tooling?.inspectPdf ?? ((target) => inspectExportedPdfFile(target));
   try {
     return { pdfInfo: await inspect(pdfPath) };
-  } catch (error) {
-    return { pdfInfo: null, warning: `pdfinfo unavailable or failed: ${(error as Error).message}` };
+  } catch {
+    return { pdfInfo: null, warning: 'PDF inspection unavailable or failed.' };
   }
 }
 
@@ -204,13 +217,18 @@ async function runFontInspection(
       method: 'pdffonts',
     };
     return { fontCheck };
-  } catch (error) {
-    return { fontCheck: null, warning: `pdffonts unavailable or failed: ${(error as Error).message}` };
+  } catch {
+    return { fontCheck: null, warning: 'PDF font inspection unavailable or failed.' };
   }
 }
 
-function toNativeProofPageImage(page: RenderedProofPageArtifact): NativeProofPageImage {
-  return page.metadata;
+function toNativeProofPageImage(page: RenderedProofPageArtifact, index: number): NativeProofPageImage {
+  const image = NativeProofPageImageSchema.parse(page.metadata);
+  if (image.pageNumber !== index + 1) throw new Error('PROOF_PAGE_NUMBER_MISMATCH');
+  if (!page.bytes.length || image.pngSha256 !== sha256Hex(page.bytes)) {
+    throw new Error('PROOF_PAGE_IDENTITY_MISMATCH');
+  }
+  return image;
 }
 
 async function runPngRendering(
@@ -224,9 +242,10 @@ async function runPngRendering(
       ...(input.pageLabels ? { pageLabels: input.pageLabels } : {}),
       maxPages: input.totalPages,
     });
+    if (pages.length > input.totalPages) throw new Error('EXCESS_PROOF_PAGES');
     return { renderedPages: pages.map(toNativeProofPageImage) };
-  } catch (error) {
-    return { renderedPages: [], warning: `pdftoppm unavailable or failed: ${(error as Error).message}` };
+  } catch {
+    return { renderedPages: [], warning: 'Proof page rendering or page identity verification failed.' };
   }
 }
 
@@ -240,122 +259,104 @@ function resolvePreflightMetrics(input: RunVisualProofVerificationInput) {
   };
 }
 
-function collectProofErrors(params: {
-  input: RunVisualProofVerificationInput;
-  pdfInfo: PdfInspectionRawResult | null;
-  fontCheck: ProofFontCheckSummary | null;
-  renderedPages: readonly NativeProofPageImage[];
-  warnings: string[];
-}): string[] {
-  const { input, pdfInfo, fontCheck, renderedPages, warnings } = params;
+type Inspection = Pick<VisualProofVerificationReport, 'pdfInfo' | 'fontCheck' | 'renderedPages'>;
+
+function requiresRendering(input: RunVisualProofVerificationInput) {
+  return input.proofOrigin === 'rendered-png-proof' || input.proofOrigin === 'print-preflight';
+}
+
+function checkFonts(fontCheck: ProofFontCheckSummary | null, warnings: string[], errors: string[]) {
+  if (!fontCheck?.ok || fontCheck.method !== 'pdffonts') warnings.push('PDF font embedding needs review.');
+  if (fontCheck?.unembeddedCount) errors.push(`Unembedded PDF fonts detected (${fontCheck.unembeddedCount}).`);
+  if (fontCheck?.missingExpectedFont) errors.push('Expected PostScript font missing from PDF.');
+}
+
+function pageErrors(input: RunVisualProofVerificationInput, inspection: Inspection, unassessed: number) {
+  const { pdfInfo, renderedPages } = inspection;
   const errors: string[] = [];
-  const isNonNative = input.proofOrigin === 'approximate-structural-idml' ||
-    input.proofOrigin === 'structural-preview' ||
-    input.proofOrigin === 'source-proof-pdf';
-  if (isNonNative) warnings.push(`Proof origin "${input.proofOrigin}" is NOT a native rendered page proof.`);
-  if (pdfInfo && pdfInfo.pageCount !== input.totalPages) {
+  if (!pdfInfo) errors.push('PDF page count is unassessed.');
+  else if (pdfInfo.pageCount !== input.totalPages) {
     errors.push(`PDF page count ${pdfInfo.pageCount} does not match expected ${input.totalPages}.`);
-  }
-  if (fontCheck && fontCheck.unembeddedCount > 0) {
-    errors.push(`Unembedded PDF fonts detected (${fontCheck.unembeddedCount}).`);
-  }
-  if (fontCheck?.missingExpectedFont) {
-    errors.push(`Expected PostScript font "${input.expectedPostScriptFont}" missing from PDF.`);
-  }
-  const requiresPng = input.proofOrigin === 'rendered-png-proof' || input.proofOrigin === 'print-preflight';
-  if (requiresPng && renderedPages.length === 0) {
-    errors.push('Rendered PNG proof requested, but pdftoppm produced no page images.');
+  } else if (unassessed) errors.push('PDF text extraction does not cover all expected pages.');
+  if (requiresRendering(input) && renderedPages.length !== input.totalPages) {
+    errors.push(`Verified PNG page count ${renderedPages.length} does not match expected ${input.totalPages}.`);
   }
   return errors;
 }
 
-function buildPreflightDiagnostics(params: {
-  input: RunVisualProofVerificationInput;
-  pdfInfo: PdfInspectionRawResult | null;
-  fontCheck: ProofFontCheckSummary | null;
-  renderedPages: readonly NativeProofPageImage[];
-  warnings: string[];
-}): { preflight: NativePreflightSummary; errors: string[] } {
-  const { input, fontCheck, warnings } = params;
+function buildPreflightDiagnostics(input: RunVisualProofVerificationInput, inspection: Inspection, warnings: string[]) {
+  const textCoverage = summarizeProofText(inspection.pdfInfo, input.totalPages);
+  const errors = pageErrors(input, inspection, textCoverage.unassessed);
+  const { fontCheck } = inspection;
+  checkFonts(fontCheck, warnings, errors);
+  if (!input.preflightMetrics) warnings.push('Native preflight metrics were not supplied.');
+  if (!requiresRendering(input)) warnings.push('No rendered native page proof was requested.');
   const metrics = resolvePreflightMetrics(input);
-  const errors = collectProofErrors(params);
   const missingFonts = Math.max(metrics.missingFonts, fontCheck?.unembeddedCount ?? 0);
-  const noDefects =
-    errors.length === 0 &&
-    metrics.oversetStories === 0 &&
-    missingFonts === 0 &&
-    metrics.brokenLinks === 0;
+  const checks = { ...metrics, missingFonts };
+  const passed = errors.length === 0 && warnings.length === 0 && Object.values(checks).every(value => value === 0);
+  return { preflight: { ...checks, passed, warnings, errors }, textCoverage, errors };
+}
 
-  return {
-    preflight: {
-      passed: noDefects && metrics.lowResolutionImages === 0 && metrics.emptyFrames === 0,
-      oversetStories: metrics.oversetStories,
-      missingFonts,
-      brokenLinks: metrics.brokenLinks,
-      lowResolutionImages: metrics.lowResolutionImages,
-      emptyFrames: metrics.emptyFrames,
-      warnings,
-      errors,
-    },
-    errors,
-  };
+async function inspectStablePdf(input: RunVisualProofVerificationInput, warnings: string[]): Promise<Inspection> {
+  const readPdf = () => readBounded({ path: input.pdfPath, limit: 256 * 1024 * 1024 }).catch(() => Buffer.alloc(0));
+  const pdfBytes = await readPdf();
+  const unavailable = { pdfInfo: null, renderedPages: [], fontCheck: null };
+  if (!pdfBytes.length) {
+    warnings.push('Proof PDF unavailable.');
+    return unavailable;
+  }
+  const pdf = await runPdfInspection(input.pdfPath, input.tooling);
+  const fonts = await runFontInspection(pdfBytes, input.expectedPostScriptFont, input.tooling);
+  const png = requiresRendering(input) ? await runPngRendering(input) : { renderedPages: [], warning: undefined };
+  for (const warning of [pdf.warning, fonts.warning, png.warning]) if (warning) warnings.push(warning);
+  if (!pdfBytes.equals(await readPdf())) {
+    warnings.push('Proof PDF changed during verification.');
+    return unavailable;
+  }
+  return { pdfInfo: pdf.pdfInfo, renderedPages: png.renderedPages, fontCheck: fonts.fontCheck };
+}
+
+function measuredClassification(input: RunVisualProofVerificationInput, inspection: Inspection) {
+  const requested = classifyProofOrigin(input.proofOrigin).proofClassification;
+  if (requested !== 'native-app-verified') {
+    return { proofClassification: requested, renderedProofVerified: false };
+  }
+  // Poppler can verify a PDF render. Adobe provenance is established separately
+  // by the native stage ledger, which this standalone verifier does not receive.
+  const { pdfInfo, renderedPages } = inspection;
+  const renderedProofVerified = !input.tooling && pdfInfo?.pageCount === input.totalPages &&
+    hasAuthenticatedPopplerBrand(pdfInfo) && renderedPages.length === input.totalPages;
+  return { proofClassification: renderedProofVerified ? 'rendered-unverified-origin' : 'unverified-origin',
+    renderedProofVerified } as const;
 }
 
 export async function runVisualProofVerification(
   input: RunVisualProofVerificationInput,
 ): Promise<VisualProofVerificationReport> {
+  if (!validPage(input.totalPages)) throw new Error('INVALID_VISUAL_PROOF_PAGE_COUNT');
   const warnings: string[] = [];
   const selectedPages = selectVisualProofInspectionPages(input.totalPages, input.articleSpans, input.suspectSignals);
-  const classification = classifyProofOrigin(input.proofOrigin);
-
-  const pdfResult = await runPdfInspection(input.pdfPath, input.tooling);
-  if (pdfResult.warning) warnings.push(pdfResult.warning);
-
-  const pdfBytes = await readFile(input.pdfPath).catch(() => Buffer.alloc(0));
-  const fontResult = pdfBytes.length > 0
-    ? await runFontInspection(pdfBytes, input.expectedPostScriptFont, input.tooling)
-    : { fontCheck: null, warning: 'PDF bytes unavailable for font inspection.' };
-  if (fontResult.warning) warnings.push(fontResult.warning);
-
-  const requiresPngRender = input.proofOrigin === 'rendered-png-proof' || input.proofOrigin === 'print-preflight';
-  const pngResult: { renderedPages: NativeProofPageImage[]; warning?: string } = requiresPngRender
-    ? await runPngRendering(input)
-    : { renderedPages: [] };
-  if (pngResult.warning) warnings.push(pngResult.warning);
-
-  const { preflight, errors } = buildPreflightDiagnostics({
-    input,
-    pdfInfo: pdfResult.pdfInfo,
-    fontCheck: fontResult.fontCheck,
-    renderedPages: pngResult.renderedPages,
-    warnings,
-  });
-  const fontOkForPrint = input.proofOrigin !== 'print-preflight' || fontResult.fontCheck?.ok === true;
-  const nativeLayoutVerified =
-    classification.nativeLayoutVerified &&
-    errors.length === 0 &&
-    pdfResult.pdfInfo !== null &&
-    pngResult.renderedPages.length > 0 &&
-    fontOkForPrint;
-
+  const inspection = await inspectStablePdf(input, warnings);
+  const { preflight, textCoverage, errors } = buildPreflightDiagnostics(input, inspection, warnings);
   const printPreflight = evaluatePrintVisualPreflight(
     input.preflightSignals ?? {
       assertedPrintReady: false,
-      nativePdfBinaryAvailable: nativeLayoutVerified,
-      nativeFontBinariesAvailable: Boolean(fontResult.fontCheck?.method === 'pdffonts'),
+      nativePdfBinaryAvailable: false,
+      nativeFontBinariesAvailable: false,
     },
   );
 
   return {
     proofOrigin: input.proofOrigin,
-    proofClassification: classification.proofClassification,
-    nativeLayoutVerified,
+    ...measuredClassification(input, inspection),
+    nativeLayoutVerified: false,
     printReady: false,
     publicationApproved: false,
     selectedPages,
-    pdfInfo: pdfResult.pdfInfo,
-    fontCheck: fontResult.fontCheck,
-    renderedPages: pngResult.renderedPages,
+    ...inspection,
+    textCoverage,
+    visualApprovalRequired: true,
     preflight,
     printPreflight,
     warnings,

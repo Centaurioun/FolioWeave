@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,7 +12,6 @@ import {
 import {
   EditOperation,
   IdmlInspectionReport,
-  SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
   IssueCompositionRecord,
@@ -23,16 +22,16 @@ import { EditableIssueComposerPanel } from './EditableIssueComposerPanel.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
+import { buildWorkspaceTestEditOperation, isSafeWorkspaceStory, resolveWorkspaceBinding } from './workspace-article-binding.ts';
 import { StoryFlowReviewPanel } from './StoryFlowReviewPanel.tsx';
 import { StructuralSpreadCanvas } from './StructuralSpreadCanvas.tsx';
 
 export { StructuralSpreadCanvas };
 
+export { buildWorkspaceTestEditOperation };
+
 export function resolveSupportedWorkspaceArticleId(articleId: string | undefined, fileId: string, storyId: string | undefined, plan: VersionedIssuePlan | null | undefined, report: IdmlInspectionReport | undefined): string | undefined {
-  if (!articleId || !storyId || !plan || !report || report.fileId !== fileId) return undefined;
-  const planned = plan.articles.find((item) => item.articleId === articleId && item.targetIssueFileId === fileId && item.targetStoryId === storyId);
-  const story = report.stories.find((item) => item.storyId === storyId);
-  return planned && story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? articleId : undefined;
+  return resolveWorkspaceBinding({ articleId, fileId, storyId, plan, report })?.articleId;
 }
 
 type CompletedIssueCompositionRecord = IssueCompositionRecord & {
@@ -118,7 +117,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const [selectedCompositionId, setSelectedCompositionId] = useState('');
 
   // Semantic EditOperation tester state
-  const [bindingConfirmedCheckbox, setBindingConfirmedCheckbox] = useState(true);
+  const validationEpoch = useRef(0);
+  const [includePlanConfirmation, setIncludePlanConfirmation] = useState(true);
   const [validationResult, setValidationResult] = useState<{
     valid: boolean;
     text: string;
@@ -174,10 +174,14 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   }, [projectId, resolvedIdmlFileId]);
 
   useEffect(() => {
-    if (!workspaceSelection) return;
-    const targetFile = idmlFiles.find((file) => file.fileId === workspaceSelection.fileId);
+    if (workspaceSelection === undefined) return;
+    const targetFile = idmlFiles.find((file) => file.fileId === workspaceSelection?.fileId);
     const report = targetFile ? idmlReports[targetFile.fileId] : undefined;
-    if (!report) return;
+    if (!workspaceSelection || !report || report.fileId !== workspaceSelection.fileId) {
+      setSelectedFrameId(null);
+      setSelectedStoryId(null);
+      return;
+    }
     if (report.fileId !== selectedIdmlFileId) {
       onSelectIdmlFile?.(report.fileId);
     }
@@ -222,52 +226,57 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
   const contextStory = selectedStoryId
     ? activeReport?.stories.find((story) => story.storyId === selectedStoryId)
     : contextFrame?.parentStoryId ? activeReport?.stories.find((story) => story.storyId === contextFrame.parentStoryId) : undefined;
-  const supportedArticleId = resolveSupportedWorkspaceArticleId(workspaceSelection?.articleId, activeReport?.fileId ?? '', contextStory?.storyId, plan, activeReport);
-  const currentStorySafe = currentStory?.isActive === true && currentStory.storyContext === 'document-active' && currentStory.editSafety === 'safe-editable';
+  const workspacePlan = plan?.projectId === projectId ? plan : undefined;
+  const explicitArticleId = workspaceSelection?.fileId === resolvedIdmlFileId && workspaceSelection.storyId === contextStory?.storyId
+    ? workspaceSelection.articleId : undefined;
+  const binding = resolveWorkspaceBinding({
+    articleId: explicitArticleId, fileId: resolvedIdmlFileId, storyId: contextStory?.storyId, frameId: selectedFrameId, plan: workspacePlan, report: activeReport,
+  });
+  const supportedArticle = articles.find((article) => article.articleId === binding?.articleId);
+  const planConfirmed = Boolean(supportedArticle && binding?.bindingStatus === 'confirmed');
+  const currentStorySafe = isSafeWorkspaceStory(activeReport, currentStory?.storyId, selectedFrameId);
+
+  // Automatic matches must not turn into explicit choices when a later plan adds another candidate.
+  const retainExplicitChoice = (storyId?: string) =>
+    storyId === contextStory?.storyId && explicitArticleId === supportedArticle?.articleId ? explicitArticleId : undefined;
+
+  useLayoutEffect(() => {
+    validationEpoch.current += 1;
+    setValidationResult(null);
+    setIncludePlanConfirmation(true);
+  }, [projectId, resolvedIdmlFileId, activeReport?.sha256, activeReport?.documentFingerprint,
+    workspacePlan?.planId, workspacePlan?.version, activeSpread?.spreadId, selectedFrameId, currentStory?.storyId,
+    contextStory?.storyId, currentStorySafe, supportedArticle?.articleId, supportedArticle?.sourceSha256, planConfirmed]);
 
   const handleSelectFrame = (frameId: string, storyId?: string | null) => {
     setSelectedFrameId(frameId);
-    const story = storyId ? activeReport?.stories.find((item) => item.storyId === storyId) : undefined;
-    const safeStoryId = story?.isActive && story.storyContext === 'document-active' && story.editSafety === 'safe-editable' ? story.storyId : undefined;
+    const safeStoryId = storyId && isSafeWorkspaceStory(activeReport, storyId, frameId) ? storyId : undefined;
     setSelectedStoryId(safeStoryId ?? null);
     setValidationResult(null);
     if (activeReport) {
-      const articleId = resolveSupportedWorkspaceArticleId(workspaceSelection?.articleId, activeReport.fileId, safeStoryId, plan, activeReport);
+      const articleId = retainExplicitChoice(safeStoryId);
       onWorkspaceSelectionChange?.({ fileId: activeReport.fileId, ...(activeSpread ? { spreadId: activeSpread.spreadId } : {}), frameId, ...(safeStoryId ? { storyId: safeStoryId } : {}), ...(articleId ? { articleId } : {}) });
     }
   };
 
   const handleTestOperation = async (targetStoryId: string) => {
     if (!activeReport) return;
-    const operationEpoch = workspaceContextEpochRef.current;
-    const preservedFrame = activeReport.textFrames.find((frame) => frame.parentStoryId === targetStoryId);
-    const op: EditOperation = {
-      schemaVersion: SCHEMA_VERSION,
-      operationId: `op-test-${targetStoryId}`,
-      documentFingerprint: activeReport.documentFingerprint,
-      operation: 'replace_story_content',
-      target: {
-        storyId: targetStoryId,
-        frameId: selectedFrameId ?? undefined,
-      },
-      sourceArticleId: articles[0]?.articleId,
-      bindingState: bindingConfirmedCheckbox ? 'confirmed' : 'inferred',
-      preconditions: [
-        {
-          field: 'document.sha256',
-          operator: 'unchanged-hash',
-          value: activeReport.sha256,
-        },
-      ],
-      preserve: preservedFrame ? [`frame:${preservedFrame.frameId}.parentStoryId`] : [],
-      requiresApproval: true,
-    };
+    const operationEpoch = ++validationEpoch.current;
+    setValidationResult(null);
+    const op = buildWorkspaceTestEditOperation({
+      report: activeReport,
+      targetStoryId,
+      selectedFrameId,
+      bindingConfirmed: planConfirmed && includePlanConfirmation,
+      workspaceArticleId: supportedArticle?.articleId,
+      plan: supportedArticle && targetStoryId === contextStory?.storyId ? workspacePlan : undefined,
+    });
 
     const res = await onValidateOperation({
       fileId: activeReport.fileId,
       operation: op,
     });
-    if (operationEpoch !== workspaceContextEpochRef.current) return;
+    if (operationEpoch !== validationEpoch.current) return;
 
     setValidationResult({
       valid: res.valid,
@@ -372,9 +381,9 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
         frameId={selectedFrameId ?? undefined}
         storyId={contextStory?.storyId}
         storyContext={contextStory?.storyContext}
-        storyEditSafety={contextStory?.editSafety}
-        articleId={supportedArticleId}
-        articleTitle={articles.find((article) => article.articleId === supportedArticleId)?.title}
+        storyEditSafety={currentStorySafe ? contextStory?.editSafety : 'unsupported-read-only'}
+        articleId={supportedArticle?.articleId}
+        articleTitle={supportedArticle?.title}
       />
 
       {/* THREE-COLUMN WORKSPACE (Spec Section 8) */}
@@ -461,7 +470,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                           setSelectedStoryId(st.storyId);
                           setSelectedFrameId(null);
                           setValidationResult(null);
-                          const articleId = resolveSupportedWorkspaceArticleId(workspaceSelection?.articleId, activeReport.fileId, st.storyId, plan, activeReport);
+                          const articleId = retainExplicitChoice(st.storyId);
                           onWorkspaceSelectionChange?.({ fileId: activeReport.fileId, ...(st.referencedOnSpreadIds[0] ? { spreadId: st.referencedOnSpreadIds[0] } : {}), storyId: st.storyId, ...(articleId ? { articleId } : {}) });
                         }}
                         className={`w-full text-left p-2.5 rounded border text-xs transition-colors ${
@@ -637,8 +646,8 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
               {contextStory && (
                 <StoryFlowReviewPanel
                   projectId={projectId}
-                  plan={plan}
-                  article={articles.find((article) => article.articleId === (workspaceSelection?.articleId ?? supportedArticleId))}
+                  plan={workspacePlan}
+                  article={supportedArticle}
                   sourceFile={idmlFiles.find((file) => file.fileId === activeReport?.fileId)}
                   report={activeReport}
                   storyId={contextStory.storyId}
@@ -656,14 +665,20 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                 </p>
 
                 <div className="space-y-1.5">
+                  <p>{!supportedArticle ? 'Geçerli bir makale eşleşmesi yok.' : planConfirmed
+                    ? 'Sayı planında makale bağlantısı onaylı.' : 'Makale eşleşti. Plan bağlantısı henüz onaylanmadı.'}</p>
                   <label className="flex items-center gap-2 text-[#1C1917] cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={bindingConfirmedCheckbox}
-                      disabled={!currentStorySafe}
-                      onChange={(e) => setBindingConfirmedCheckbox(e.target.checked)}
+                      checked={planConfirmed && includePlanConfirmation}
+                      disabled={!planConfirmed}
+                      onChange={(e) => {
+                        validationEpoch.current += 1;
+                        setValidationResult(null);
+                        setIncludePlanConfirmation(e.target.checked);
+                      }}
                     />
-                    <span>Bağlantı durumu onaylandı (bindingState: &quot;confirmed&quot;)</span>
+                    <span>Bağlantı durumu onaylandıysa plan onayını ön kontrolde kullan</span>
                   </label>
                 </div>
 
@@ -677,7 +692,7 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     Seçili Öyküyü ({currentStory.storyId}) Doğrula
                   </button>
 
-                  {activeReport?.stories.some((s) => s.storyId === 'uc29') &&
+                  {activeReport?.stories.some((s) => s.storyId === 'uc29' && s.storyContext === 'orphan') &&
                     currentStory.storyId !== 'uc29' && (
                       <button
                         type="button"
