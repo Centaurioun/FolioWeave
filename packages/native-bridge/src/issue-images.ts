@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
-import { mkdir, realpath, open, lstat } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -8,6 +8,11 @@ import {
   SUPPORTED_NON_FONT_LINK_EXTENSIONS,
 } from '../../contracts/src/r14/native-composition-delivery.ts';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from './appleevent-runner.ts';
+import {
+  AtomicStageError,
+  ensurePrivateStagingDirectory,
+  stageImmutableFile,
+} from './atomic-stage-file.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const ImageInstruction = z.object({
@@ -55,26 +60,37 @@ function validatedInstructions(images: NativeImages, purpose: 'stage' | 'dispatc
   return items;
 }
 
+async function ensureImageStagingDir(runDir: string): Promise<string> {
+  try {
+    return await ensurePrivateStagingDirectory(join(runDir, 'Links'));
+  } catch (error) {
+    if (error instanceof AtomicStageError && error.code === 'UNSAFE_STAGING_DIRECTORY') {
+      throw new Error('UNSAFE_IMAGE_DIRECTORY');
+    }
+    throw error;
+  }
+}
+
+async function stageImageFile(targetPath: string, bytes: Buffer | undefined, sha256: string): Promise<void> {
+  if (!bytes) throw new Error('IMAGE_BYTES_CHANGED');
+  try {
+    await stageImmutableFile({ targetPath, bytes, expectedSha256: sha256, alignTwoSecondMtime: true });
+  } catch (error) {
+    if (error instanceof AtomicStageError && error.code === 'STAGED_FILE_MISMATCH') {
+      throw new Error('IMAGE_BYTES_CHANGED');
+    }
+    throw error;
+  }
+}
+
 export async function stageImages(runDir: string, images: NativeImages) {
   const items = validatedInstructions(images, 'stage');
-  const dir = join(runDir, 'Links');
-  await mkdir(dir, { mode: 0o700 });
-  if (await realpath(dir) !== dir) throw new Error('UNSAFE_IMAGE_DIRECTORY');
+  const dir = await ensureImageStagingDir(runDir);
   const written = new Set<string>();
   for (const row of items) {
     const name = imageName(row);
     if (written.has(name)) continue;
-    const bytes = images.assets.get(row.sha256);
-    if (!bytes || createHash('sha256').update(bytes).digest('hex') !== row.sha256) throw new Error('IMAGE_BYTES_CHANGED');
-    const target = await open(join(dir, name), 'wx', 0o400);
-    try {
-      await target.writeFile(bytes);
-      // ZIP timestamps have two-second precision. Align the new copy before InDesign sees it.
-      const time = new Date(Math.floor(Date.now() / 2000) * 2000);
-      await target.utimes(time, time);
-    } finally {
-      await target.close();
-    }
+    await stageImageFile(join(dir, name), images.assets.get(row.sha256), row.sha256);
     written.add(name);
   }
 }

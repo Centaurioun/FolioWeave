@@ -198,7 +198,7 @@ test('restore verifies an independent inventory before dates and refuses changed
   await assert.rejects(restoreDelivery(data.subarray(0,-1),[row]));
 });
 
-test('approved staging uses a fresh ZIP-compatible copy and refuses replay',async t=>{
+test('approved staging uses a fresh ZIP-compatible copy and stays idempotent on verified replay',async t=>{
   const {stageImages,imageName,ImageInstruction}=await import('../packages/native-bridge/src/issue-images.ts');
   const root=await temp();
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -207,8 +207,10 @@ test('approved staging uses a fresh ZIP-compatible copy and refuses replay',asyn
   await stageImages(root,images);
   const {stat}=await import('node:fs/promises');
   const file=join(root,'Links',imageName(row));
-  assert.equal((await stat(file)).mtimeMs%2000,0);
-  await assert.rejects(stageImages(root,images),/EEXIST/);
+  const firstStat=await stat(file);
+  assert.equal(firstStat.mtimeMs%2000,0);
+  await stageImages(root,images);
+  assert.equal((await stat(file)).ino,firstStat.ino);
 });
 
 test('host measurements distinguish external NORMAL links and mixed font use without returning paths',async()=>{

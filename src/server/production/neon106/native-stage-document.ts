@@ -1,7 +1,5 @@
 import { stampNativeStoryAnchors } from '../../../../packages/idml-core/src/composer/native-story-anchors.ts';
 import { createHash } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
-import { open } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -11,6 +9,7 @@ import {
   type UploadedFileRecord,
 } from '../../../../packages/contracts/src/index.ts';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from '../../../../packages/native-bridge/src/appleevent-runner.ts';
+import { AtomicStageError, stageImmutableFile } from '../../../../packages/native-bridge/src/atomic-stage-file.ts';
 import { inspectComposedNativeDocument } from '../../../../packages/native-bridge/src/r12/document-lineage-observation.ts';
 import type { NativeComposedInspectionReport } from '../../../../packages/native-bridge/src/r12/native-verification-contracts.ts';
 import { applySelectiveStoryRevision } from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
@@ -43,6 +42,17 @@ function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+async function stageDerivativeIdmlFile(destPath: string, bytes: Buffer, expectedSha256: string) {
+  try {
+    return await stageImmutableFile({ targetPath: destPath, bytes, expectedSha256 });
+  } catch (error) {
+    if (error instanceof AtomicStageError && error.code === 'STAGED_FILE_MISMATCH') {
+      throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
+    }
+    throw error;
+  }
+}
+
 async function ensureMaterializedDerivativeIdml(
   bytes: Buffer,
   runDir: string,
@@ -56,29 +66,7 @@ async function ensureMaterializedDerivativeIdml(
   const anchored = await stampNativeStoryAnchors(bytes, storyIds, imageAnchors);
   const workingSha256 = sha256Hex(anchored.bytes);
   const destPath = path.join(runDir, `composed-${workingSha256.slice(0, 12)}.idml`);
-  try {
-    const handle = await open(
-      destPath,
-      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-      0o400,
-    );
-    try {
-      await handle.writeFile(anchored.bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const existingStat = await verifyAndHashRegularFile(destPath);
-    if (existingStat.sha256 !== workingSha256) {
-      throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
-    }
-  }
-  const verified = await verifyAndHashRegularFile(destPath);
-  if (verified.sha256 !== workingSha256) {
-    throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
-  }
+  const verified = await stageDerivativeIdmlFile(destPath, anchored.bytes, workingSha256);
   return { filePath: verified.canonicalPath, storyAnchors: anchored.anchors };
 }
 

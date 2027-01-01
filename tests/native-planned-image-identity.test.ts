@@ -268,5 +268,5 @@ test('only identical legacy staging rows deduplicate, conflicting rows and dupli
   const runner: AppleEventScriptRunner = async () => assert.fail('duplicate dispatch reached host');
   await assert.rejects(placeOrInspectImages(runner, dir, {nativeDocumentId: 42, filePath: null}, duplicates, 'place'),
     /IMAGE_SELECTION_CHANGED/);
-  await assert.rejects(stageImages(dir, duplicates), /EEXIST/);
+  await stageImages(dir, duplicates);
 });
