@@ -27,6 +27,14 @@ export function normalizeNativeStoryContentsToParagraphs(nativeStoryContents: st
     .map((p) => p.replace(/\r\n?|\n/g, '\u2028'));
 }
 
+function normalizeForExpectedParagraphs(contents: string, expected: readonly string[]): string[] {
+  const actual = contents.split('\r').map(paragraph => paragraph.replace(/\n/g, '\u2028'));
+  // InDesign may emit one terminal delimiter. An authored final blank is
+  // also a delimiter, so only discard one when the paragraph count is larger.
+  if (actual.length === expected.length + 1 && actual[actual.length - 1] === '') actual.pop();
+  return actual;
+}
+
 export interface NativeStoryTextFidelityResult {
   readonly ok: true;
   readonly paragraphCount: number;
@@ -47,7 +55,7 @@ export function verifyNativeStoryTextFidelity(input: {
   }
 
   const expectedParagraphs = normalizeStoryTextParagraphs(input.expectedBlocks);
-  const nativeParagraphs = normalizeNativeStoryContentsToParagraphs(input.nativeStoryContents);
+  const nativeParagraphs = normalizeForExpectedParagraphs(input.nativeStoryContents, expectedParagraphs);
 
   if (nativeParagraphs.length !== expectedParagraphs.length) {
     throw new DocxPlacementError(
@@ -113,7 +121,7 @@ export interface IdmlToNativeIdentityMapping {
   readonly boundsVerified: true;
 }
 
-function buildIdmlPageIndexAndOriginLookup(idmlReport: IdmlInspectionReport): {
+export function buildIdmlPageIndexAndOriginLookup(idmlReport: IdmlInspectionReport): {
   readonly pageIndexById: Map<string, number>;
   readonly pageOriginById: Map<string, { readonly top: number; readonly left: number }>;
 } {
@@ -121,31 +129,15 @@ function buildIdmlPageIndexAndOriginLookup(idmlReport: IdmlInspectionReport): {
   const docPages = docSpreads.flatMap((s) => s.pages);
 
   const pageOriginById = new Map<string, { readonly top: number; readonly left: number }>();
-  for (const page of docPages) {
+  const pageIndexById = new Map<string, number>();
+  for (let idx = 0; idx < docPages.length; idx += 1) {
+    const page = docPages[idx]!;
     const origin = page.worldBounds ?? page.geometricBounds;
     pageOriginById.set(page.pageId, {
       top: origin ? origin.top : 0,
       left: origin ? origin.left : 0,
     });
-  }
-
-  // idmlReport.spreads follows ZIP archive order (alphabetical by entry path),
-  // whereas InDesign doc.pages follows designmap.xml page order. When document
-  // pages carry unique positive integer page names ("1", "2", "3", ...),
-  // ordering by numeric page label aligns IDML pageIndex with native doc.pages.
-  const pageNumbers = docPages.map((p) => (/^[1-9]\d*$/.test(p.name) ? Number(p.name) : NaN));
-  const allUniquePositiveIntegers =
-    docPages.length > 0 &&
-    pageNumbers.every((n) => Number.isSafeInteger(n) && n >= 1) &&
-    new Set(pageNumbers).size === pageNumbers.length;
-
-  const orderedPages = allUniquePositiveIntegers
-    ? [...docPages].sort((a, b) => Number(a.name) - Number(b.name))
-    : docPages;
-
-  const pageIndexById = new Map<string, number>();
-  for (let idx = 0; idx < orderedPages.length; idx += 1) {
-    pageIndexById.set(orderedPages[idx]!.pageId, idx);
+    pageIndexById.set(page.pageId, idx);
   }
 
   return { pageIndexById, pageOriginById };
@@ -241,7 +233,8 @@ function findUniqueMatchingNativeStory(
   expectedFrameCount: number,
   expectedBlocks: readonly { readonly text: string }[],
 ): NativeComposedStory {
-  const expectedCanonicalText = normalizeStoryTextParagraphs(expectedBlocks).join('\r');
+  const expectedParagraphs = normalizeStoryTextParagraphs(expectedBlocks);
+  const expectedCanonicalText = expectedParagraphs.join('\r');
 
   // Deterministic native story match: active story + matching frame count + exact normalized text
   const matchingNativeStories = nativeReport.stories.filter((story) => {
@@ -250,7 +243,7 @@ function findUniqueMatchingNativeStory(
       story.containerFrameIds.length === expectedFrameCount ||
       story.frameIds.length === expectedFrameCount;
     if (!countMatches || story.contents === null) return false;
-    const nativeCanonical = normalizeNativeStoryContentsToParagraphs(story.contents).join('\r');
+    const nativeCanonical = normalizeForExpectedParagraphs(story.contents, expectedParagraphs).join('\r');
     return nativeCanonical === expectedCanonicalText;
   });
 
