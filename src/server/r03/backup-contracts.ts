@@ -226,10 +226,19 @@ export class RestorePostPublishSyncError extends Error {
   readonly target: string;
   readonly parent: string;
 
-  constructor(target: string, parent: string, cause: unknown) {
+  constructor(
+    target: string,
+    parent: string,
+    cause: unknown,
+    stage: 'parent-sync' | 'post-rename-verification' = 'parent-sync',
+  ) {
     const detail = cause instanceof Error ? cause.message : String(cause);
+    const reason =
+      stage === 'post-rename-verification'
+        ? `post-rename verification failed (${detail})`
+        : `syncing parent directory ${parent} failed (${detail})`;
     super(
-      `Restore published at ${target}, but syncing parent directory ${parent} failed (${detail}); ` +
+      `Restore published at ${target}, but ${reason}; ` +
       'the restored destination is already in place and was not rolled back',
       { cause },
     );
