@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import type { WorkspaceSnapshot } from '../lib/api.ts';
 import type { profileSummary } from '../server/publication-template.ts';
+import { useAutomaticDraft } from '../hooks/useAutomaticDraft.tsx';
 import { apiFetch } from '../lib/local-api-token.ts';
 
 type Comparison = ReturnType<typeof profileSummary>;
@@ -8,16 +9,18 @@ type Props = {
   snapshot: WorkspaceSnapshot;
   plan?: WorkspaceSnapshot['issuePlans'][number] | null;
   disabled: boolean;
+  automatic?: boolean;
+  onChanged: () => Promise<unknown>;
 };
 
 const metrics: Record<string, string> = {
   defaultColumns: 'Sütun sayısı', primaryBodyPointSizePt: 'Gövde puntosu', headingPointSizePt: 'Başlık puntosu',
 };
 
-export function PublicationTemplates({ snapshot, plan, disabled }: Props) {
+export function PublicationTemplates({ snapshot, plan, disabled, automatic, onChanged }: Props) {
   const dna = snapshot.designDna;
   const projectId = snapshot.project.projectId;
-  const files = snapshot.files.filter(f => f.kind === 'idml' && !f.isSampleData && f.status === 'parsed');
+  const files = snapshot.files.filter(f => f.kind === 'idml' && !f.isSampleData && f.projectId === projectId && f.status === 'parsed');
   const unique = Array.from(new Map(files.map(f => [f.sha256, f])).values());
   const sets = [...(dna?.referenceSets ?? [])];
   for (const era of dna?.eras ?? []) {
@@ -34,12 +37,13 @@ export function PublicationTemplates({ snapshot, plan, disabled }: Props) {
   const [busy, setBusy] = useState(false);
   const request = useRef<{ payload: string; key: string } | null>(null);
   const pending = useRef(false);
+  const draft = useAutomaticDraft(onChanged, setStatus, () => { request.current = null; });
   const selection = { projectId, planId: plan?.planId, expectedVersion: plan?.version,
     eraId, designVersion: dna?.stateVersion ?? 0 };
   const duplicate = sets.find(s => s.hashes.length === selected.length && s.hashes.every(h => selected.includes(h)));
   const active = sets.find(s => s.eraId === eraId);
   async function send(intent?: object) {
-    if (pending.current || disabled) return;
+    if (pending.current || disabled || draft.locked) return;
     pending.current = true;
     setBusy(true);
     setStatus('');
@@ -51,15 +55,18 @@ export function PublicationTemplates({ snapshot, plan, disabled }: Props) {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: intent ? JSON.stringify({ ...intent, requestKey: request.current?.key }) : payload,
       });
-      if (response.status === 401) return setStatus('Önce bu tarayıcıyı yerel uygulamayla eşleyin.');
+      if (response.status === 401) return setStatus(automatic ? 'Yerel oturumu ve uygulama bağlantısını kontrol edin.' :
+        'Önce bu tarayıcıyı yerel uygulamayla eşleyin.');
       if (!response.ok) {
         setComparison(undefined);
         return setStatus('İşlem yapılamadı. Planı ve referans dosyalarını güncelleyip yeniden deneyin.');
       }
       if (!intent) setComparison(await response.json());
+      else if (automatic) await draft.watch(response);
       else setStatus('Öneri hazır. Üst bölümden bekleyen önerileri getirip inceleyin.');
     } catch {
-      setStatus('Bağlantı kesildi. Tekrar denemeden önce bekleyen önerilere bakın.');
+      setStatus(automatic ? 'Bağlantı kesildi. Yeniden denemeden önce kayıtlı dönem ve taslakları kontrol edin.' :
+        'Bağlantı kesildi. Tekrar denemeden önce bekleyen önerilere bakın.');
     } finally {
       pending.current = false;
       setBusy(false);
@@ -68,7 +75,7 @@ export function PublicationTemplates({ snapshot, plan, disabled }: Props) {
   return <section className="mb-5 rounded-xl border bg-white p-5 space-y-3" aria-busy={busy}>
     <h2 className="font-semibold">Önceki sayılardan şablon seç</h2>
     {unique.length < 2 && <p>Karşılaştırma için arşive en az iki farklı IDML sayısı ekleyin.</p>}
-    <fieldset disabled={busy || disabled} className="space-y-3 disabled:opacity-70">
+    <fieldset disabled={busy || disabled || draft.locked} className="space-y-3 disabled:opacity-70">
       {unique.length >= 2 && <details open={!sets.length}>
         <summary className="cursor-pointer">Yeni tasarım dönemi oluştur · {selected.length}/6 sayı seçildi</summary>
         <p>İki ile altı sayı seçin. Aynı dosyanın kopyaları bir kez gösterilir.</p>
@@ -91,7 +98,7 @@ export function PublicationTemplates({ snapshot, plan, disabled }: Props) {
             onClick={() => send({ kind: 'reference_era', projectId, label: label.trim(),
               expectedStateVersion: dna?.stateVersion ?? 0,
               references: unique.filter(f => selected.includes(f.sha256)).map(f => ({ fileId: f.fileId, sourceSha256: f.sha256 })) })}>
-            Dönemi onaya gönder
+            {automatic ? 'Tasarım dönemini kaydet' : 'Dönemi onaya gönder'}
           </button>
         </>}
       </details>}
@@ -131,17 +138,18 @@ export function PublicationTemplates({ snapshot, plan, disabled }: Props) {
                 {' · '}Sayfalar <bdi>{suggestion.pages.join(', ') || 'belirsiz'}</bdi>
                 {suggestion.roleReview && ' · Yazı türünü inceleyin'}</p>;
             })}
-            <p>Onay ekranında tüm önerileri inceleyebilirsiniz.</p>
+            {!automatic && <p>Onay ekranında tüm önerileri inceleyebilirsiniz.</p>}
           </details>}
           {item.exceedsBudget && <p>Hedef sayfa sayısı aşılıyor.</p>}
           {item.conflicts > 0 && <p>{item.conflicts} mevcut eşleşme bu şablonla çakışıyor.</p>}
           {item.existingPlanId ? <p>Bu seçim için taslak zaten var.</p> : item.selectable ?
             <button type="button" className="underline" onClick={() => send({ ...selection, kind: 'profile_template',
-              layoutSha256: item.layoutSha256, expectedDigest: item.draftDigest })}>Ayrı taslak için onay iste</button> :
+              layoutSha256: item.layoutSha256, expectedDigest: item.draftDigest })}>{automatic ? 'Ayrı taslak oluştur' : 'Ayrı taslak için onay iste'}</button> :
             <p>Bu plan ve şablonla yeni taslak oluşturulamıyor.</p>}
         </article>)}
       </>}
     </fieldset>
     <p role="status">{busy ? 'İşleniyor…' : status}</p>
+    {draft.retry}
   </section>;
 }
