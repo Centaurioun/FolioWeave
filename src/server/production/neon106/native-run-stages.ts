@@ -2,6 +2,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { ProposalHash, ProposalId } from '../../../../packages/contracts/src/agent-proposals.ts';
 import {
+  NativeArticleStartSchema,
   NativeFontReconciliationEntrySchema,
   NativeFolioMismatchSchema,
   NativeProofPageImageSchema,
@@ -10,13 +11,12 @@ import {
 } from '../../../../packages/contracts/src/r14/native-composition-delivery.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from '../../writer-authority.ts';
 import { IssueError } from '../issue.ts';
+import { NATIVE_RUN_STEPS, type NativeRunStep } from './run-steps.ts';
 import {
-  NATIVE_RUN_STEPS,
   readValidatedPrivateJsonFile,
   recipeDirectory,
   RECIPE_MAX_BYTES,
   replaceFileAtomically,
-  type NativeRunStep,
   type RunSelectionData,
 } from './run-storage.ts';
 
@@ -46,6 +46,9 @@ export const NativeImageQcRecordSchema = z
 export const NativeTocStageSummarySchema = z
   .object({
     converged: z.boolean(),
+    articleStarts: z.array(NativeArticleStartSchema).max(500).optional(),
+    layoutConverged: z.boolean().optional(),
+    tocContentVerified: z.boolean().optional(),
     iterations: z.number().int().nonnegative(),
     maxIterations: z.number().int().positive(),
     tocEntriesCount: z.number().int().nonnegative(),
@@ -60,6 +63,8 @@ export const ThreeWayRevisionStageSummarySchema = z
     editedBlocks: z.number().int().nonnegative(),
     preservedRetouches: z.number().int().nonnegative(),
     conflicts: z.number().int().nonnegative(),
+    retouchedLayoutFileId: ProposalId.optional(),
+    retouchedLayoutSha256: ProposalHash.optional(),
     revisedInddSha256: ProposalHash.optional(),
     remeasuredOverset: z.boolean().default(false),
     notes: z.array(z.string().max(256)).max(64).default([]),
@@ -88,6 +93,7 @@ export const NativeStageRecordSchema = z
     digest: ProposalHash,
     executionRunId: z.string().min(1).max(160).optional(),
     jobId: z.string().min(1).max(160).optional(),
+    hostIdentity: z.string().min(1).max(256).optional(),
     documentId: z.string().min(1).max(160).optional(),
     workingDocumentPath: z.string().min(1).max(1024).optional(),
     derivativeInddPath: z.string().min(1).max(1024).optional(),
@@ -105,6 +111,8 @@ export const NativeStageRecordSchema = z
     rolledBack: z.boolean().optional(),
     oversetAfter: z.boolean().optional(),
     imageQc: NativeImageQcRecordSchema.optional(),
+    imagePlacementSha256: ProposalHash.optional(),
+    draftLinksSha256: ProposalHash.optional(),
     tocConvergence: NativeTocStageSummarySchema.optional(),
     threeWayRevision: ThreeWayRevisionStageSummarySchema.optional(),
     errorCode: z.string().max(128).optional(),
@@ -129,6 +137,71 @@ export const NativeStageLedgerSchema = z
   })
   .strict();
 export type NativeStageLedger = z.infer<typeof NativeStageLedgerSchema>;
+
+function hasRenderedPages(record: NativeStageRecord) {
+  const pages = record.proofPages;
+  return !!record.pdfProofPath && !!record.pdfProofSha256 && !!pages?.length &&
+    pages.length === record.pageCount && pages.every((page, i) => page.pageNumber === i + 1);
+}
+
+function hasReopenedDerivative(record: NativeStageRecord) {
+  return record.reopenVerified === true && !!record.derivativeInddSha256 &&
+    !!record.derivativeInddPath && record.workingDocumentPath === record.derivativeInddPath;
+}
+
+function verifiedRevisionSource(record: NativeStageRecord) {
+  const source = record.threeWayRevision;
+  return source?.applicable && source.retouchedLayoutFileId && source.retouchedLayoutSha256 &&
+    source.revisedInddSha256 === record.derivativeInddSha256;
+}
+
+// A proof made before selective edits is retained as history. Legacy revision
+// records verified the saved INDD only and carry no proof of its visible text.
+export function currentNativeProof(ledger: NativeStageLedger | null, requiresRevision: boolean) {
+  const original = ledger?.stages.native_proof_render;
+  const revision = ledger?.stages.three_way_revision;
+  if (!requiresRevision && (!revision || revision.status === 'skipped')) {
+    return original?.status === 'completed' ? original : undefined;
+  }
+  if (revision?.status !== 'completed' || !verifiedRevisionSource(revision)) return undefined;
+  if (!hasReopenedDerivative(revision) || !hasRenderedPages(revision)) return undefined;
+  if (!revision.tocConvergence?.converged || revision.oversetAfter !== false) return undefined;
+  if (revision.pdfProofPath === original?.pdfProofPath || revision.derivativeInddPath === original?.derivativeInddPath) return undefined;
+  return revision;
+}
+
+// A simulated runner exercises the same records, including reopen and PDF
+// checks. Only a completed chain dispatched to the same Adobe host can
+// establish native layout evidence. Each stage owns a separate host lock.
+function nativeAttempt(record: NativeStageRecord | undefined) {
+  return record?.status === 'completed' && !!record.documentId && !!record.jobId &&
+    /^Adobe InDesign(?: 20\d{2})?$/.test(record.hostIdentity ?? '') &&
+    z.uuidv4().safeParse(record.executionRunId).success;
+}
+
+function sameHostJob(row: NativeStageRecord, proof: NativeStageRecord) {
+  return row.jobId === proof.jobId && row.hostIdentity === proof.hostIdentity && nativeAttempt(row);
+}
+
+export function hasVerifiedNativeLayout(ledger: NativeStageLedger | null, requiresRevision: boolean) {
+  const proof = currentNativeProof(ledger, requiresRevision);
+  if (!ledger || !proof || !hasReopenedDerivative(proof) || !hasRenderedPages(proof)) return false;
+  const attempts = new Set<string>();
+  for (const step of NATIVE_RUN_STEPS) {
+    const row = ledger.stages[step];
+    if (row?.stage !== step || !sameHostJob(row, proof)) return false;
+    if (!row.executionRunId || attempts.has(row.executionRunId)) return false;
+    attempts.add(row.executionRunId);
+    if (step === proof.stage) return true;
+  }
+  return false;
+}
+
+export function currentNativeOverset(ledger: NativeStageLedger | null, requiresRevision: boolean) {
+  const record = requiresRevision ? currentNativeProof(ledger, true) : ledger?.stages.native_reflow;
+  if (record?.oversetAfter === undefined || !nativeAttempt(record)) return 'not-measured';
+  return record.oversetAfter ? 'overset-remaining' : 'measured-clear';
+}
 
 function stageLedgerFilename(runRef: string): string {
   return `${ProposalHash.parse(runRef)}.stages.json`;
