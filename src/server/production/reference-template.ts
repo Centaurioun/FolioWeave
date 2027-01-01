@@ -78,6 +78,7 @@ function replacements(rows:Row[],input:Input) {
 }
 
 export async function prepareLayout(data:Buffer,input:Input) {
+  if(input.mode==='template' && fingerprint(data)!==input.expectedSha256) throw Error('REFERENCE_CHANGED');
   const report=await inspect(data);
   const rows=inventory(report);
   const existing=report.stories.filter(isContentsPlaceholder);
@@ -85,6 +86,8 @@ export async function prepareLayout(data:Buffer,input:Input) {
     existingContents:existing.length,stories:rows.slice(input.offset,input.offset+32).map(describe)}};
   if(existing.length+Number(!!input.contents)>1) throw Error('AMBIGUOUS_CONTENTS');
   const changes=replacements(rows,input);
+  const retained=rows.filter(row=>input.retain.includes(row.id));
+  if(retained.some(row=>row.slot?.position)) throw Error('RETAINED_ARTICLE_MARKER');
   const composed=await composeIdmlStories({source:data,replacements:changes});
   const checked=await inspect(composed.buffer);
   const stories=new Map(checked.stories.map(s=>[s.storyId,s]));

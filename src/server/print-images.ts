@@ -10,6 +10,11 @@ export function printImageType(name:string) {
   const ext=extname(name).slice(1).toLowerCase();
   return formats[ext==='tiff'?'tif':ext]?.mime;
 }
+export function sourceImageType(name:string) {
+  if (/\.png$/i.test(name)) return 'image/png';
+  if (/\.jpe?g$/i.test(name)) return 'image/jpeg';
+  return printImageType(name);
+}
 export function validPrintSignature(mime:string|undefined,bytes:Buffer) {
   return Object.values(formats).some(x=>x.mime===mime && x.magic(bytes));
 }
