@@ -21,24 +21,36 @@ function origin(cell: Cell, row: number, headerRows: number, total: number) {
   return {row, column:cell.gridStart, width:cell.gridSpan, height};
 }
 
-function gridRow(cells: readonly Cell[], row: number, grid: {
+interface Grid {
   active: Map<number,Merge>; merges: Merge[]; headers: number; total: number;
-}) {
+}
+
+function registerCell(grid: Grid, cell: Cell, row: number) {
+  const column = cell.gridStart;
+  const prior = grid.active.get(column);
+  if (prior) {
+    if (continuation(cell,prior,row)) grid.active.delete(column);
+    return;
+  }
+  const span = origin(cell,row,grid.headers,grid.total);
+  if (span.height > 1) grid.active.set(column,span);
+  if (span.width > 1 || span.height > 1) grid.merges.push(span);
+}
+
+function rejectCrossingSpan(grid:Grid, start:number, end:number) {
+  for (let i = start + 1; i < end; i++) {
+    if (grid.active.has(i)) reviewRequired();
+  }
+}
+
+function gridRow(cells: readonly Cell[], row: number, grid: Grid) {
   let column = 0;
   for (const cell of cells) {
     if (cell.gridStart !== column || cell.horizontalMerge !== 'none') reviewRequired();
-    const prior = grid.active.get(column);
-    if (prior) {
-      if (continuation(cell,prior,row)) grid.active.delete(column);
-    } else {
-      const span = origin(cell,row,grid.headers,grid.total);
-      if (span.height > 1) grid.active.set(column,span);
-      if (span.width > 1 || span.height > 1) grid.merges.push(span);
-    }
+    registerCell(grid,cell,row);
     column += cell.gridSpan;
-    for (let i = cell.gridStart + 1; i < Math.min(column,201); i++) {
-      if (grid.active.has(i)) reviewRequired();
-    }
+    if (column > 200) reviewRequired();
+    rejectCrossingSpan(grid,cell.gridStart,column);
   }
   return column;
 }

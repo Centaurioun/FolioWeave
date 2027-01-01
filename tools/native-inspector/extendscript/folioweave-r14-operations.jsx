@@ -505,7 +505,7 @@
     };
   }
 
-  function recoveredPlacements(doc, root, names, repair) {
+  function placementInventory(doc, names) {
     var remaining = {}, i;
     if (!rt.isArray(names) || names.length !== doc.links.length) throw new Error("recovery-placement-count");
     for (i = 0; i < names.length; i++) {
@@ -513,19 +513,28 @@
       if (!/^Links\/fw-(fixed-)?[a-f0-9]{64}\.(png|jpg|tif|psd|ai|eps|pdf)$/.test(name)) throw new Error("recovery-placement-name");
       remaining[name] = (remaining[name] || 0) + 1;
     }
-    for (i = doc.links.length - 1; i >= 0; i--) {
-      var link = doc.links.item(i), key = "Links/" + link.name;
-      if (!remaining[key]) throw new Error("recovery-placement-unknown");
-      remaining[key]--;
-      var file = new File(root + "/" + key);
-      if (!file.exists) throw new Error("recovery-link-absent");
-      if (repair) {
-        link.relink(file);
-        link.update();
-      } else if (link.status !== LinkStatus.NORMAL || rt.localLinkFile(link).fsName !== file.fsName) {
-        throw new Error("recovery-link-unverified");
-      }
+    return remaining;
+  }
+
+  function recoverLink(link, root, remaining, repair) {
+    var key = "Links/" + link.name;
+    if (!remaining[key]) throw new Error("recovery-placement-unknown");
+    remaining[key]--;
+    var file = new File(root + "/" + key);
+    if (!file.exists) throw new Error("recovery-link-absent");
+    if (repair) {
+      link.relink(file);
+      link.update();
+      return;
     }
+    if (link.status !== LinkStatus.NORMAL || rt.localLinkFile(link).fsName !== file.fsName) {
+      throw new Error("recovery-link-unverified");
+    }
+  }
+
+  function recoveredPlacements(doc, root, names, repair) {
+    var remaining = placementInventory(doc, names), i;
+    for (i = doc.links.length - 1; i >= 0; i--) recoverLink(doc.links.item(i), root, remaining, repair);
     doc.recompose();
     for (i = 0; i < doc.stories.length; i++) {
       if (doc.stories.item(i).overflows) throw new Error("recovery-overset");
@@ -831,24 +840,29 @@
     }
   }
 
+  function registerSpanRow(grid, values, r, m) {
+    for (var c = m.column; c < m.column + m.width; c++) {
+      var key = r + ":" + c;
+      if (grid[key]) throw new Error("native-grid-overlap");
+      grid[key] = m;
+      if ((r !== m.row || c !== m.column) && values[c] !== "") throw new Error("native-grid-hidden-content");
+    }
+  }
+
+  function registerSpan(grid, block, m) {
+    if (!m || !rt.isSafeInt(m.row) || !rt.isSafeInt(m.column) || !rt.isSafeInt(m.width) || !rt.isSafeInt(m.height) ||
+          m.row < 0 || m.column < 0 || m.height < 1 || m.width < 1 || m.width + m.height < 3 ||
+          m.row + m.height > block.rows.length || m.column + m.width > block.rows[0].length ||
+          (m.row < block.headerRows && m.row + m.height > block.headerRows)) throw new Error("native-grid-invalid");
+    for (var r = m.row; r < m.row + m.height; r++) registerSpanRow(grid, block.rows[r], r, m);
+  }
+
   function tableGrid(block) {
     var grid = {};
     if (typeof block.merges === "undefined") return grid;
     if (!boundedArray(block.merges, 1, 100000)) throw new Error("native-grid-limit");
     for (var i = 0; i < block.merges.length; i++) {
-      var m = block.merges[i];
-      if (!m || !rt.isSafeInt(m.row) || !rt.isSafeInt(m.column) || !rt.isSafeInt(m.width) || !rt.isSafeInt(m.height) ||
-          m.row < 0 || m.column < 0 || m.height < 1 || m.width < 1 || m.width + m.height < 3 ||
-          m.row + m.height > block.rows.length || m.column + m.width > block.rows[0].length ||
-          (m.row < block.headerRows && m.row + m.height > block.headerRows)) throw new Error("native-grid-invalid");
-      for (var r = m.row; r < m.row + m.height; r++) {
-        for (var c = m.column; c < m.column + m.width; c++) {
-          var key = r + ":" + c;
-          if (grid[key]) throw new Error("native-grid-overlap");
-          grid[key] = m;
-          if ((r !== m.row || c !== m.column) && block.rows[r][c] !== "") throw new Error("native-grid-hidden-content");
-        }
-      }
+      registerSpan(grid, block, block.merges[i]);
     }
     return grid;
   }

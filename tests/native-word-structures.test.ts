@@ -239,3 +239,12 @@ test('static note fields retain their destination without evaluating dynamic ins
   assert.deepEqual(value?.emphasis,[{startUtf16:1,endUtf16:4,hyperlink:'https://example.org/'}]);
   await assert.rejects(note('DATE'),/REQUIRES_REVIEW/);
 });
+
+test('source note numbering cannot be silently replaced by template defaults', async () => {
+  const body = '<w:p><w:r><w:t>A</w:t><w:endnoteReference w:id="1"/></w:r></w:p>';
+  const part = '<w:endnotes xmlns:w="'+namespace+'"><w:endnote w:id="1"><w:p><w:r><w:endnoteRef/><w:t>A</w:t></w:r></w:p></w:endnote></w:endnotes>';
+  const settings = '<w:settings xmlns:w="'+namespace+'"><w:endnotePr><w:numStart w:val="9"/></w:endnotePr></w:settings>';
+  const parts = {'word/endnotes.xml':part};
+  assert.equal((await projectSource(body,parts))[0].footnotes?.[0].text,'A');
+  await assert.rejects(projectSource(body,{...parts,'word/settings.xml':settings}),/REQUIRES_REVIEW/);
+});
