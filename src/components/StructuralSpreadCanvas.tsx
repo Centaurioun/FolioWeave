@@ -3,7 +3,12 @@ import {
   IdmlInspectionReport,
   IdmlValidationFinding,
 } from '../../packages/contracts/src/index.ts';
-import { computeSpreadCoordinateEnvelope } from '../../packages/idml-core/src/structural-preview.ts';
+import {
+  computeSpreadCoordinateEnvelope,
+  type IdmlCoordinateBounds,
+  normalizeFiniteBounds,
+  visibleSpreadFrameBounds,
+} from '../../packages/idml-core/src/structural-preview.ts';
 import { DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 
 export type StructuralSpread = IdmlInspectionReport['spreads'][number];
@@ -18,6 +23,11 @@ export interface StructuralSpreadCanvasProps {
   onSelectFrame: (frameId: string, storyId?: string | null) => void;
   layers?: GeometryLayers;
   findings?: IdmlValidationFinding[];
+}
+
+interface PlacedPageEntry {
+  page: StructuralSpread['pages'][number];
+  bounds: IdmlCoordinateBounds;
 }
 
 interface PlacedImageEntry {
@@ -65,19 +75,13 @@ interface FooterNotice {
   text: string;
 }
 
-interface GeometryAvailabilityItem {
-  spreadType?: string;
-  worldBounds?: unknown;
-  geometry?: { geometryResolution?: string };
-}
-
 const MONO_FONT = 'IBM Plex Mono, monospace';
 const ACTIVATION_KEYS = new Set(['Enter', ' ', 'Spacebar']);
 
-function getBoundsSize(bounds: { top: number; left: number; bottom: number; right: number }) {
+function getBoundsSize(bounds: IdmlCoordinateBounds) {
   return {
-    width: Math.max(1, bounds.right - bounds.left),
-    height: Math.max(1, bounds.bottom - bounds.top),
+    width: bounds.right - bounds.left,
+    height: bounds.bottom - bounds.top,
   };
 }
 
@@ -85,14 +89,24 @@ function isLayerVisibleForSpread(spreadType: string | undefined, showMaster: boo
   return spreadType !== 'master-spread' || showMaster;
 }
 
-function isFrameUnavailable(item: GeometryAvailabilityItem, showMaster: boolean): boolean {
-  if (!isLayerVisibleForSpread(item.spreadType, showMaster)) return false;
-  if (!item.worldBounds) return true;
-  return item.geometry?.geometryResolution !== 'resolved';
+function countUnavailableItems(items: ReadonlyArray<StructuralTextFrame | StructuralImage>, showMaster: boolean): number {
+  return items.filter((item) => {
+    if (item.isVisible === false || !isLayerVisibleForSpread(item.spreadType, showMaster)) return false;
+    if (!item.geometry || !visibleSpreadFrameBounds(item)) return true;
+    return 'linkedResourceUri' in item && item.geometry.geometryResolution !== 'resolved';
+  }).length;
 }
 
-function countUnavailableItems(items: ReadonlyArray<GeometryAvailabilityItem>, showMaster: boolean): number {
-  return items.filter((item) => isFrameUnavailable(item, showMaster)).length;
+function collectSpreadPages(pages: StructuralSpread['pages']) {
+  const placedPages: PlacedPageEntry[] = [];
+  const missingPages: StructuralSpread['pages'] = [];
+  for (const page of pages) {
+    const spreadBounds = page.coordinateFrame === 'spread-world' ? page.geometricBounds : null;
+    const bounds = normalizeFiniteBounds(page.worldBounds ?? spreadBounds);
+    if (bounds) placedPages.push({ page, bounds });
+    else missingPages.push(page);
+  }
+  return { placedPages, missingPages };
 }
 
 function collectPlacedImages(spreadImages: StructuralImage[], layers: GeometryLayers): PlacedImageEntry[] {
@@ -101,14 +115,9 @@ function collectPlacedImages(spreadImages: StructuralImage[], layers: GeometryLa
     .filter((im) => isLayerVisibleForSpread(im.spreadType, layers.master))
     .map((im) => ({
       im,
-      bounds: im.geometry?.geometryResolution === 'resolved' ? im.worldBounds : null,
+      bounds: im.geometry?.geometryResolution === 'resolved' ? visibleSpreadFrameBounds(im) : null,
     }))
     .filter((entry): entry is PlacedImageEntry => Boolean(entry.bounds));
-}
-
-function isAmbiguousSpreadFrame(tf: StructuralTextFrame, layers: GeometryLayers): boolean {
-  if (!layers.ambiguous) return false;
-  return tf.geometry?.coordinateFrame === 'spread-world';
 }
 
 function resolveTextFrameBounds(
@@ -116,8 +125,8 @@ function resolveTextFrameBounds(
   layers: GeometryLayers
 ): StructuralTextFrame['worldBounds'] | null {
   const resolution = tf.geometry?.geometryResolution;
-  if (resolution === 'resolved') return layers.resolved ? tf.worldBounds : null;
-  if (resolution === 'ambiguous') return isAmbiguousSpreadFrame(tf, layers) ? tf.worldBounds : null;
+  if (resolution === 'resolved' && layers.resolved) return visibleSpreadFrameBounds(tf);
+  if (resolution === 'ambiguous' && layers.ambiguous) return visibleSpreadFrameBounds(tf);
   return null;
 }
 
@@ -162,16 +171,9 @@ function renderCanvasLabel(spec: CanvasLabelSpec): React.ReactElement {
 }
 
 function renderSpreadPage(
-  page: StructuralSpread['pages'][number],
-  pIdx: number,
+  { page, bounds: b }: PlacedPageEntry,
   metrics: CanvasScaleMetrics
 ): React.ReactElement {
-  const b = page.worldBounds ?? page.geometricBounds ?? {
-    top: 0,
-    left: pIdx * 595.28,
-    bottom: 841.89,
-    right: (pIdx + 1) * 595.28,
-  };
   const { width, height } = getBoundsSize(b);
   return (
     <g key={page.pageId}>
@@ -497,9 +499,18 @@ function formatFindingTarget(finding: IdmlValidationFinding): string {
 function renderSpreadCanvasFooter(
   layers: GeometryLayers,
   unavailableCount: number,
-  spreadFindings: IdmlValidationFinding[]
+  spreadFindings: IdmlValidationFinding[],
+  missingPages: StructuralSpread['pages']
 ): React.ReactElement | null {
   const notices = buildFooterNotices(layers, unavailableCount);
+  for (const page of missingPages) {
+    notices.push({
+      key: `page-${page.pageId}`,
+      ariaLabel: `Sayfa ${page.name} konum bilgisi`,
+      className: 'text-[#7C2D12]',
+      text: `Sayfa ${page.name} (${page.pageId}) forma üzerindeki sınırları belirlenemediği için çizilemedi.`,
+    });
+  }
   if (notices.length === 0 && spreadFindings.length === 0) return null;
 
   return (
@@ -545,11 +556,12 @@ export function StructuralSpreadCanvas({
 }: StructuralSpreadCanvasProps) {
   const unavailableCount =
     countUnavailableItems(spreadImages, layers.master) + countUnavailableItems(spreadFrames, layers.master);
+  const { placedPages, missingPages } = collectSpreadPages(activeSpread.pages);
   const placedImages = collectPlacedImages(spreadImages, layers);
   const placedFrames = collectPlacedFrames(spreadFrames, layers);
   const envelope = computeSpreadCoordinateEnvelope({
-    pages: activeSpread.pages,
-    frames: [...placedImages.map(({ im }) => im), ...placedFrames.map(({ tf }) => tf)],
+    pages: placedPages.map(({ bounds }) => ({ worldBounds: bounds })),
+    frames: [...placedImages, ...placedFrames].map(({ bounds }) => ({ worldBounds: bounds })),
   });
   const metrics = computeCanvasScaleMetrics(envelope.width, envelope.height);
   const frameIds = new Set([
@@ -574,11 +586,11 @@ export function StructuralSpreadCanvas({
         role="group"
         aria-label={`Forma ${activeSpread.spreadId} yaklaşık yapısal IDML şeması`}
       >
-        {activeSpread.pages.map((page, pIdx) => renderSpreadPage(page, pIdx, metrics))}
+        {placedPages.map((entry) => renderSpreadPage(entry, metrics))}
         {placedImages.map((entry) => renderSpreadImageFrame(entry, layers, metrics))}
         {placedFrames.map((entry) => renderSpreadTextFrame(entry, textFrameContext))}
       </svg>
-      {renderSpreadCanvasFooter(layers, unavailableCount, spreadFindings)}
+      {renderSpreadCanvasFooter(layers, unavailableCount, spreadFindings, missingPages)}
     </>
   );
 }

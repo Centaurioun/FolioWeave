@@ -33,6 +33,7 @@ export interface SpreadCoordinateEnvelopeInput {
   pages: ReadonlyArray<{
     worldBounds?: IdmlCoordinateBounds | null;
     geometricBounds?: IdmlCoordinateBounds | null;
+    coordinateFrame?: 'raw-object' | 'spread-world';
   }>;
   frames?: ReadonlyArray<{
     worldBounds?: IdmlCoordinateBounds | null;
@@ -68,7 +69,7 @@ function roundCoord(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-function normalizeFiniteBounds(bounds: IdmlCoordinateBounds | null | undefined): IdmlCoordinateBounds | null {
+export function normalizeFiniteBounds(bounds: IdmlCoordinateBounds | null | undefined): IdmlCoordinateBounds | null {
   if (!bounds || ![bounds.top, bounds.left, bounds.bottom, bounds.right].every(Number.isFinite)) return null;
   const top = Math.min(bounds.top, bounds.bottom);
   const bottom = Math.max(bounds.top, bounds.bottom);
@@ -78,10 +79,28 @@ function normalizeFiniteBounds(bounds: IdmlCoordinateBounds | null | undefined):
   return { top, left, bottom, right };
 }
 
+type PreviewFrame = NonNullable<SpreadCoordinateEnvelopeInput['frames']>[number];
+
+export function visibleSpreadFrameBounds(frame: PreviewFrame): IdmlCoordinateBounds | null {
+  if (frame.isVisible === false) return null;
+  if (frame.geometry) {
+    const { coordinateFrame, geometryResolution } = frame.geometry;
+    if (coordinateFrame !== 'spread-world') return null;
+    if (geometryResolution !== 'resolved' && geometryResolution !== 'ambiguous') return null;
+  }
+  return normalizeFiniteBounds(frame.worldBounds);
+}
+
+function pageEnvelopeBounds(page: SpreadCoordinateEnvelopeInput['pages'][number]): IdmlCoordinateBounds | null {
+  // A failed transform leaves only raw page-local coordinates in geometricBounds.
+  const fallback = page.coordinateFrame === 'raw-object' ? null : page.geometricBounds;
+  return normalizeFiniteBounds(page.worldBounds ?? fallback);
+}
+
 /**
- * Computes a finite spread coordinate envelope and padded SVG viewBox from page
- * `worldBounds ?? geometricBounds` and visible spread-world frame `worldBounds`.
- * Falls back to a safe default envelope only when no finite coordinates exist.
+ * Computes a padded SVG viewBox from spread coordinates. Unlabelled geometricBounds
+ * remain supported for callers supplying page bounds already in the spread plane.
+ * The fallback sizes an empty viewport only, never a synthetic page.
  */
 export function computeSpreadCoordinateEnvelope(
   input: SpreadCoordinateEnvelopeInput
@@ -95,28 +114,10 @@ export function computeSpreadCoordinateEnvelope(
       ? input.minPadding
       : DEFAULT_MIN_PADDING_PT;
 
-  const pageBounds = input.pages
-    .map((page) => normalizeFiniteBounds(page.worldBounds ?? page.geometricBounds))
-    .filter((bounds): bounds is IdmlCoordinateBounds => bounds !== null);
-
-  const frameBounds = (input.frames ?? [])
-    .filter((frame) => {
-      if (frame.isVisible === false) return false;
-      if (frame.geometry) {
-        if (frame.geometry.coordinateFrame !== 'spread-world') return false;
-        if (
-          frame.geometry.geometryResolution !== 'resolved' &&
-          frame.geometry.geometryResolution !== 'ambiguous'
-        ) {
-          return false;
-        }
-      }
-      return true;
-    })
-    .map((frame) => normalizeFiniteBounds(frame.worldBounds))
-    .filter((bounds): bounds is IdmlCoordinateBounds => bounds !== null);
-
-  const allBounds = [...pageBounds, ...frameBounds];
+  const allBounds = [
+    ...input.pages.map(pageEnvelopeBounds),
+    ...(input.frames ?? []).map(visibleSpreadFrameBounds),
+  ].filter((bounds): bounds is IdmlCoordinateBounds => bounds !== null);
 
   let minX: number;
   let minY: number;

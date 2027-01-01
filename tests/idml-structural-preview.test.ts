@@ -99,3 +99,16 @@ test('computeSpreadCoordinateEnvelope excludes raw-object frames and falls back 
   assert.ok(fallback.width > 0 && fallback.height > 0);
   assert.ok(fallback.paddingX > 0 && fallback.paddingY > 0);
 });
+
+test('raw page coordinates do not extend the envelope when the page transform is unresolved', () => {
+  const measured = { top: 0, left: -500, bottom: 720, right: 0 };
+  const envelope = computeSpreadCoordinateEnvelope({
+    pages: [
+      { worldBounds: measured, coordinateFrame: 'raw-object' },
+      { worldBounds: null, coordinateFrame: 'raw-object', geometricBounds: { ...measured, left: 0, right: 500 } },
+    ],
+  });
+  assert.equal(envelope.minX, -500);
+  assert.equal(envelope.maxX, 0);
+  assert.equal(envelope.usedFallback, false);
+});

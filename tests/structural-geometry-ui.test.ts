@@ -251,3 +251,63 @@ test('interactive text frame groups expose keyboard accessibility attributes and
     { frameId: 'tf-resolved', storyId: 'story-active' },
   ]);
 });
+
+test('mixed spreads fit only visible measured rectangles and explain the missing page outside the SVG', () => {
+  const spread = report.spreads[0]!;
+  const verso = { ...spread.pages[0]!, worldBounds: { top: 0, left: -600, bottom: 800, right: 0 } };
+  const missing = { ...spread.pages[1]!, worldBounds: null };
+  const frame = report.textFrames[0]!;
+  const visible = { ...frame, worldBounds: { top: -40, left: -690, bottom: 300, right: -150 } };
+  const hidden = { ...frame, frameId: 'hidden-text', isVisible: false, worldBounds: { top: 0, left: 9000, bottom: 500, right: 9500 } };
+  const image = { ...frame, frameId: 'visible-image', linkedResourceUri: null, worldBounds: { top: 400, left: -300, bottom: 860, right: 40 } };
+  const html = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, {
+    activeSpread: { ...spread, pages: [verso, missing] },
+    spreadFrames: [visible, hidden],
+    spreadImages: [image, { ...hidden, frameId: 'hidden-image', linkedResourceUri: null }],
+    selectedFrameId: hidden.frameId,
+    onSelectFrame: () => {},
+  }));
+  const [svg, footer] = html.split('</svg>');
+  assert.match(svg, /yaklaşık yapısal IDML şeması/);
+  assert.match(svg, /tf-resolved/);
+  assert.match(svg, /visible-image/);
+  assert.doesNotMatch(svg, /hidden-text|hidden-image|page-2/);
+  assert.equal(svg.match(/role="button"/g)?.length, 1);
+  assert.match(footer, /Sayfa 2 \(page-2\).*çizilemedi/);
+  const viewBox = svg.match(/viewBox="([^"]+)"/);
+  assert.ok(viewBox);
+  const [x, y, width, height] = viewBox[1].split(' ').map(Number);
+  assert.ok(width < 900, 'off-spread hidden objects must not shrink the measured preview');
+  const rectangles = Array.from(svg.matchAll(/<rect x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"/g));
+  assert.equal(rectangles.length, 3);
+  for (const rect of rectangles) {
+    const [left, top, w, h] = rect.slice(1).map(Number);
+    assert.ok(x < left && left + w < x + width);
+    assert.ok(y < top && top + h < y + height);
+  }
+});
+
+test('unresolved page transforms and invalid frame geometry do not create synthetic placements', () => {
+  const spread = report.spreads[0]!;
+  const page = spread.pages[0]!;
+  const frame = report.textFrames[0]!;
+  const raw = { ...frame, geometry: { ...frame.geometry!, coordinateFrame: 'raw-object' as const } };
+  const empty = { ...frame, worldBounds: { top: 20, left: 12, bottom: 20, right: 100 } };
+  const html = renderToStaticMarkup(React.createElement(StructuralSpreadCanvas, {
+    activeSpread: {
+      ...spread,
+      pages: [
+        { ...page, coordinateFrame: 'raw-object', geometricBounds: page.worldBounds!, worldBounds: null },
+        { ...spread.pages[1]!, worldBounds: null },
+      ],
+    },
+    spreadFrames: [raw, { ...empty, frameId: 'empty' }],
+    spreadImages: [{ ...raw, frameId: 'raw-image', linkedResourceUri: null }],
+    selectedFrameId: null,
+    onSelectFrame: () => {},
+  }));
+  const [svg, footer] = html.split('</svg>');
+  assert.doesNotMatch(svg, /<rect|role="button"|NaN|Infinity/);
+  assert.match(footer, /Sayfa 1 \(page-1\).*çizilemedi/);
+  assert.match(footer, /Sayfa 2 \(page-2\).*çizilemedi/);
+});
