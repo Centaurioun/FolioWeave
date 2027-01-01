@@ -151,6 +151,8 @@ export async function appendClaimJournalLine(params: {
   });
 }
 
+export { unlinkIfSameInode as unlinkClaimWriterLockIfSameInode } from '../store-writer-lock.ts';
+
 export async function withClaimWriterLock<T>(
   params: {
     root: string;

@@ -25,7 +25,7 @@ export interface StoreWriterLockOptions {
   onBeforeStaleUnlink?: () => void | Promise<void>;
 }
 
-interface LockIdentity {
+export interface LockIdentity {
   readonly dev: number;
   readonly ino: number;
 }
@@ -77,7 +77,7 @@ async function lstatOrNull(lockPath: string): Promise<Stats | null> {
   }
 }
 
-async function unlinkIfSameInode(lockPath: string, identity: LockIdentity): Promise<boolean> {
+export async function unlinkIfSameInode(lockPath: string, identity: LockIdentity): Promise<boolean> {
   const current = await lstatOrNull(lockPath);
   if (!current || !isMatchingRegularLockFile(current, identity)) return false;
   try {
