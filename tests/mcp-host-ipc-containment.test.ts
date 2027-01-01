@@ -123,8 +123,8 @@ test('startStdioMcpServer and tools/folioweave.ts connect through listenReadIpc 
   );
 });
 
-test('all 22 proposal and recipe tools fail closed when host lacks proposal capability or agentProposalsEnabled is false', async (t) => {
-  assert.equal(PROPOSAL_WRITE_TOOLS.size, 22);
+test('all 26 proposal and recipe tools fail closed when host lacks proposal capability or agentProposalsEnabled is false', async (t) => {
+  assert.equal(PROPOSAL_WRITE_TOOLS.size, 26);
 
   const dataDir = makePrivateDir(t, 'fw-ipc-prop-gate-');
   const inboxDir = makePrivateDir(t, 'fw-ipc-inbox-');
@@ -175,6 +175,7 @@ test('all 22 proposal and recipe tools fail closed when host lacks proposal capa
     repository: repo,
     agentProposalsEnabled: () => proposalsEnabled,
     inboxDir,
+    env: { FOLIOWEAVE_LOCAL_MODE: 'auto' },
   });
   t.after(async () => {
     await dynamicHost.close();

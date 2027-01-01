@@ -171,7 +171,8 @@ function buildStepSnapshot(
 }
 
 function canAutoWaitForEditor(view: RunViewState, until: number): boolean {
-  return view.reason === 'await-editor' && Boolean(view.stage) && Boolean(view.requestId) && Date.now() < until;
+  return view.automaticLocal !== true && view.reason === 'await-editor' && Boolean(view.stage) &&
+    Boolean(view.requestId) && Date.now() < until;
 }
 
 function logWaitingRequest(view: RunViewState, lastRequest: string | undefined): string | undefined {
@@ -280,7 +281,7 @@ async function executeProposalStep(
   if (receipt.state === 'applied' && view.automaticLocal === true) {
     return { continueLoop: true };
   }
-  if (receipt.state === 'pending' && config.waitSeconds) {
+  if (receipt.state === 'pending' && view.automaticLocal !== true && config.waitSeconds) {
     return { continueLoop: true };
   }
   return {

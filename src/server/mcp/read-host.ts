@@ -17,11 +17,13 @@ import { createFolioWeaveMcpServer } from './server.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
 import { registerPublicationDesign } from './publication-design.ts';
 import { registerIssuePlanning } from './issue-planning.ts';
+import { registerJointPlanning } from './joint-planning.ts';
 import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerStyleHistory } from './style-history.ts';
 import { registerIssueWorkflow } from './issue-workflow.ts';
 import { registerProduction } from './production.ts';
+import { registerProductionGuide } from './production-guide.ts';
 import { registerComposition } from './composition.ts';
 import { registerImagePlanning } from './image-planning.ts';
 import { registerInbox } from './inbox.ts';
@@ -157,9 +159,19 @@ export async function createContainedMcpHostSession(
     return fn();
   };
 
+  const hostEnv = (options.env ?? process.env) as NodeJS.ProcessEnv;
   runSuite('manuscripts_read', () => registerManuscriptTools(gatedServer, readRepo));
-  runSuite('publication_design_read', () => registerPublicationDesign(gatedServer, readRepo));
-  runSuite('issue_planning_read', () => registerIssuePlanning(gatedServer, readRepo));
+  runSuite('publication_design_read', () =>
+    registerPublicationDesign(gatedServer, readRepo, {
+      root: options.dataRoot,
+      writable: proposalsActive,
+      inbox: options.inboxDir,
+    }),
+  );
+  runSuite('issue_planning_read', () => {
+    registerIssuePlanning(gatedServer, readRepo);
+    registerJointPlanning(gatedServer, readRepo);
+  });
   runSuite('editorial_diagnostics_read', () => registerEditorialDiagnostics(gatedServer, readRepo));
 
   const submit = proposalsActive
@@ -168,28 +180,26 @@ export async function createContainedMcpHostSession(
   if (submit) {
     runSuite('style_history_read', () => registerStyleHistory(gatedServer, readRepo, options.dataRoot));
   }
+  const workflowSettings = {
+    root: options.dataRoot,
+    proposals: Boolean(submit),
+    inbox: Boolean(options.inboxDir),
+  };
   runSuite('issue_workflow_read', () =>
-    registerIssueWorkflow(gatedServer, readRepo, {
-      root: options.dataRoot,
-      proposals: Boolean(submit),
-      inbox: Boolean(options.inboxDir),
-    }),
+    registerIssueWorkflow(gatedServer, readRepo, workflowSettings, hostEnv),
   );
   runSuite('production_read', () =>
-    registerProduction(
-      gatedServer,
-      readRepo,
-      { root: options.dataRoot, proposals: Boolean(submit), inbox: Boolean(options.inboxDir) },
-      submit,
-      options.env as NodeJS.ProcessEnv | undefined,
-    ),
+    registerProduction(gatedServer, readRepo, workflowSettings, submit, hostEnv),
   );
   runSuite('composition_read', () => registerComposition(gatedServer, readRepo, submit));
   runSuite('image_planning_read', () => registerImagePlanning(gatedServer, readRepo, submit));
   if (options.inboxDir && initialScopes.has('inbox_read')) {
     activeSuiteScope = 'inbox_read';
-    await registerInbox(gatedServer, options.inboxDir, options.dataRoot, submit);
+    await registerInbox(gatedServer, options.inboxDir, options.dataRoot, submit, hostEnv, readRepo);
   }
+  runSuite('production_read', () =>
+    registerProductionGuide(gatedServer, workflowSettings, allowedTools, hostEnv),
+  );
 
   const boundary = createHostMcpBoundaryTransport(options.transport, {
     allowedTools,

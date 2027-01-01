@@ -16,6 +16,10 @@ export interface HostMcpBoundaryOptions {
 
 const emptyParams = z.object({}).strict();
 const toolCallParams = z.object({ name: z.string(), arguments: z.unknown().optional() }).strict();
+const promptGetParams = z.object({
+  name: z.string().min(1).max(128),
+  arguments: z.record(z.string(), z.string()).optional(),
+}).strict();
 const hostListParams = z.object({ cursor: z.string().regex(/^\d{1,6}$/).optional() }).strict();
 const cancelParams = z.object({
   requestId: z.union([z.string(), z.number()]),
@@ -26,6 +30,8 @@ const knownMethods = new Set([
   'ping',
   'tools/list',
   'tools/call',
+  'prompts/list',
+  'prompts/get',
   'notifications/initialized',
   'notifications/cancelled',
 ]);
@@ -96,6 +102,8 @@ function validateHostRequest(message: JSONRPCMessage, allowedTools: ReadonlySet<
     case 'ping': return validateSchemaWithId(message, emptyParams);
     case 'tools/list': return validateSchemaWithId(message, hostListParams);
     case 'tools/call': return validateToolCallRequest(message, allowedTools);
+    case 'prompts/list': return validateSchemaWithId(message, hostListParams);
+    case 'prompts/get': return validateSchemaWithId(message, promptGetParams);
     case 'notifications/initialized': return validateInitializedNotification(message);
     case 'notifications/cancelled': return validateCancelNotification(message);
     default: return 'invalid';
@@ -157,7 +165,10 @@ function formatToolsListResponse(
 
 function formatInitializeResponse(id: Id, result: Record<string, unknown>, serverName: string): JSONRPCMessage {
   const info = result.serverInfo as { name?: unknown; version?: unknown } | undefined;
-  const caps = result.capabilities as { tools?: { listChanged?: unknown } } | undefined;
+  const caps = result.capabilities as {
+    tools?: { listChanged?: unknown };
+    prompts?: { listChanged?: unknown };
+  } | undefined;
   if (typeof result.protocolVersion !== 'string') return errorReply(id, -32603);
   if (info?.name !== serverName || typeof info.version !== 'string') return errorReply(id, -32603);
   return {
@@ -166,7 +177,31 @@ function formatInitializeResponse(id: Id, result: Record<string, unknown>, serve
     result: {
       protocolVersion: result.protocolVersion,
       serverInfo: { name: info.name, version: info.version },
-      capabilities: { tools: { listChanged: Boolean(caps?.tools?.listChanged) } },
+      capabilities: {
+        tools: { listChanged: Boolean(caps?.tools?.listChanged) },
+        ...(caps?.prompts ? { prompts: { listChanged: Boolean(caps.prompts.listChanged) } } : {}),
+      },
+    },
+  };
+}
+
+function formatPromptsListResponse(id: Id, value: JSONRPCMessage, maxOutputBytes: number): JSONRPCMessage {
+  if (!boundedReadJson(value, maxOutputBytes, true)) return errorReply(id, -32603);
+  const result = 'result' in value ? (value.result as Record<string, unknown> | undefined) : undefined;
+  if (!Array.isArray(result?.prompts)) return errorReply(id, -32603);
+  return { jsonrpc: '2.0', id, result: { prompts: result.prompts } };
+}
+
+function formatPromptGetResponse(id: Id, value: JSONRPCMessage, maxOutputBytes: number): JSONRPCMessage {
+  if (!boundedReadJson(value, maxOutputBytes, true)) return errorReply(id, -32603);
+  const result = 'result' in value ? (value.result as Record<string, unknown> | undefined) : undefined;
+  if (!Array.isArray(result?.messages)) return errorReply(id, -32603);
+  return {
+    jsonrpc: '2.0',
+    id,
+    result: {
+      ...(typeof result.description === 'string' ? { description: result.description } : {}),
+      messages: result.messages,
     },
   };
 }
@@ -200,6 +235,8 @@ function buildResultResponse(
     case 'ping': return { jsonrpc: '2.0', id, result: {} };
     case 'initialize': return formatInitializeResponse(id, result, ctx.serverName);
     case 'tools/call': return formatToolCallResponse(id, value, ctx.maxOutputBytes);
+    case 'prompts/list': return formatPromptsListResponse(id, value, ctx.maxOutputBytes);
+    case 'prompts/get': return formatPromptGetResponse(id, value, ctx.maxOutputBytes);
     default: return errorReply(id, -32603);
   }
 }
@@ -307,13 +344,15 @@ function clearAllState(state: HostBoundaryState): void {
   state.zeroInternal = undefined;
 }
 
+const postInitMethods = new Set(['tools/call', 'tools/list', 'prompts/list', 'prompts/get']);
+
 function isBadProtocolPhase(state: HostBoundaryState, method: string): boolean {
   if (method === 'initialize') {
     const pendingInit = [...state.active.values()].some(m => 'method' in m && m.method === 'initialize');
     return state.negotiated || pendingInit;
   }
   if (method === 'notifications/initialized') return !state.negotiated || state.initialized;
-  if (method === 'tools/call' || method === 'tools/list') return !state.initialized;
+  if (postInitMethods.has(method)) return !state.initialized;
   return false;
 }
 

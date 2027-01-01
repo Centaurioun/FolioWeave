@@ -68,8 +68,13 @@ export const PROPOSAL_WRITE_TOOLS: ReadonlySet<string> = new Set([
   'propose_idml_composition',
   // src/server/mcp/image-planning.ts (1)
   'propose_image_plan',
-  // src/server/mcp/inbox.ts (1)
+  // src/server/mcp/inbox.ts (3)
   'propose_inbox_import',
+  'prepare_inbox_template',
+  'export_retouch_copy',
+  // src/server/mcp/publication-design.ts (2)
+  'export_publication_profile',
+  'import_publication_profile',
   // src/server/mcp/neon106/native-stage-tools.ts (3)
   'package_native_draft',
   'reconcile_failed_native_draft',

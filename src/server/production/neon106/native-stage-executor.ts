@@ -20,7 +20,6 @@ import {
   inspectProofFonts,
   renderAllProofPagesToPng,
   saveAndVerifyReopenInddDerivative,
-  updateTocAndFolios,
   verifyReopenedArticleStories,
 } from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import { fingerprint } from '../../agent-proposal-store.ts';
@@ -35,6 +34,9 @@ import { projectNativeWordStructures } from '../native-word-structures.ts';
 import { resolveNativeWordLayout, resolveNativeWordStyles } from './native-word-layout.ts';
 import { inspectDraftLinks } from '../native-draft-links.ts';
 import { applyOrVerifyFixedPageAssets, resolveFixedPageAssets, stageFixedPageAssets } from '../fixed-page-assets.ts';
+import { reservedContentsStoryId } from '../native-contents-target.ts';
+import { runNativeContentsStage, verifyReopenedContents } from '../native-contents.ts';
+import { mergeRevisionArticle } from '../revision-native-structures.ts';
 import { nativeRevisionInput } from '../retouched-layout.ts';
 import {
   createEmptyNativeStageLedger,
@@ -211,7 +213,7 @@ function buildStoryChecksFromReport(
   return plan.articles.map((article) => checkSingleArticleStory(article, report, ctx));
 }
 
-async function resolveStageRunner(ctx: {
+export async function resolveStageRunner(ctx: {
   continuing?: boolean;
   root: string;
   options: NativeStageExecutionOptions;
@@ -295,7 +297,10 @@ async function resolveAutomaticPlannedImages(ctx: NativeStageContext, layoutPath
   if (ctx.options.nativeDocumentId !== undefined || !layoutPath || !layoutPath.startsWith(ctx.runDir + path.sep)) {
     throw new IssueError('NATIVE_IMAGE_DERIVATIVE_REQUIRED');
   }
-  return nativeImageSelection(ctx.repo, ctx.plan, ctx.composition.idmlSourceFileId, await readFile(layoutPath), rows);
+  const { savedRecipe } = await import('../run.ts');
+  const recipe = await savedRecipe(ctx.root, ctx.selection);
+  const minimumPpi = Math.max(ctx.options.minimumPpi ?? 300, recipe.images?.minimumPpi ?? 0);
+  return nativeImageSelection(ctx.repo, ctx.plan, ctx.composition.idmlSourceFileId, await readFile(layoutPath), { approved: rows, minimumPpi });
 }
 
 async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeStageRecord> {
@@ -304,7 +309,10 @@ async function runNativeComposeStage(ctx: NativeStageContext): Promise<NativeSta
     throw new IssueError('NATIVE_STORY_TARGET_INVALID');
   }
   const articles = await compileComposeArticlePayloads(ctx);
-  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx, articles.map(a => a.targetStoryId));
+  const contentsStoryId = reservedContentsStoryId(ctx);
+  const targets = articles.map(a => a.targetStoryId);
+  if (contentsStoryId) targets.push(contentsStoryId);
+  const targetDocument = await resolveOrOpenComposeTargetDocument(ctx, targets);
   const images = await resolveAutomaticPlannedImages(ctx, targetDocument.filePath);
   let imagePlacementSha256: string | undefined;
   if (images) {
@@ -380,7 +388,8 @@ async function runNativeReflowStage(ctx: NativeStageContext): Promise<NativeStag
     documentId: result.documentId,
     reflowAdjustments: [...result.adjustments],
     rolledBack: result.rolledBack,
-    oversetAfter: result.adjustments.some((adj) => adj.oversetAfter),
+    oversetAfter: result.rolledBack ? ctx.ledger.stages.native_compose?.oversetStoryIds?.some(Boolean)
+      : result.adjustments.some((adj) => adj.oversetAfter),
     ...(result.rollbackReason ? { reason: result.rollbackReason } : {}),
   };
 }
@@ -417,7 +426,10 @@ async function runNativeImageQcStage(ctx: NativeStageContext): Promise<NativeSta
       apply: true, runner: ctx.runner,
     });
   }
-  const evaluation = await evaluateNativeImageAndLinkQc(ctx, targetDocument, minimumPpi, await allowDraftFontWarnings(ctx));
+  const evaluation = await evaluateNativeImageAndLinkQc(
+    ctx, targetDocument, minimumPpi, await allowDraftFontWarnings(ctx),
+    { fixedPagePlacements: fixedPages?.staged.fixedPageAssets.length },
+  );
   return {
     stage: 'native_image_qc',
     status: evaluation.status,
@@ -437,13 +449,7 @@ async function runNativeTocConvergenceStage(ctx: NativeStageContext): Promise<Na
   if (!checks.length || checks.length !== ctx.plan.articles.length || checks.some(c => c.checkStatus !== 'verified-active')) {
     throw new IssueError('NATIVE_STORY_MAPPING_UNAVAILABLE');
   }
-  const toc = await updateTocAndFolios({
-    runDir: ctx.runDir,
-    targetDocument,
-    maxIterations: 3,
-    articleStoryIds: checks.map(c => c.storyId),
-    runner: ctx.runner,
-  });
+  const toc = await runNativeContentsStage(ctx, targetDocument, checks.map(c => c.storyId));
   return {
     stage: 'native_toc_convergence',
     status: toc.convergence.converged ? 'completed' : 'failed',
@@ -507,6 +513,7 @@ function mapReopenedVerificationTargets(
 async function runNativeProofRenderStage(
   ctx: NativeStageContext,
   revisionArticles?: Awaited<ReturnType<typeof compileComposeArticlePayloads>>,
+  tocSummary = ctx.ledger.stages.native_toc_convergence?.tocConvergence,
 ): Promise<NativeStageRecord> {
   const targetDocument = await resolveTargetDocumentForStage(ctx);
   const docId = Number(targetDocument.nativeDocumentId);
@@ -541,6 +548,7 @@ async function runNativeProofRenderStage(
     articles: mapReopenedVerificationTargets(ctx, articles),
     runner: ctx.runner,
   });
+  const reopenedContents = await verifyReopenedContents(ctx, { nativeDocumentId: activeDocId, filePath: indd.derivativeInddPath }, tocSummary);
   const fixedPages = await fixedPagesForNativeRun(ctx, 'verify');
   if (fixedPages) {
     await applyOrVerifyFixedPageAssets({
@@ -549,15 +557,23 @@ async function runNativeProofRenderStage(
     });
   }
   await verifyPlannedImages(ctx, activeDocId, indd.derivativeInddPath);
+  const allowFontWarnings = await allowDraftFontWarnings(ctx);
+  const quality = await evaluateNativeImageAndLinkQc(
+    ctx, { nativeDocumentId: String(activeDocId), filePath: indd.derivativeInddPath },
+    Math.max(ctx.options.minimumPpi ?? 0, ctx.ledger.stages.native_image_qc?.imageQc?.minimumPpi ?? 300),
+    allowFontWarnings, { fixedPagePlacements: fixedPages?.staged.fixedPageAssets.length, reopened: true },
+  );
   const pdf = await exportNativePdfProof({
     runDir: ctx.runDir,
     targetDocument: { nativeDocumentId: activeDocId, filePath: indd.derivativeInddPath },
     destinationPdfPath: pdfPath,
+    prepareRevision: !revisionArticles && ctx.plan.derivedFrom?.purpose === 'manuscript-revision',
     allowedFolder: ctx.runDir,
     jobId: ctx.composition.jobId,
     sourceSha256: ctx.composition.idmlSourceSha256,
     derivativeSha256: indd.derivativeSha256,
     expectedTextParagraphs,
+    ...(reopenedContents ? { reopenedContents } : {}),
     ...(expectedTextBoxParagraphGroups.length ? { expectedTextBoxParagraphGroups } : {}),
     ...(expectedFootnoteParagraphs.length ? {
       expectedFootnoteParagraphs,
@@ -581,15 +597,20 @@ async function runNativeProofRenderStage(
     dpi: 150,
     ...(searchOpts ?? {}),
   });
-  const verificationFailure = evaluateProofVerificationFailure(fontSummary, pngPages.length, await allowDraftFontWarnings(ctx));
+  const expectedPages = pdf.pageCount ?? pdf.pdfInspection?.pageCount;
+  if (pngPages.length && pngPages.length !== expectedPages) throw new IssueError('PROOF_PAGE_COUNT_MISMATCH');
+  const verificationFailure = evaluateProofVerificationFailure(fontSummary, pngPages.length, allowFontWarnings);
   const inventory = await inspectDraftLinks(ctx, fixedPages?.staged.fixedPageAssets ?? []);
   return {
     stage: 'native_proof_render',
     draftLinksSha256: inventory.digest,
-    status: verificationFailure ? 'failed' : 'completed',
+    status: verificationFailure ? 'failed' : quality.status,
+    imageQc: quality.imageQc,
+    fontReconciliation: quality.fontReconciliation,
+    ...(quality.errorCode ? { errorCode: quality.errorCode, reason: quality.reason } : {}),
     updatedAt: new Date().toISOString(),
     digest: makeStageDigest(ctx, 'native_proof_render'),
-    documentId: String(activeDocId),
+    documentId: pdf.continuationDocumentId ?? String(activeDocId),
     workingDocumentPath: indd.derivativeInddPath,
     derivativeInddPath: indd.derivativeInddPath,
     derivativeInddSha256: indd.derivativeSha256,
@@ -642,35 +663,26 @@ async function runThreeWayRevisionStage(ctx: NativeStageContext): Promise<Native
   const articles = (await compileComposeArticlePayloads(ctx)).map((article, index) => {
     const expected = preview.expectedByPosition.get(positions[index]);
     if (!expected) return article;
-    if (article.blocks.length !== expected.length || article.blocks.some(block => block.kind === 'table')) {
-      throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
-    }
-    return { ...article, blocks: article.blocks.map((block, i) => ({ ...block, text: expected[i] })) };
+    return mergeRevisionArticle(article, expected);
   });
   const targetDocument = await resolveTargetDocumentForStage(ctx);
-  const editedBlocks = await executeAllSelectiveRevisions(ctx, targetDocument, preview.edits, preview.expectedByPosition);
+  const editedBlocks = await executeAllSelectiveRevisions(ctx, targetDocument, preview.edits, {
+    expectedByPosition: preview.expectedByPosition, articles,
+  });
   const toc = await runNativeTocConvergenceStage(ctx);
   if (toc.documentId !== targetDocument.nativeDocumentId || !toc.tocConvergence?.converged) {
     throw new IssueError('NATIVE_REVISION_TOC_UNVERIFIED');
   }
   // Reuse the complete save/reopen, live article, placement and PDF checks.
   // The previous proof remains a separate historical record in the ledger.
-  const proof = await runNativeProofRenderStage(ctx, articles);
+  const proof = await runNativeProofRenderStage(ctx, articles, toc.tocConvergence);
   if (!proof.documentId || !proof.derivativeInddPath || proof.proofPages?.length !== proof.pageCount) {
     throw new IssueError('NATIVE_REVISION_PROOF_INCOMPLETE');
   }
-  const quality = await evaluateNativeImageAndLinkQc(
-    ctx, { nativeDocumentId: proof.documentId, filePath: proof.derivativeInddPath },
-    Math.max(ctx.options.minimumPpi ?? 0, ctx.ledger.stages.native_image_qc?.imageQc?.minimumPpi ?? 300),
-    await allowDraftFontWarnings(ctx),
-  );
   return {
     ...proof,
     stage: 'three_way_revision',
-    status: proof.status === 'completed' && quality.status === 'completed' ? 'completed' : 'reconciliation-required',
-    imageQc: quality.imageQc,
-    fontReconciliation: quality.fontReconciliation,
-    ...(quality.errorCode ? { errorCode: quality.errorCode, reason: quality.reason } : {}),
+    status: proof.status === 'completed' ? 'completed' : 'reconciliation-required',
     digest: makeStageDigest(ctx, 'three_way_revision'),
     tocConvergence: toc.tocConvergence,
     oversetAfter: false,

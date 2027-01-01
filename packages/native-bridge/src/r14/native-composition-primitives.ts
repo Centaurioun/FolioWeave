@@ -2,8 +2,6 @@ import { copyFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
-  NativeArticleStartSchema,
-  NativeFolioMismatchSchema,
   NativeReflowAdjustmentRecordSchema,
   NativeStoryTargetCheckSchema,
   type NativeReflowAdjustmentRecord,
@@ -13,6 +11,9 @@ import {
 import { inspectIdmlBuffer } from '../../../idml-core/src/index.ts';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner, type FileDigestAndStat } from '../appleevent-runner.ts';
 import { produceEditableInddDerivative, type InddDerivativeReceipt } from '../indd-derivative-service.ts';
+import {
+  reservedContentsParams, UpdateTocReplySchema, verifyArticleStarts, verifyReservedContents, type ReservedContentsInput,
+} from './native-toc-evidence.ts';
 
 export { reconcileTimedOutStepArtifacts, type TimedOutStepReconciliationResult } from './timeout-reconciliation.ts';
 export {
@@ -123,6 +124,7 @@ export interface NativeWordEmphasis {
 
 export interface ComposeMultiArticleBlockInput {
   readonly emphasis?: readonly NativeWordEmphasis[];
+  readonly headerRows?: number;
   readonly cellEmphasis?: ReadonlyArray<{
     readonly row: number;
     readonly column: number;
@@ -276,13 +278,26 @@ export async function composeMultiArticle(input: ComposeMultiArticleInput): Prom
   };
 }
 
+// Match the R14 host's single undo scope. Splitting one issue across calls
+// would leave earlier stories modified when a later fit fails.
+export const MAX_NATIVE_FIT_TARGETS = 100;
+const FitTargetsSchema = z.array(z.object({
+  storyId: z.string().min(1).max(256).regex(/^\S+$/),
+  position: z.number().int().nonnegative().optional(),
+}).strict()).min(1).max(MAX_NATIVE_FIT_TARGETS);
+const FitLimitsSchema = z.object({
+  maxTrackingReduction: z.number().int().nonnegative().optional(),
+  maxLeadingReductionPt: z.number().finite().nonnegative().optional(),
+  maxFrameHeightIncreasePt: z.number().finite().nonnegative().optional(),
+});
+
 const AdjustStoryFitReplySchema = z.object({
   ok: z.literal(true),
   operation: z.literal('adjust-story-fit'),
   documentId: NativeIdSchema,
   rolledBack: z.boolean(),
   rollbackReason: z.string().optional(),
-  adjustments: z.array(NativeReflowAdjustmentRecordSchema),
+  adjustments: z.array(NativeReflowAdjustmentRecordSchema).max(MAX_NATIVE_FIT_TARGETS),
 });
 
 export async function adjustStoryFit(input: {
@@ -303,6 +318,14 @@ export async function adjustStoryFit(input: {
 }> {
   const nativeDocumentId = Number(input.targetDocument.nativeDocumentId);
   if (!Number.isSafeInteger(nativeDocumentId) || nativeDocumentId < 1) throw new Error('ADJUST_STORY_FIT_DOCUMENT_ID_INVALID');
+  const scope = FitTargetsSchema.safeParse(input.targets);
+  if (!scope.success) throw new Error('ADJUST_STORY_FIT_SCOPE_INVALID');
+  if (!FitLimitsSchema.safeParse(input).success) throw new Error('ADJUST_STORY_FIT_LIMIT_INVALID');
+  const targets = scope.data;
+  const positions = new Set(targets.map((target, index) => target.position ?? index + 1));
+  if (new Set(targets.map(target => target.storyId)).size !== targets.length || positions.size !== targets.length) {
+    throw new Error('ADJUST_STORY_FIT_SCOPE_INVALID');
+  }
   const dispatch = await input.runner({
     runDir: input.runDir,
     stepName: input.stepName ?? 'adjust-story-fit',
@@ -310,7 +333,7 @@ export async function adjustStoryFit(input: {
       operation: 'adjust-story-fit',
       expectedNativeDocumentId: nativeDocumentId,
       ...(input.targetDocument.filePath !== undefined ? { expectedPath: input.targetDocument.filePath } : {}),
-      targets: input.targets,
+      targets,
       ...(input.maxTrackingReduction !== undefined ? { maxTrackingReduction: input.maxTrackingReduction } : {}),
       ...(input.maxLeadingReductionPt !== undefined ? { maxLeadingReductionPt: input.maxLeadingReductionPt } : {}),
       ...(input.maxFrameHeightIncreasePt !== undefined ? { maxFrameHeightIncreasePt: input.maxFrameHeightIncreasePt } : {}),
@@ -319,6 +342,10 @@ export async function adjustStoryFit(input: {
   });
   const parsed = AdjustStoryFitReplySchema.parse(dispatch.parsedResult);
   if (parsed.documentId !== String(nativeDocumentId)) throw new Error('ADJUST_STORY_FIT_DOCUMENT_MISMATCH');
+  if (parsed.adjustments.some(record => record.rolledBack !== parsed.rolledBack) ||
+      (!parsed.rolledBack && parsed.adjustments.some(record => !positions.has(record.articlePosition) || record.oversetAfter))) {
+    throw new Error('ADJUST_STORY_FIT_RESULT_MISMATCH');
+  }
   return {
     documentId: parsed.documentId,
     rolledBack: parsed.rolledBack,
@@ -327,41 +354,7 @@ export async function adjustStoryFit(input: {
   };
 }
 
-const UpdateTocReplySchema = z.object({
-  ok: z.literal(true),
-  operation: z.literal('update-toc-and-folios'),
-  documentId: NativeIdSchema,
-  converged: z.boolean(),
-  layoutConverged: z.boolean().optional(),
-  tocContentVerified: z.boolean().optional(),
-  iterations: z.number().int().nonnegative(),
-  maxIterations: z.number().int().positive(),
-  tocEntriesCount: z.number().int().nonnegative(),
-  articleStarts: z.array(NativeArticleStartSchema).max(500).optional(),
-  tocEntries: z.array(z.string()).default([]),
-  pages: z.array(z.object({
-    pageIndex: z.number().int().nonnegative(),
-    pageNumber: z.number().int().positive(),
-    pageLabel: z.string(),
-    itemCount: z.number().int().nonnegative(),
-  })),
-  mismatchedFolios: z.array(NativeFolioMismatchSchema).default([]),
-  blankUnexpectedPages: z.array(z.number().int().positive()).default([]),
-});
-
-function verifyArticleStarts(ids: readonly string[], reply: z.infer<typeof UpdateTocReplySchema>) {
-  const starts = reply.articleStarts ?? [];
-  if (starts.length !== ids.length || new Set(ids).size !== ids.length) throw new Error('ARTICLE_START_COUNT_MISMATCH');
-  for (const [index, start] of starts.entries()) {
-    const page = reply.pages[start.pageIndex];
-    if (start.storyId !== ids[index] || !page || page.pageIndex !== start.pageIndex ||
-        page.pageNumber !== start.pageIndex + 1 || page.pageLabel !== start.pageLabel) {
-      throw new Error('ARTICLE_START_IDENTITY_MISMATCH');
-    }
-  }
-}
-
-export async function updateTocAndFolios(input: {
+export async function updateTocAndFolios(input: ReservedContentsInput & {
   readonly runDir: string;
   readonly targetDocument: { readonly nativeDocumentId: number | string; readonly filePath?: string | null };
   readonly allowUnsaved?: boolean;
@@ -376,9 +369,11 @@ export async function updateTocAndFolios(input: {
 }): Promise<{
   readonly documentId: string;
   readonly convergence: NativeTocAndFolioConvergence;
+  readonly tocPageIndex?: number;
   readonly tocEntries: readonly string[];
   readonly pages: ReadonlyArray<{ readonly pageIndex: number; readonly pageNumber: number; readonly pageLabel: string; readonly itemCount: number }>;
 }> {
+  const reserved = reservedContentsParams(input);
   const dispatch = await input.runner({
     runDir: input.runDir,
     stepName: input.stepName ?? 'update-toc-and-folios',
@@ -392,17 +387,19 @@ export async function updateTocAndFolios(input: {
       ...(input.tocStoryId ? { tocStoryId: input.tocStoryId } : {}),
       ...(input.articleStoryIds ? { articleStoryIds: input.articleStoryIds } : {}),
       ...(input.expectedEntries ? { expectedEntries: input.expectedEntries } : {}),
+      ...reserved,
     },
     timeoutMs: input.timeoutMs ?? 45_000,
   });
   const parsed = UpdateTocReplySchema.parse(dispatch.parsedResult);
   if (parsed.documentId !== String(input.targetDocument.nativeDocumentId)) throw new Error('TOC_DOCUMENT_MISMATCH');
-  verifyArticleStarts(input.articleStoryIds ?? [], parsed);
+  verifyArticleStarts(reserved?.articleStoryIds ?? input.articleStoryIds ?? [], parsed);
   if (parsed.tocEntriesCount !== parsed.tocEntries.length) throw new Error('TOC_ENTRY_COUNT_MISMATCH');
   const expected = input.expectedEntries ?? [];
-  const requiresContent = expected.some(entry => entry.expectedPage !== undefined || entry.pageIndex !== undefined);
-  if (parsed.tocContentVerified && (!input.tocStoryId || !expected.length || expected.some(entry => !entry.expectedPage)
-    || parsed.tocEntries.length < expected.length || parsed.mismatchedFolios.length)) {
+  const requiresContent = reserved || expected.some(entry => entry.expectedPage !== undefined || entry.pageIndex !== undefined);
+  if (reserved) verifyReservedContents(reserved, parsed);
+  else if (parsed.tocContentVerified && (!input.tocStoryId || !expected.length || expected.some(entry => !entry.expectedPage)
+    || parsed.tocEntries.length !== expected.length || parsed.mismatchedFolios.length)) {
     throw new Error('TOC_CONTENT_EVIDENCE_MISMATCH');
   }
   return {
@@ -419,6 +416,7 @@ export async function updateTocAndFolios(input: {
       mismatchedFolios: parsed.mismatchedFolios,
       blankUnexpectedPages: parsed.blankUnexpectedPages,
     },
+    ...(reserved && parsed.tocPageIndex !== undefined ? { tocPageIndex: parsed.tocPageIndex } : {}),
     tocEntries: parsed.tocEntries,
     pages: parsed.pages,
   };
