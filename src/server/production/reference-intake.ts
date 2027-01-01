@@ -16,9 +16,10 @@ import { inspectIdmlBuffer } from '../../../packages/idml-core/src/index.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 
 const issue = z.number().int().positive().max(999999);
+const role = z.enum(['interior', 'cover', 'print', 'unknown']);
 export const ReferenceIntake = z.object({
   snapshot: ProposalHash,
-  candidates: z.array(z.object({ issue, reference: ProposalHash }).strict()).min(1).max(24),
+  candidates: z.array(z.object({ issue, reference: ProposalHash, role: role.optional() }).strict()).min(1).max(24),
   reservedIssues: z.array(issue).max(24),
 }).strict();
 
@@ -28,44 +29,46 @@ type Candidate = z.infer<typeof ReferenceIntake>['candidates'][number] & {
   size: number;
 };
 
-// Count independent sources, not files. A reserved or reused hash cannot be
-// evidence for a different issue, even when its filename appears canonical.
+function sourceConflict(row: Candidate, copies: Candidate[], reserved: Set<number>) {
+  if (copies.some(c => reserved.has(c.issue))) return 'reserved';
+  if (copies.some(c => c.issue !== row.issue)) return 'shared-across-issues';
+  if (copies.some(c => c.kind !== row.kind)) return 'format-conflict';
+  if (copies.some(c => (c.role ?? 'unknown') !== (row.role ?? 'unknown'))) return 'role-conflict';
+}
+
+function inspectionState(row: Candidate, variants: number) {
+  if (variants > 1) return 'edition-review';
+  if (row.role === 'cover' || row.role === 'print') return 'non-interior';
+  if (row.kind === 'indd') return 'requires-idml-export';
+  if (row.kind !== 'idml') return 'format-conflict';
+  return row.size > MAX_IDML_AUTO_INSPECT_BYTES ? 'import-size-limit' : 'inspect-idml';
+}
+
+// Roles are declarations, never inferred from names. Leave ambiguous editions
+// on hold and keep all copies visible, including reserved evaluation files.
 export function reviewReferenceIntake(input: z.infer<typeof ReferenceIntake>, rows: Candidate[]) {
   const reserved = new Set(input.reservedIssues);
-  const hashes = new Map<string, Set<number>>();
-  const issues = new Map<number, Set<string>>();
-  for (const row of rows) {
-    const uses = hashes.get(row.sha256) ?? new Set<number>();
-    uses.add(row.issue);
-    hashes.set(row.sha256, uses);
-    const variants = issues.get(row.issue) ?? new Set<string>();
-    variants.add(row.sha256);
-    issues.set(row.issue, variants);
-  }
   const items = rows.map((row) => {
-    const uses = hashes.get(row.sha256)!;
-    const variants = issues.get(row.issue)!.size;
+    const declaredRole = row.role ?? 'unknown';
+    const editions = rows.filter(other => other.issue === row.issue && (
+      declaredRole === 'unknown' || (other.role ?? 'unknown') === 'unknown' || other.role === declaredRole
+    ));
+    const variants = new Set(editions.map(other => other.sha256)).size;
     const copies = rows.filter((other) => other.sha256 === row.sha256);
-    const state = [...uses].some((n) => reserved.has(n))
-      ? 'reserved'
-      : uses.size > 1
-        ? 'shared-across-issues'
-        : variants > 1
-          ? 'edition-review'
-          : copies.some((c) => c.kind !== row.kind)
-            ? 'format-conflict'
-            : row.kind === 'indd'
-              ? 'requires-idml-export'
-              : row.size > 25 * 1024 * 1024
-                ? 'import-size-limit'
-                : 'inspect-idml';
-    return { ...row, copies: copies.length, variants, state };
+    const state = sourceConflict(row, copies, reserved) ?? inspectionState(row, variants);
+    return { ...row, declaredRole, copies: copies.length, variants, state };
   });
+  const independent = (state: string) => new Set(items
+    .filter(item => item.state === state && item.declaredRole === 'interior')
+    .map(item => item.sha256));
   return {
     snapshot: input.snapshot,
     selectionDigest: fingerprint([input, rows]),
-    distinctFiles: hashes.size,
-    distinctIssues: issues.size,
+    distinctFiles: new Set(rows.map(r => r.sha256)).size,
+    distinctIssues: new Set(rows.map(r => r.issue)).size,
+    distinctInteriorsForInspection: independent('inspect-idml').size,
+    pendingInteriorExports: [...independent('requires-idml-export')].sort(),
+    nativeExportAuthorized: false,
     items,
     scope: 'selected-source-bytes',
     approved: false,
