@@ -279,6 +279,7 @@ export function preflightMcpDataDir(options: PreflightMcpDataDirOptions = {}): V
   }
   validateOptionalExistingChildDirectory(path.join(canonicalDataDir, 'agent-proposals-v1'), canonicalDataDir, { source, label: 'agent-proposals-v1' });
   validateOptionalExistingChildDirectory(path.join(canonicalDataDir, 'production-recipes-v1'), canonicalDataDir, { source, label: 'production-recipes-v1' });
+  validateOptionalExistingChildDirectory(path.join(canonicalDataDir, 'publication-profiles-v1'), canonicalDataDir, { source, label: 'publication-profiles-v1' });
 
   const sessionDescriptorPath = path.join(canonicalDataDir, MCP_READ_SESSION_FILENAME);
   return { rawInput, source, dataDir: candidatePath, canonicalDataDir, projectsRoot, sessionDescriptorPath };

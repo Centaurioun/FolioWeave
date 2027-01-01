@@ -2,7 +2,6 @@ import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerComposition } from './composition.ts';
@@ -10,13 +9,15 @@ import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
 import { registerImagePlanning } from './image-planning.ts';
 import { registerInbox } from './inbox.ts';
 import { registerIssuePlanning } from './issue-planning.ts';
+import { registerJointPlanning } from './joint-planning.ts';
 import { registerIssueWorkflow } from './issue-workflow.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
 import { registerProduction } from './production.ts';
+import { registerProductionGuide } from './production-guide.ts';
 import { registerPublicationDesign } from './publication-design.ts';
 import { enforceReadOnlyRegistrations } from './read-adapter.ts';
 import { createFolioWeaveMcpServer } from './server.ts';
-import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
 import {
   McpPreflightError,
   preflightMcpDataDir,
@@ -35,6 +36,16 @@ export interface StartedCliMcpServer {
   preflight: ValidatedMcpDataDir;
 }
 
+function trackRegisteredTools(server: McpServer): Set<string> {
+  const allowedTools = new Set<string>(['list_projects', 'get_project_overview']);
+  const originalRegisterTool = server.registerTool.bind(server);
+  server.registerTool = ((name: string, ...rest: unknown[]) => {
+    allowedTools.add(name);
+    return (originalRegisterTool as (...args: unknown[]) => unknown)(name, ...rest);
+  }) as typeof server.registerTool;
+  return allowedTools;
+}
+
 async function shouldEnableProposals(
   env: NodeJS.ProcessEnv | Record<string, string | undefined>,
   canonicalDataDir: string,
@@ -42,8 +53,7 @@ async function shouldEnableProposals(
   const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
   if (proposalMode === '1') return true;
   if (proposalMode !== undefined) return false;
-  if (isExplicitAutoLocalMode(env)) return true;
-  return localDraftWriterRunning(canonicalDataDir);
+  return automaticDraftMode(canonicalDataDir, env);
 }
 
 /**
@@ -90,12 +100,16 @@ export async function startCliMcpServer(options: StartCliMcpServerOptions): Prom
   };
 
   const server = createFolioWeaveMcpServer(repository, read);
+  const allowedTools = trackRegisteredTools(server);
   const proposalsEnabled = await shouldEnableProposals(env, preflight.canonicalDataDir);
   if (!proposalsEnabled) enforceReadOnlyRegistrations(server);
 
   registerManuscriptTools(server, read);
-  registerPublicationDesign(server, read);
+  registerPublicationDesign(server, read, {
+    root: preflight.canonicalDataDir, writable: proposalsEnabled, inbox: env.FOLIOWEAVE_INBOX_DIR,
+  });
   registerIssuePlanning(server, read);
+  registerJointPlanning(server, read);
   registerEditorialDiagnostics(server, read);
 
   const inbox = env.FOLIOWEAVE_INBOX_DIR;
@@ -109,12 +123,13 @@ export async function startCliMcpServer(options: StartCliMcpServerOptions): Prom
     proposals: Boolean(submit),
     inbox: Boolean(inbox),
   };
-  registerIssueWorkflow(server, read, workflowSettings);
-  registerProduction(server, read, workflowSettings, submit);
+  registerIssueWorkflow(server, read, workflowSettings, env);
+  registerProduction(server, read, workflowSettings, submit, env);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
-  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
+  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit, env, read);
 
+  registerProductionGuide(server, workflowSettings, allowedTools, env);
   await server.connect(options.transport);
   return { server, repository, preflight };
 }
