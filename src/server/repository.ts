@@ -1,3 +1,5 @@
+import { wordIntakeStatus } from './production/word-intake-status.ts';
+import {sourceImageType} from './print-images.ts';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -265,43 +267,42 @@ export class ProjectRepository {
     this.derivedArchetypeCache.clear();
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
-    if (readOnly) {
-      requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
-      requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
-    } else {
-      this.assertWritable();
-      ensureWritablePrivateDirectory(this.dataRoot, 'project persistence root');
-      ensureWritablePrivateDirectory(blobsDir, 'project source storage directory');
-    }
-    try {
-      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
-      this.reconcileSourceStorageDirectory();
-      this.initialized = true;
-      this.rememberCommittedWorkspace(parsed);
-      return;
-    } catch (error) {
-      if (readOnly) {
-        this.resetUninitializedState();
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath)) {
-          throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
-        }
-        throw error;
-      }
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) {
-        this.resetUninitializedState();
-        throw error;
-      }
-    }
-
-    if (readOnly) {
-      this.resetUninitializedState();
-      throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
-    }
+    this.prepareWorkspaceDirectories(blobsDir, readOnly);
+    if (this.tryInitializeFromManifest(blobsDir, manifestPath, readOnly)) return;
 
     this.reconcileSourceStorageDirectory();
     await this.seedDemoWorkspace();
     this.initialized = true;
     this.persist();
+  }
+
+  private prepareWorkspaceDirectories(blobsDir: string, readOnly: boolean): void {
+    if (readOnly) {
+      requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
+      requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
+      return;
+    }
+    this.assertWritable();
+    ensureWritablePrivateDirectory(this.dataRoot, 'project persistence root');
+    ensureWritablePrivateDirectory(blobsDir, 'project source storage directory');
+  }
+
+  private tryInitializeFromManifest(blobsDir: string, manifestPath: string, readOnly: boolean): boolean {
+    try {
+      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
+      this.reconcileSourceStorageDirectory();
+      this.initialized = true;
+      this.rememberCommittedWorkspace(parsed);
+      return true;
+    } catch (error) {
+      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath);
+      if (missing && !readOnly) return false;
+      this.resetUninitializedState();
+      if (missing) {
+        throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
+      }
+      throw error;
+    }
   }
 
   private async seedDemoWorkspace(): Promise<void> {
@@ -560,7 +561,7 @@ export class ProjectRepository {
     if (lower.endsWith('.pdf')) {
       return this.ingestPdfBuffer(meta, buffer);
     }
-    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    if (sourceImageType(lower)) {
       return this.ingestImageBuffer(meta, buffer, lower);
     }
 
@@ -689,12 +690,13 @@ export class ProjectRepository {
       throw err;
     }
 
+    const status = await wordIntakeStatus(article, buffer);
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'docx',
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+      status,
       proofKind: 'none',
       statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
     };
@@ -728,7 +730,7 @@ export class ProjectRepository {
     lower: string,
   ): { file: UploadedFileRecord } {
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const mimeType = sourceImageType(lower)!;
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'image',
@@ -933,14 +935,8 @@ export class ProjectRepository {
     };
   }
 
-  private persist(): void {
-    this.assertWritable();
-    if (!this.initialized) return;
-    if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
-      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
-    }
-    const workspace: PersistedWorkspace = {
+  private buildWorkspaceManifest(): PersistedWorkspace {
+    return {
       schemaVersion: 1,
       projects: [...this.projects.values()],
       files: [...this.files.values()],
@@ -952,6 +948,16 @@ export class ProjectRepository {
       ...(this.issuePlanTransitions.length > 0 ? { issuePlanTransitions: [...this.issuePlanTransitions] } : {}),
       designDnaStates: [...this.designDnaStates.entries()],
     };
+  }
+
+  private persist(): void {
+    this.assertWritable();
+    if (!this.initialized) return;
+    if (this.persistenceUncertain) {
+      this.restoreCommittedWorkspace();
+      throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    }
+    const workspace = this.buildWorkspaceManifest();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
       this.restoreCommittedWorkspace();

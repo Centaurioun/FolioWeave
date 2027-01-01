@@ -1,3 +1,4 @@
+import { MeasuredOverflow } from '../../packages/native-bridge/src/controlled-fit.ts';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { realpathSync } from 'node:fs';
@@ -364,7 +365,7 @@ export async function executeAuthorityRun(
   ctx: ServerRouteContext,
   authority: Parameters<Parameters<typeof import('../../src/server/execution-authority-routes.ts').registerExecutionAuthorityRoutes>[1]['execute']>[0],
   input: Parameters<Parameters<typeof import('../../src/server/execution-authority-routes.ts').registerExecutionAuthorityRoutes>[1]['execute']>[1],
-  productionFailures: Map<string, string>,
+  productionFailures: Map<string, string | MeasuredOverflow>,
 ) {
   const { repository, executionAuthorityRoot, approvalHmacKey } = ctx;
   // The coordinator owns the durable reservation and terminal outcome. No
@@ -448,7 +449,7 @@ export async function executeAuthorityRun(
     const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
     if (typeof code === 'string' && SAFE_FAILURE_CODES.includes(code)) {
       if (productionFailures.size >= 128) productionFailures.delete(productionFailures.keys().next().value!);
-      productionFailures.set(input.runId, code);
+      productionFailures.set(input.runId, error instanceof MeasuredOverflow ? error : code);
     }
     throw error;
   }

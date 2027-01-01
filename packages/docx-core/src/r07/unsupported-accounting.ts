@@ -14,10 +14,11 @@ import {
   formatDocxSourceBlockId,
   inferDocxParagraphRoleAndHeading,
 } from '../paragraph-projection.ts';
-import type {
-  ExtractedNoteData,
-  ParagraphExtraction,
-  TableExtractionSummary,
+import {
+  TEXT_BOX_REVIEW_FLAG,
+  type ExtractedNoteData,
+  type ParagraphExtraction,
+  type TableExtractionSummary,
 } from './inline-capture.ts';
 
 export interface DocxAccountingState {
@@ -318,9 +319,12 @@ function evaluateParagraphAccounting(
   return { preservationStatus, notes };
 }
 
+export const embeddedObjectLabel = '[Gömülü Nesne / Görsel Bloğu]';
+export const unsupportedBlockLabel = (tag: string) => `[Desteklenmeyen Yapı: <${tag}>]`;
+
 function resolveParagraphDisplayText(acc: ParagraphExtraction, rawText: string): string {
-  if (rawText.length > 0) return rawText;
-  return acc.revisions.some((r) => r.type === 'deletion') ? '' : '[Gömülü Nesne / Görsel Bloğu]';
+  if (rawText.length > 0 || acc.unsupportedFlags.has(TEXT_BOX_REVIEW_FLAG)) return rawText;
+  return acc.revisions.some((r) => r.type === 'deletion') ? '' : embeddedObjectLabel;
 }
 
 export function accountParagraphBlock(
@@ -498,7 +502,7 @@ export function accountUnsupportedTopLevelBlock(
     role: 'unsupported',
     styleName: tag,
     headingLevel: null,
-    text: `[Desteklenmeyen Yapı: <${tag}>]`,
+    text: unsupportedBlockLabel(tag),
     charCount: 0,
     wordCount: 0,
     inlineFormatting: {

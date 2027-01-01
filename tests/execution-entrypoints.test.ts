@@ -172,3 +172,29 @@ test('provisioned authenticated routes complete a synthetic coordinated lifecycl
   const status = await send('status', { runId });
   assert.equal((await status.json() as { state: string }).state, 'succeeded');
 });
+
+test('authority storage diagnostics are non-mutating and distinguish absence from broken provisioning',async t=>{
+  const {inspectAuthorityStorage}=await import('../src/server/execution-authority-files.ts');
+  const {mkdirSync,chmodSync,renameSync,symlinkSync,readdirSync}=await import('node:fs');
+  const dir=temporaryRoot(t);
+  const root=join(dir,'authority');
+  assert.equal(inspectAuthorityStorage(root),'absent');
+  assert.equal(existsSync(root),false);
+  mkdirSync(root,{mode:0o700});
+  assert.equal(inspectAuthorityStorage(root),'unsafe-or-incomplete');
+  assert.deepEqual(readdirSync(root),[]);
+  provisionExecutionAuthority(['--data-root',root,'--confirm-initialize-execution-authority']);
+  const original=readdirSync(root);
+  assert.equal(inspectAuthorityStorage(root),'present');
+  assert.deepEqual(readdirSync(root),original);
+  const receipts=join(root,'recovery-receipts');
+  chmodSync(receipts,0o755);
+  assert.equal(inspectAuthorityStorage(root),'unsafe-or-incomplete');
+  chmodSync(receipts,0o700);
+  renameSync(receipts,join(root,'other'));
+  symlinkSync(join(root,'other'),receipts);
+  assert.equal(inspectAuthorityStorage(root),'unsafe-or-incomplete');
+  const bad=join(dir,'dangling');
+  symlinkSync(join(dir,'missing'),bad);
+  assert.equal(inspectAuthorityStorage(bad),'unsafe-or-incomplete');
+});
