@@ -1,5 +1,5 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { lstat, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import { extname, join, relative, sep } from 'node:path';
 import JSZip from 'jszip';
 import { z } from 'zod';
@@ -9,6 +9,7 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import type { NativePublishingEngineReceipt } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import { LinkRoots } from '../../packages/native-bridge/src/r12/native-verification-contracts.ts';
+import { fencedLinkNewFile } from './fenced-persistence.ts';
 import {
   includePackageAsset, isValidLinkMtimeMs, readBounded, sha256Hex, verifyArtifactDigestAndSize, type DesiredLinkAsset,
 } from './production/delivery-files.ts';
@@ -16,6 +17,7 @@ import { NativeDraftManifestSchema } from './production/native-draft-delivery.ts
 import { type VerifiedFontLicense } from './production/delivery-inventory.ts';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
 import { readDeliveryArchive, restoreDelivery, type PackageEntry } from './production/restore-delivery.ts';
+import { assertWriterFencePolicy, type WriterFencePolicy } from './writer-authority.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const artifact = z.object({ sha256: hash, sizeBytes: z.number().int().positive() });
@@ -191,7 +193,13 @@ function assertExpectedNativePaths(params: { result: NativePublishingEngineRecei
   }
 }
 
-export async function recordNativeDelivery(root: string, key: string, result: NativePublishingEngineReceipt) {
+export async function recordNativeDelivery(
+  root: string,
+  key: string,
+  result: NativePublishingEngineReceipt,
+  fencePolicy: WriterFencePolicy,
+) {
+  assertWriterFencePolicy(fencePolicy);
   const q = result.composedIdmlQualification;
   if (!hasAcceptedQualification(q) || !hasVerifiedDerivativeAndPlacement(result)) {
     throw new Error('NATIVE_DELIVERY_EVIDENCE_REQUIRED');
@@ -218,10 +226,17 @@ export async function recordNativeDelivery(root: string, key: string, result: Na
     indd: result.derivativeIndd,
     pdf: result.pdfProof,
   }));
-  await writeFile(join(dir, 'editor-delivery-v1.json'), JSON.stringify({
-    body,
-    mac: computeReceiptMac({ key, body }).toString('hex'),
-  }), { flag: 'wx', mode: 0o600 });
+  await fencedLinkNewFile({
+    targetPath: join(dir, 'editor-delivery-v1.json'),
+    tempPath: join(dir, `.editor-delivery-${randomUUID()}.tmp`),
+    content: JSON.stringify({
+      body,
+      mac: computeReceiptMac({ key, body }).toString('hex'),
+    }),
+    directoryPath: dir,
+    fencePolicy,
+    mode: 0o600,
+  });
 }
 
 async function readVerifiedDeliveryReceipt(scope: {

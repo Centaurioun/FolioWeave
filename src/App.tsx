@@ -9,6 +9,7 @@ import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
 import { EditorIssueBuilder } from './components/EditorIssueBuilder.tsx';
 import { EditorProposals } from './components/EditorProposals.tsx';
 import React, { Suspense, lazy } from 'react';
+import { lazyView } from './components/lazyView.tsx';
 import {
   AlertTriangle,
   BookOpen,
@@ -38,10 +39,10 @@ const IdmlInspectorView = lazy(() => import('./components/IdmlInspectorView.tsx'
 const ManuscriptLibraryView = lazy(() => import('./components/ManuscriptLibraryView.tsx').then((module) => ({ default: module.ManuscriptLibraryView })));
 const IssuePlannerView = lazy(() => import('./components/IssuePlannerView.tsx').then((module) => ({ default: module.IssuePlannerView })));
 const LayoutWorkspaceView = lazy(() => import('./components/LayoutWorkspaceView.tsx').then((module) => ({ default: module.LayoutWorkspaceView })));
-const DesignDnaView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.DesignDnaView })));
-const QualityControlView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.QualityControlView })));
-const ExportView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.ExportView })));
-const SettingsView = lazy(() => import('./components/DesignDnaAndQualityViews.tsx').then((module) => ({ default: module.SettingsView })));
+const DesignDnaView = lazyView(async () => (await import('./components/r25/DesignDnaWorkspaceView.tsx')).DesignDnaView);
+const QualityControlView = lazyView(async () => (await import('./components/r25/QualityControlPanel.tsx')).QualityControlView);
+const ExportView = lazyView(async () => (await import('./components/r25/ExportWorkspaceView.tsx')).ExportView);
+const SettingsView = lazyView(async () => (await import('./components/r25/SettingsDetailView.tsx')).SettingsView);
 
 const NAV_ICONS: Record<NavSectionId, React.ComponentType<{ className?: string }>> = {
   'kontrol-merkezi': LayoutGrid,
@@ -118,10 +119,10 @@ export default function App({ initialHealth }: AppProps) {
     isLoadingDesignEra,
     designEraError,
     designDnaActionError,
-    selectDesignEra,
     retryDesignEraLoad,
     clearDesignDnaActionError,
     handleExtractDesignDna,
+    handleSelectDesignEra,
     handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
@@ -524,10 +525,10 @@ export default function App({ initialHealth }: AppProps) {
               isEraSynced={isViewedDesignEraSynced}
               eraError={designEraError}
               actionError={designDnaActionError}
-              onSelectEra={selectDesignEra}
               onRetryEraLoad={retryDesignEraLoad}
               onDismissActionError={clearDesignDnaActionError}
               onExtractDesignDna={handleExtractDesignDna}
+              onSelectEra={handleSelectDesignEra}
               onReviewRule={handleReviewDesignDnaRule}
               onReviewArchetype={handleReviewDesignDnaArchetype}
               onRecordOverride={handleRecordDesignDnaOverride}
@@ -551,6 +552,7 @@ export default function App({ initialHealth }: AppProps) {
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
+              onReviewArchetypes={() => requestNavigation('sayi-planlayici')}
             /></Suspense>
           )}
 
@@ -615,6 +617,7 @@ export default function App({ initialHealth }: AppProps) {
             <Suspense fallback={<p role="status">Bölüm yükleniyor…</p>}><QualityControlView key={activeIssuePlan?.planId}
               idmlReports={snapshot.idmlReports}
               articles={snapshot.articles}
+              articleTypographyAudits={snapshot.articleTypographyAudits}
               plan={activeIssuePlan}
               onOpenFinding={openDesignerSelection}
             /></Suspense>

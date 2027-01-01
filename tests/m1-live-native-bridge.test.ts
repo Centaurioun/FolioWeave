@@ -348,14 +348,15 @@ test('M1: #351/#352 NativeJobStore.reloadAndReconcile clears poisoned state afte
       assert.equal(jobStore.isPoisoned(), false);
     });
 
-    const discovery = new NativeDiscoverySessionStore(discoveryPath, { enabled: true, fenceToken });
+    const fencePolicy = { mode: 'fenced', token: fenceToken } as const;
+    const discovery = new NativeDiscoverySessionStore(discoveryPath, { enabled: true, fencePolicy });
     await withProjectWriterOperation(repo, () => discovery.load());
 
     const payload = Buffer.from('test-docx-bytes');
     const payloadSha = createHash('sha256').update(payload).digest('hex');
     await withProjectWriterOperation(repo, async () => {
       await mkdir(execInputRoot, { recursive: true, mode: 0o700 });
-      const matPath = await materializeExecutionInput(execInputRoot, payload, payloadSha, 'docx', { fenceToken });
+      const matPath = await materializeExecutionInput(execInputRoot, payload, payloadSha, 'docx', { fencePolicy });
       const st = await stat(matPath);
       assert.equal(st.isFile(), true);
     });
@@ -368,11 +369,11 @@ test('M1: #351/#352 NativeJobStore.reloadAndReconcile clears poisoned state afte
       /PROJECT_WRITER|WRITER_FENCE|FENCE|NOT_ACTIVE|RELEASED/i,
     );
     await assert.rejects(
-      () => new NativeDiscoverySessionStore(discoveryPath, { enabled: true, fenceToken }).load(),
+      () => new NativeDiscoverySessionStore(discoveryPath, { enabled: true, fencePolicy }).load(),
       /PROJECT_WRITER|WRITER_FENCE|FENCE|NOT_ACTIVE|RELEASED/i,
     );
     await assert.rejects(
-      () => materializeExecutionInput(execInputRoot, payload, payloadSha, 'docx', { fenceToken }),
+      () => materializeExecutionInput(execInputRoot, payload, payloadSha, 'docx', { fencePolicy }),
       /PROJECT_WRITER|WRITER_FENCE|FENCE|NOT_ACTIVE|RELEASED/i,
     );
     const materializer = new NativeDerivativeMaterializer(
@@ -380,7 +381,7 @@ test('M1: #351/#352 NativeJobStore.reloadAndReconcile clears poisoned state afte
       { get: async () => null, read: async () => Buffer.alloc(0) },
       { get: async () => null },
       { recordMaterialization: async () => undefined },
-      { fenceToken },
+      { fencePolicy },
     );
     await assert.rejects(
       () => materializer.materialize('art_00000000-0000-4000-8000-000000000000'),

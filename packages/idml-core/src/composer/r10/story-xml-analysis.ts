@@ -192,7 +192,7 @@ function walkAnalysisStyleRange(
   spec: StyleRangeWalkSpec,
 ): void {
   const styleVal = node[':@']?.[spec.styleAttrKey];
-  if (styleVal) spec.getStyleSet(acc).add(String(styleVal));
+  if (styleVal) spec.getStyleSet(acc).add(decodeXmlEntities(String(styleVal)));
 
   for (const child of getOrderedChildren(node, tagName)) {
     walkAnalysisStyleRangeChild(child, acc, spec);
@@ -346,7 +346,7 @@ function toOrderedStoryAnalysis(
 ): OrderedStoryAnalysis {
   return {
     storyId,
-    storyTitle: storyAttrs['@_StoryTitle'] ? String(storyAttrs['@_StoryTitle']) : undefined,
+    storyTitle: storyAttrs['@_StoryTitle'] ? decodeXmlEntities(String(storyAttrs['@_StoryTitle'])) : undefined,
     fullText: acc.textChunks.join(''),
     paragraphRangeCount: acc.paragraphRangeCount,
     paragraphMarkCount: acc.paragraphMarkCount,
@@ -366,7 +366,7 @@ export function analyzeStoryXml(
 
   const { storyNode, storyTagName, ambiguousRoot } = located;
   const storyAttrs = storyNode[':@'] ?? {};
-  const storyId = String(storyAttrs['@_Self'] || '');
+  const storyId = storyAttrs['@_Self'] ? decodeXmlEntities(String(storyAttrs['@_Self'])) : '';
   if (!storyId) return null;
 
   const acc = createStoryAnalysisAccumulator(ambiguousRoot);

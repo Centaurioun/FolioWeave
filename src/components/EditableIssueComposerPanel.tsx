@@ -139,6 +139,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
 
         <ComposerDraftMappingSection
           hasIssueEmphasisRequirements={draft.hasIssueEmphasisRequirements}
+          emphasisAction={draft.emphasisAction}
           issueEmphasisRequirements={draft.issueEmphasisRequirements}
           issueEmphasisPalette={draft.issueEmphasisPalette}
           paragraphStyles={draft.paragraphStyles}

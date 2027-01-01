@@ -9,6 +9,7 @@ export const READ_IPC_VERSION = 1 as const;
 export const READ_IPC_MAX_FRAME = 40_960;
 export const READ_IPC_MAX_PENDING = 16;
 export const READ_IPC_MAX_CONNECTIONS = 8;
+export const READ_IPC_MAX_REVALIDATION_LOOKUPS = 16;
 export const READ_IPC_HANDSHAKE_MS = 2_000;
 export const READ_IPC_REQUEST_MS = 5_000;
 export const ReadIpcSecret = z.string().regex(/^[A-Za-z0-9_-]{43}$/);

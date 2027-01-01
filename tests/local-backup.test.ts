@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -983,4 +983,242 @@ test('bounded read-only ProjectRepository dry-run runs after streaming verificat
     /Persisted source integrity check failed/i,
   );
   assert.equal(corruptDryRunEvents.length, 0);
+});
+
+test('restoreLocalBackup fails closed on post-verification mutation, inode swap, symlink/hardlink replacement, and untracked files before rename', async (t) => {
+  const root = await tempRoot('folioweave-restore-seal-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+  const backupPath = path.join(root, 'backup');
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Restore Seal', publicationTitle: 'Seal Journal' });
+  const input = await repository.ingestBuffer(project.projectId, 'article.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  await releaseLeasedTestProjectRepository(repository);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  const blobRelPath = `source-bytes/${input.file.fileId}.blob`;
+  const findStaged = (parentDir: string, base: string): string => {
+    const entry = readdirSync(parentDir).find((name) => name.startsWith(`.${base}.restore-`));
+    assert.ok(entry, `expected staged directory for ${base}`);
+    return path.join(parentDir, entry);
+  };
+
+  // 1. Same-size mutation after verification & dry-run for source blob
+  {
+    const parent = path.join(root, 'parent-blob');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    let mutated = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        onRepositoryDryRun: () => {
+          if (!mutated) {
+            const staged = findStaged(parent, 'restored');
+            const stagedFile = path.join(staged, ...blobRelPath.split('/'));
+            const tampered = Buffer.from(readFileSync(stagedFile));
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            writeFileSync(stagedFile, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(target), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parent), []);
+  }
+
+  // 2. Same-size mutation after verification & dry-run for workspace-v1.json
+  {
+    const parent = path.join(root, 'parent-workspace');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    let mutated = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        onRepositoryDryRun: () => {
+          if (!mutated) {
+            const staged = findStaged(parent, 'restored');
+            const stagedFile = path.join(staged, 'workspace-v1.json');
+            const original = readFileSync(stagedFile, 'utf8');
+            const tampered = original.replace('"Restore Seal"', '"Restore Seak"');
+            assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+            writeFileSync(stagedFile, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assert.rejects(lstat(target), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parent), []);
+  }
+
+  // 3. Atomic inode swap with identical bytes
+  {
+    const parent = path.join(root, 'parent-inode');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    let swapped = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        onRepositoryDryRun: () => {
+          if (!swapped) {
+            const staged = findStaged(parent, 'restored');
+            const stagedFile = path.join(staged, ...blobRelPath.split('/'));
+            const replacement = path.join(root, 'restore-inode.tmp');
+            writeFileSync(replacement, readFileSync(stagedFile), { mode: 0o600 });
+            renameSync(replacement, stagedFile);
+            swapped = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(swapped, true);
+    await assert.rejects(lstat(target), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parent), []);
+  }
+
+  // 4. Symlink replacement with identical bytes
+  {
+    const parent = path.join(root, 'parent-symlink');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    const outside = path.join(root, 'restore-outside.blob');
+    let replaced = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        onRepositoryDryRun: () => {
+          if (!replaced) {
+            const staged = findStaged(parent, 'restored');
+            const stagedFile = path.join(staged, ...blobRelPath.split('/'));
+            writeFileSync(outside, readFileSync(stagedFile), { mode: 0o600 });
+            unlinkSync(stagedFile);
+            symlinkSync(outside, stagedFile);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|symlink|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(target), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parent), []);
+  }
+
+  // 5. Hardlink replacement (nlink === 2) with identical bytes
+  {
+    const parent = path.join(root, 'parent-hardlink');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    const outside = path.join(root, 'restore-hardlink.blob');
+    let replaced = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        onRepositoryDryRun: () => {
+          if (!replaced) {
+            const staged = findStaged(parent, 'restored');
+            const stagedFile = path.join(staged, ...blobRelPath.split('/'));
+            writeFileSync(outside, readFileSync(stagedFile), { mode: 0o600 });
+            unlinkSync(stagedFile);
+            linkSync(outside, stagedFile);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|hard.?link|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assert.rejects(lstat(target), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parent), []);
+  }
+
+  // 6. Untracked file injected into staged root after verification
+  {
+    const parent = path.join(root, 'parent-untracked');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    let injected = false;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        onRepositoryDryRun: () => {
+          if (!injected) {
+            const staged = findStaged(parent, 'restored');
+            writeFileSync(path.join(staged, 'unexpected.txt'), 'untracked', { mode: 0o600 });
+            injected = true;
+          }
+        },
+      }),
+      /unexpected root entries|final pre-publication integrity check failed/i,
+    );
+    assert.equal(injected, true);
+    await assert.rejects(lstat(target), { code: 'ENOENT' });
+    assert.deepEqual(await readdir(parent), []);
+  }
+});
+
+test('restoreLocalBackup rejects pre-rename empty target directory collision and reports post-rename identity mismatch with published=true', async (t) => {
+  const root = await tempRoot('folioweave-restore-publish-guard-');
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const sourceRoot = path.join(root, 'projects-v1');
+  const backupPath = path.join(root, 'backup');
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  await releaseLeasedTestProjectRepository(repository);
+  await createLocalBackup(sourceRoot, backupPath);
+
+  // 1. Pre-rename empty directory created at target must not be overwritten by rename
+  {
+    const parent = path.join(root, 'parent-collision');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    let createdIno = -1;
+    await assert.rejects(
+      restoreLocalBackup(backupPath, target, {
+        fault: async (point) => {
+          if (point === 'before-publish-rename') {
+            await mkdir(target, { mode: 0o755 });
+            await chmod(target, 0o755);
+            createdIno = (await lstat(target)).ino;
+          }
+        },
+      }),
+      /changed or already exists/i,
+    );
+    const stat = await lstat(target);
+    assert.equal(stat.ino, createdIno);
+    assert.equal(stat.mode & 0o777, 0o755);
+    assert.deepEqual(await readdir(parent), ['restored']);
+  }
+
+  // 2. Post-rename root identity mismatch throws RestorePostPublishSyncError (published = true) without deleting target
+  {
+    const parent = path.join(root, 'parent-post-rename');
+    await mkdir(parent, { mode: 0o700 });
+    const target = path.join(parent, 'restored');
+    const aside = path.join(root, 'moved-aside');
+    let caught: unknown;
+    try {
+      await restoreLocalBackup(backupPath, target, {
+        fault: async (point) => {
+          if (point === 'after-publish-rename-before-parent-sync') {
+            renameSync(target, aside);
+            await mkdir(target, { mode: 0o700 });
+          }
+        },
+      });
+      assert.fail('expected RestorePostPublishSyncError');
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishSyncError);
+    assert.equal(caught.published, true);
+    assert.match(caught.message, /post-rename verification failed/i);
+    assert.ok((await lstat(target)).isDirectory());
+    assert.ok((await lstat(aside)).isDirectory());
+  }
 });

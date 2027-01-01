@@ -6,13 +6,23 @@ import {
 
 const DEFAULT_TTL_MS = 300_000;
 const MAX_TTL_MS = 86_400_000;
+export const DEFAULT_MAX_SESSIONS = 1024;
 
 /** In-memory host authority. Only the host receives the issue and revoke methods. */
-export function createReadSessionAuthority(options: { binding: ReadBinding; now?: () => number; maxTtlMs?: number }) {
+export function createReadSessionAuthority(options: {
+  binding: ReadBinding;
+  now?: () => number;
+  maxTtlMs?: number;
+  maxSessions?: number;
+}) {
   const binding = ReadBindingSchema.parse(options.binding);
   const maxTtlMs = options.maxTtlMs ?? DEFAULT_TTL_MS;
   if (!Number.isSafeInteger(maxTtlMs) || maxTtlMs <= 0 || maxTtlMs > MAX_TTL_MS) {
     throw new Error('Invalid session lifetime limit');
+  }
+  const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+  if (!Number.isSafeInteger(maxSessions) || maxSessions <= 0) {
+    throw new Error('Invalid session capacity limit');
   }
   const clock = options.now ?? Date.now;
   const sessions = new Map<string, { identity: ReadIdentity; expiresAt: number }>();
@@ -26,6 +36,13 @@ export function createReadSessionAuthority(options: { binding: ReadBinding; now?
     lastTime = Math.max(lastTime, time);
     return lastTime;
   }
+  function sweep(now: number) {
+    for (const [key, session] of sessions) {
+      if (now >= session.expiresAt) {
+        sessions.delete(key);
+      }
+    }
+  }
   function digest(credential: string): string | null {
     if (typeof credential !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(credential)) return null;
     return createHash('sha256').update(credential, 'utf8').digest('hex');
@@ -38,7 +55,10 @@ export function createReadSessionAuthority(options: { binding: ReadBinding; now?
     if (validated.scopes && new Set(validated.scopes).size !== validated.scopes.length) {
       throw new Error('Duplicate session capability scopes');
     }
-    const expiresAt = currentTime() + ttlMs;
+    const now = currentTime();
+    sweep(now);
+    if (sessions.size >= maxSessions) throw new Error('Session capacity reached');
+    const expiresAt = now + ttlMs;
     if (!Number.isSafeInteger(expiresAt)) throw new Error('Invalid session expiry');
     let credential: string;
     let key: string;

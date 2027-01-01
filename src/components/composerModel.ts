@@ -464,6 +464,7 @@ export function evaluateArticleReadiness(input: {
       blockedCount === 0 &&
       ambiguousEmphasisGroupsCount === 0 &&
       missingEmphasisCount === 0 &&
+      resolvedEmphasis.conflictingRunPairs.length === 0 &&
       Boolean(targetStoryId) &&
       styleGroups.length > 0 &&
       missingRolesCount === 0;
@@ -621,6 +622,9 @@ export function buildIssueCompositionProposal(input: {
               legacyArticleEmphasis: articleMapping?.emphasisStyleMappings,
             })
           : readinessItem.resolvedEmphasis;
+      if (resolvedEmphasis.conflictingRunPairs.length > 0) {
+        throw new Error(`COMPOSITION_CHARACTER_STYLE_COMPOSITION_MAPPING_REQUIRED:${article.articleId}`);
+      }
       const roleStyleMappings = styleGroups.map((styleGroup) => {
         const resolvedByPalette = isStyleGroupEmphasisResolvedByPalette(
           styleGroup,

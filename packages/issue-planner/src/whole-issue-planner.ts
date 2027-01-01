@@ -1,3 +1,4 @@
+import { assertBindingContinuity } from './binding-continuity.ts';
 import {
   type AlternativeIssuePlanProposal,
   type ArticleClassificationReport,
@@ -18,6 +19,7 @@ import type { DocxContentLedger } from '../../docx-core/src/content-ledger.ts';
 import { classifyArticleStructure } from './article-classification.ts';
 import {
   computePlacementSchedule,
+  type ExistingArticleBinding,
   validateAndOptimizeIssueBudget,
 } from './budget-optimizer.ts';
 import {
@@ -58,6 +60,7 @@ export interface WholeIssuePlanningInput {
   sectionConstraints?: readonly IssueSectionConstraint[];
   sectionIdByArticleId?: ReadonlyMap<string, string>;
   lockedArticles?: readonly LockedArticleConstraint[];
+  existingBindingsByArticleId?: ReadonlyMap<string, ExistingArticleBinding>;
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
   knownArchetypeIds?: ReadonlySet<string>;
@@ -155,21 +158,45 @@ function buildPlanArticleItems(
   scheduledPlacements: readonly PlannedArticlePlacement[],
   lockedArticleById: ReadonlyMap<string, LockedArticleConstraint>,
   sectionIdByArticleId: ReadonlyMap<string, string> | undefined,
+  existingBindingsByArticleId: ReadonlyMap<string, ExistingArticleBinding> | undefined,
 ): IssuePlanArticleItem[] {
   return scheduledPlacements.map((p) => {
     const lock = lockedArticleById.get(p.articleId);
+    const existing = existingBindingsByArticleId?.get(p.articleId);
+    const targetIssueFileId =
+      lock?.targetIssueFileId !== undefined
+        ? lock.targetIssueFileId
+        : existing?.targetIssueFileId;
+    const targetStoryId =
+      lock?.targetStoryId !== undefined
+        ? lock.targetStoryId
+        : existing?.targetStoryId;
+    assertBindingContinuity(existing, { targetIssueFileId, targetStoryId });
+    const bindingStatus =
+      existing?.targetStoryId && existing.bindingStatus && existing.bindingStatus !== 'unassigned'
+        ? existing.bindingStatus
+        : existing?.bindingStatus === 'confirmed'
+        ? 'confirmed'
+        : p.bindingStatus !== 'unassigned'
+        ? p.bindingStatus
+        : (existing?.bindingStatus ?? p.bindingStatus);
+    const notes =
+      existing?.notes !== undefined && existing.notes.trim().length > 0
+        ? existing.notes
+        : p.notes;
+
     return {
       articleId: p.articleId,
       position: p.position,
       sectionLabel: p.sectionLabel,
       archetypeCandidates: p.archetypeCandidates,
       estimatedPages: p.estimatedPages,
-      ...(lock?.targetIssueFileId !== undefined ? { targetIssueFileId: lock.targetIssueFileId } : {}),
-      ...(lock?.targetStoryId !== undefined ? { targetStoryId: lock.targetStoryId } : {}),
-      bindingStatus: p.bindingStatus,
+      ...(targetIssueFileId !== undefined ? { targetIssueFileId } : {}),
+      ...(targetStoryId !== undefined ? { targetStoryId } : {}),
+      bindingStatus,
       locked: p.locked,
       reviewRequired: p.reviewRequired,
-      notes: p.notes,
+      notes,
       ...(sectionIdByArticleId?.has(p.articleId) ? { sectionId: p.sectionId } : {}),
     };
   });
@@ -268,6 +295,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     primarySchedule.scheduledPlacements,
     lockedArticleById,
     input.sectionIdByArticleId,
+    input.existingBindingsByArticleId,
   );
   const primaryPlan = buildPrimaryVersionedPlan(input, planArticles, sectionConstraints);
 
@@ -277,6 +305,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     sectionConstraints,
     sectionConstraintsUseStableIds: Boolean(input.sectionIdByArticleId),
     lockedArticles,
+    existingBindingsByArticleId: input.existingBindingsByArticleId,
     knownArticleIds: input.knownArticleIds,
     requireAllKnownArticles: input.requireAllKnownArticles,
     knownArchetypeIds: input.knownArchetypeIds,

@@ -1392,6 +1392,9 @@ export async function buildTurkishMultiPageSyntheticPair(options?: {
     typography,
     existingTotalPageCount: baseReport.counts.pages,
     pageBoundsPt: basePage.rawBounds,
+    reservedFrameIds: baseReport.textFrames.map((frame) => frame.frameId),
+    reservedPageIds: baseReport.spreads.flatMap((spread) => spread.pages.map((page) => page.pageId)),
+    reservedSpreadIds: baseReport.spreads.map((spread) => spread.spreadId),
     planRevision,
     sourceDocumentSha256: baseIdmlSha256,
     policy: {
@@ -1412,14 +1415,10 @@ export async function buildTurkishMultiPageSyntheticPair(options?: {
   });
 
   if (overflowLayout.status !== 'fit' || overflowLayout.hasOverset) {
-    throw new Error(
-      `buildTurkishMultiPageSyntheticPair overflowLayout failed: status=${overflowLayout.status}`
-    );
+    throw new Error(`buildTurkishMultiPageSyntheticPair overflowLayout failed: status=${overflowLayout.status}`);
   }
   if (overflowLayout.totalPagesUsed < 2) {
-    throw new Error(
-      `buildTurkishMultiPageSyntheticPair expected >= 2 pages, got ${overflowLayout.totalPagesUsed}`
-    );
+    throw new Error(`buildTurkishMultiPageSyntheticPair expected >= 2 pages, got ${overflowLayout.totalPagesUsed}`);
   }
 
   const composedResult = await composeMultiFrameIdmlFromOverflowLayout(

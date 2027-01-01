@@ -34,7 +34,7 @@ function hasOnly(node: Node, ...names: string[]) {
 }
 
 function content(node: Node) {
-  return getChildren(node).filter(child => !('#text' in child && /^[ \t\r\n]*$/.test(child['#text'])));
+  return getChildren(node).filter(child => !(typeof child['#text'] === 'string' && /^[ \t\r\n]*$/.test(child['#text'])));
 }
 
 function rootOf(parts: Parts, path: string, name: string) {

@@ -10,16 +10,34 @@ import {
 } from '../../../packages/contracts/src/index.ts';
 import { deriveArchetypesFromIdml } from '../../../packages/issue-planner/src/index.ts';
 import {
+  auditTurkishTypography,
+  detectUnicodeScriptsAndDirection,
+  type ScriptDirectionalityReport,
+  type TurkishTypographyAuditReport,
+} from '../../../packages/issue-planner/src/server-guards.ts';
+import {
   PersistedProjectDesignDnaState,
   ProjectDesignDnaSummary,
   buildProjectDesignDnaSummary,
 } from '../design-dna-state.ts';
+
+export interface ArticleTypographyDirectionAudit {
+  articleId: string;
+  sourceFileId: string;
+  sourceSha256: string;
+  turkishTypography: TurkishTypographyAuditReport;
+  scriptDirectionality: ScriptDirectionalityReport;
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+  nativeLayoutVerified: false;
+}
 
 export interface ProjectWorkspaceSnapshot {
   project: ProjectRecord;
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
+  articleTypographyAudits?: Record<string, ArticleTypographyDirectionAudit>;
   issuePlans: VersionedIssuePlan[];
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
@@ -42,6 +60,36 @@ export interface ProjectProjectionState {
   readonly issueCompositions: ReadonlyMap<string, IssueCompositionRecord>;
   readonly designDnaStates: ReadonlyMap<string, PersistedProjectDesignDnaState>;
   readonly derivedArchetypeCache: Map<string, DerivedArchetypeCacheEntry>;
+  readonly articleTypographyAudits: Map<string, ArticleTypographyDirectionAudit>;
+}
+
+export function computeArticleTypographyAudit(
+  article: StructuredArticle,
+): ArticleTypographyDirectionAudit {
+  const proseText = article.segments.map((segment) => segment.text).join('\n');
+  return {
+    articleId: article.articleId,
+    sourceFileId: article.sourceFileId,
+    sourceSha256: article.sourceSha256,
+    turkishTypography: auditTurkishTypography(proseText),
+    scriptDirectionality: detectUnicodeScriptsAndDirection(proseText),
+    proseUnchanged: true,
+    nativeHyphenationVerified: false,
+    nativeLayoutVerified: false,
+  };
+}
+
+export function getArticleTypographyAuditFromCache(
+  cache: Map<string, ArticleTypographyDirectionAudit>,
+  article: StructuredArticle,
+): ArticleTypographyDirectionAudit {
+  const cached = cache.get(article.articleId);
+  if (cached && cached.sourceSha256 === article.sourceSha256) {
+    return cached;
+  }
+  const computed = computeArticleTypographyAudit(article);
+  cache.set(article.articleId, computed);
+  return computed;
 }
 
 export function getDerivedArchetypesForReport(
@@ -157,6 +205,13 @@ export function getProjectWorkspaceSnapshotProjection(
   const articles = Array.from(state.articles.values()).filter((a) =>
     fileIds.has(a.sourceFileId),
   );
+  const articleTypographyAudits: Record<string, ArticleTypographyDirectionAudit> = {};
+  for (const article of articles) {
+    articleTypographyAudits[article.articleId] = getArticleTypographyAuditFromCache(
+      state.articleTypographyAudits,
+      article,
+    );
+  }
   const issuePlans = Array.from(state.issuePlans.values()).filter(
     (p) => p.projectId === projectId,
   );
@@ -183,6 +238,7 @@ export function getProjectWorkspaceSnapshotProjection(
     files,
     idmlReports,
     articles,
+    articleTypographyAudits,
     issuePlans,
     issueCompositions,
     designProfile: workspaceDesignProfile,

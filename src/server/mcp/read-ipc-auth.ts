@@ -7,7 +7,9 @@ import { ReadBindingSchema } from './read-contract.ts';
 import {
   READ_IPC_HANDSHAKE_MS,
   READ_IPC_MAX_CONNECTIONS,
+  READ_IPC_MAX_REVALIDATION_LOOKUPS,
   type ReadIpcHostOptions,
+  type ReadIpcSession,
 } from './read-ipc-contract.ts';
 import {
   assertPrivateReadIpcDirectory as privateDirectory,
@@ -26,6 +28,13 @@ import { createReadSourceWorkGroup } from './read-service.ts';
 
 export { connectReadIpc };
 
+export class ReadIpcLookupUnavailableError extends Error {
+  constructor(message = 'Read IPC session lookup unavailable') {
+    super(message);
+    this.name = 'ReadIpcLookupUnavailableError';
+  }
+}
+
 export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ close(): Promise<void> }> {
   const binding = ReadBindingSchema.parse(options.binding);
   await privateDirectory(options.socketPath);
@@ -36,16 +45,29 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
   const sockets = new Set<Socket>();
   const sessions = new Set<{ close(): Promise<void> }>();
   const sourceWork = createReadSourceWorkGroup();
-  // A disconnected socket cannot cancel an arbitrary host resolver. Keep its
-  // slot until it settles, including lookups made during read revalidation.
-  const lookups = new Set<Promise<unknown>>();
+  // A disconnected socket cannot cancel an arbitrary host resolver. Keep each
+  // lookup charged until it settles, while isolating authenticated per-RPC
+  // revalidation from unauthenticated handshakes.
+  const handshakeLookups = new Set<Promise<unknown>>();
+  const revalidationLookups = new Set<Promise<unknown>>();
   let closing = false;
-  function resolveSession(id: string) {
-    if (closing || lookups.size >= READ_IPC_MAX_CONNECTIONS) return Promise.resolve(null);
+  function resolveInPool(
+    pool: Set<Promise<unknown>>,
+    limit: number,
+    id: string,
+  ): Promise<ReadIpcSession | null> {
+    if (closing || pool.size >= limit) return Promise.reject(new ReadIpcLookupUnavailableError());
     const work = Promise.resolve().then(() => options.resolveSession(id));
-    lookups.add(work);
-    void work.then(() => lookups.delete(work), () => lookups.delete(work));
+    pool.add(work);
+    const release = () => { pool.delete(work); };
+    void work.then(release, release);
     return work;
+  }
+  function resolveHandshake(id: string): Promise<ReadIpcSession | null> {
+    return resolveInPool(handshakeLookups, READ_IPC_MAX_CONNECTIONS, id);
+  }
+  function resolveRevalidation(id: string): Promise<ReadIpcSession | null> {
+    return resolveInPool(revalidationLookups, READ_IPC_MAX_REVALIDATION_LOOKUPS, id);
   }
   const server = createServer(socket => {
     socket.on('error', () => {});
@@ -65,7 +87,7 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
         const hello = Hello.parse(await channel.receive());
         if (!isDeepStrictEqual(hello.binding, binding)) fail();
         sessionId = hello.sessionId;
-        const resolved = await resolveSession(sessionId);
+        const resolved = await resolveHandshake(sessionId);
         if (socket.destroyed || closing) fail();
         if (!resolved || !Token.safeParse(resolved.secret).success) fail();
         const identity = await options.authority.channel(resolved.readCredential).resolveIdentity();
@@ -81,12 +103,25 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
       });
       if (socket.destroyed || closing || !credential || !secret || !sessionId) fail();
       const initialCredential = credential, initialSecret = secret, initialId = sessionId;
+      let inFlightRevalidation: Promise<ReadIpcSession | null> | undefined;
+      function revalidateSession(): Promise<ReadIpcSession | null> {
+        if (closing) return Promise.reject(new ReadIpcLookupUnavailableError());
+        if (inFlightRevalidation) return inFlightRevalidation;
+        if (revalidationLookups.size >= READ_IPC_MAX_REVALIDATION_LOOKUPS) {
+          return Promise.reject(new ReadIpcLookupUnavailableError());
+        }
+        const work = resolveRevalidation(initialId);
+        inFlightRevalidation = work;
+        const clear = () => { if (inFlightRevalidation === work) inFlightRevalidation = undefined; };
+        void work.then(clear, clear);
+        return work;
+      }
       const authority = {
         ...options.authority,
         channel: (provided: string) => ({
           async resolveIdentity() {
             if (provided !== initialCredential) return null;
-            const current = await resolveSession(initialId);
+            const current = await revalidateSession();
             if (!current || current.readCredential !== initialCredential ||
               !equal(current.secret, initialSecret)) return null;
             return options.authority.channel(initialCredential).resolveIdentity();
@@ -138,11 +173,12 @@ export async function listenReadIpc(options: ReadIpcHostOptions): Promise<{ clos
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       const sourceError = await sourceDrain;
       if (sourceError) throw sourceError;
-      if (lookups.size) {
+      const pendingLookups = [...handshakeLookups, ...revalidationLookups];
+      if (pendingLookups.length) {
         let timer: NodeJS.Timeout | undefined;
         try {
           await Promise.race([
-            Promise.allSettled([...lookups]),
+            Promise.allSettled(pendingLookups),
             new Promise<never>((_, reject) => {
               timer = setTimeout(() => reject(new Error('Read IPC shutdown has unresolved session work')), READ_IPC_HANDSHAKE_MS);
             }),

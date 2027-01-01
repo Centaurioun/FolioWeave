@@ -89,16 +89,93 @@ test('overview file and plan arrays succeed at caps and fail closed above them',
   repo.getProjectOverview = original;
 }));
 
-test('oversized and invalid repository output records fail closed with structured errors', async () => withRepository(async (repo) => {
+test('legacy oversized display metadata is normalized safely while invalid records fail closed', async () => withRepository(async (repo) => {
   const { client } = await connected(repo);
-  const original = repo.listProjects.bind(repo);
+  const originalList = repo.listProjects.bind(repo);
   const originalOverview = repo.getProjectOverview.bind(repo);
-  repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'x'.repeat(513), publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
-  const badList = await client.callTool({ name: 'list_projects', arguments: {} });
-  assert.equal(badList.isError, true);
-  assert.equal((badList.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
 
-  // Byte cap enforcement on list_projects (> 32,768 bytes with <= 100 projects)
+  const oversizedName = `a${'😀'.repeat(150)}`;
+  const oversizedPublication = `b${'Ş'.repeat(600)}`;
+  repo.listProjects = (() => [{
+    projectId: 'proj-legacy-1',
+    name: oversizedName,
+    publicationTitle: oversizedPublication,
+    createdAt: new Date().toISOString(),
+    isSampleData: false,
+  }]) as typeof repo.listProjects;
+
+  const listResult = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(listResult.isError, undefined);
+  const listed = JSON.parse((listResult.content as Array<{ text: string }>)[0].text) as Array<{
+    projectId: string; name: string; publicationTitle: string;
+  }>;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]!.projectId, 'proj-legacy-1');
+  assert.ok(listed[0]!.name.length <= 256);
+  assert.equal(Buffer.from(listed[0]!.name, 'utf8').toString('utf8'), listed[0]!.name);
+  assert.equal(listed[0]!.publicationTitle.length, 512);
+
+  // Invalid structural record (invalid/empty projectId) still fails closed via safeParse without throwing.
+  repo.listProjects = (() => [{
+    projectId: 'x'.repeat(129),
+    name: 'Synthetic',
+    publicationTitle: 'Synthetic',
+    createdAt: new Date().toISOString(),
+    isSampleData: false,
+  }]) as typeof repo.listProjects;
+  const invalidListResult = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.equal(invalidListResult.isError, true);
+  assert.equal((invalidListResult.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
+
+  repo.listProjects = originalList;
+  const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
+  const base = repo.getProjectOverview(project.projectId)!;
+
+  // Legacy oversized overview metadata stays available and preserves exact IDs.
+  const oversizedPlan = {
+    ...base.issuePlans[0]!,
+    issueTitle: `c${'😀'.repeat(300)}`,
+    issueNumber: '9'.repeat(64),
+  };
+  repo.getProjectOverview = (() => ({
+    ...base,
+    project: {
+      ...base.project,
+      name: oversizedName,
+      publicationTitle: oversizedPublication,
+    },
+    issuePlans: [oversizedPlan],
+  })) as typeof repo.getProjectOverview;
+  const overviewResult = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(overviewResult.isError, undefined);
+  const overview = JSON.parse((overviewResult.content as Array<{ text: string }>)[0].text) as {
+    project: { projectId: string; name: string; publicationTitle: string };
+    issuePlans: Array<{ planId: string; issueTitle: string; issueNumber: string }>;
+  };
+  assert.equal(overview.project.projectId, project.projectId);
+  assert.ok(overview.project.name.length <= 256);
+  assert.equal(Buffer.from(overview.project.name, 'utf8').toString('utf8'), overview.project.name);
+  assert.equal(overview.project.publicationTitle.length, 512);
+  assert.equal(overview.issuePlans[0]!.planId, oversizedPlan.planId);
+  assert.ok(overview.issuePlans[0]!.issueTitle.length <= 512);
+  assert.equal(Buffer.from(overview.issuePlans[0]!.issueTitle, 'utf8').toString('utf8'), overview.issuePlans[0]!.issueTitle);
+  assert.equal(overview.issuePlans[0]!.issueNumber.length, 32);
+
+  // Invalid file status still fails closed with structured isError.
+  const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
+  repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
+  const badOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
+  assert.equal(badOverview.isError, true);
+  assert.equal((badOverview.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
+  repo.getProjectOverview = originalOverview;
+}));
+
+test('oversized repository outputs exceeding byte caps fail closed with RESULT_TOO_LARGE', async () => withRepository(async (repo) => {
+  const { client } = await connected(repo);
+  const originalList = repo.listProjects.bind(repo);
+  const originalOverview = repo.getProjectOverview.bind(repo);
+
+  // Byte cap enforcement on list_projects (> maxListBytes with <= 100 projects)
   repo.listProjects = (() =>
     Array.from({ length: 80 }, (_, idx) => ({
       projectId: `proj-${idx}`,
@@ -112,14 +189,9 @@ test('oversized and invalid repository output records fail closed with structure
   assert.equal(oversizedList.isError, true);
   assert.equal((oversizedList.content as Array<{ text: string }>)[0].text, 'RESULT_TOO_LARGE');
 
-  repo.listProjects = (() => [{ projectId: 'proj-invalid', name: 'Synthetic', publicationTitle: 'Synthetic', createdAt: new Date().toISOString(), isSampleData: false }]) as typeof repo.listProjects;
+  repo.listProjects = originalList;
   const project = repo.createProject({ name: 'Safe', publicationTitle: 'Safe' });
   const base = originalOverview(project.projectId)!;
-  const fakeFile = { fileId: 'file-12345678', projectId: project.projectId, kind: 'idml', sizeBytes: 1, sha256: 'a'.repeat(64), status: 'mystery', proofKind: 'none', isSampleData: false };
-  repo.getProjectOverview = (() => ({ ...base, files: [fakeFile] })) as unknown as typeof repo.getProjectOverview;
-  const badOverview = await client.callTool({ name: 'get_project_overview', arguments: { projectId: project.projectId } });
-  assert.equal(badOverview.isError, true);
-  assert.equal((badOverview.content as Array<{ text: string }>)[0].text, 'INVALID_PROJECTION');
 
   // Byte cap enforcement on get_project_overview (> maxOverviewBytes within array limits)
   const validLongPlan = {
@@ -136,6 +208,5 @@ test('oversized and invalid repository output records fail closed with structure
   assert.equal(oversizedOverview.isError, true);
   assert.equal((oversizedOverview.content as Array<{ text: string }>)[0].text, 'RESULT_TOO_LARGE');
 
-  repo.listProjects = original;
   repo.getProjectOverview = originalOverview;
 }));

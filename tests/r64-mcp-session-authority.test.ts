@@ -78,3 +78,36 @@ test('revocation during a pending source read prevents disclosure', async () => 
   assert.equal('data' in result, false);
   authority.close();
 });
+
+test('session authority enforces maxSessions capacity and sweeps expired sessions on issue', async () => {
+  assert.throws(() => createReadSessionAuthority({ binding, maxSessions: 0 }), /Invalid session capacity limit/);
+  assert.throws(() => createReadSessionAuthority({ binding, maxSessions: -1 }), /Invalid session capacity limit/);
+  assert.throws(() => createReadSessionAuthority({ binding, maxSessions: 1.5 }), /Invalid session capacity limit/);
+
+  let time = 1_000;
+  const authority = createReadSessionAuthority({ binding, now: () => time, maxTtlMs: 1_000, maxSessions: 2 });
+  const first = authority.issue(identity, 50);
+  const second = authority.issue(identity, 100);
+
+  // At capacity while both sessions are active.
+  assert.throws(() => authority.issue(identity, 50), /Session capacity reached/);
+
+  // Advancing past the first session's expiry lets issue() sweep it even though resolveIdentity() was never called.
+  time = 1_050;
+  const third = authority.issue(identity, 100);
+  assert.ok(await authority.channel(second).resolveIdentity());
+  assert.ok(await authority.channel(third).resolveIdentity());
+  // Monotonic clock prevents expired first token from reviving even if underlying clock moves backward.
+  time = 1_010;
+  assert.equal(await authority.channel(first).resolveIdentity(), null);
+
+  // Still at capacity (second + third active).
+  assert.throws(() => authority.issue(identity, 50), /Session capacity reached/);
+
+  // Explicit revocation frees a slot immediately.
+  authority.revoke(second);
+  const fourth = authority.issue(identity, 50);
+  assert.ok(await authority.channel(fourth).resolveIdentity());
+  assert.equal(await authority.channel(second).resolveIdentity(), null);
+  authority.close();
+});
