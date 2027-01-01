@@ -176,6 +176,60 @@ export function inspectRestoreQuarantineMarker(dataRoot: string): RestoreQuarant
   return { quarantined: false };
 }
 
+const RESTORE_REPROVISION_REQUIRED_MESSAGE =
+  'RESTORE_REPROVISION_REQUIRED: Restored data root is quarantined pending offline reprovisioning. ' +
+  'Start with readOnly: true to inspect restored projects and jobs, or run ' +
+  '`tools/local-backup.ts reprovision-restored <data-root> [--init-missing]` while the server is stopped.';
+
+const WORKSPACE_WRITE_CAPABILITY_BRAND = Symbol('FolioWeaveVerifiedNonQuarantinedWorkspace');
+
+/** Opaque, non-serializable capability minted only after verifying a data root is not quarantined. */
+export interface VerifiedNonQuarantinedWorkspaceCapability {
+  readonly [WORKSPACE_WRITE_CAPABILITY_BRAND]: true;
+  readonly dataRoot: string;
+  toJSON(): never;
+}
+
+const verifiedWorkspaceCapabilities = new WeakMap<VerifiedNonQuarantinedWorkspaceCapability, string>();
+
+function createRestoreReprovisionRequiredError(): Error {
+  return new Error(RESTORE_REPROVISION_REQUIRED_MESSAGE);
+}
+
+export function verifyNonQuarantinedWorkspaceCapability(
+  dataRoot: string,
+): VerifiedNonQuarantinedWorkspaceCapability {
+  const resolvedRoot = path.resolve(dataRoot);
+  if (inspectRestoreQuarantineMarker(resolvedRoot).quarantined) {
+    throw createRestoreReprovisionRequiredError();
+  }
+  const capability: VerifiedNonQuarantinedWorkspaceCapability = Object.freeze({
+    [WORKSPACE_WRITE_CAPABILITY_BRAND]: true as const,
+    dataRoot: resolvedRoot,
+    toJSON(): never {
+      throw new Error('WORKSPACE_QUARANTINE_CAPABILITY_NOT_SERIALIZABLE');
+    },
+  });
+  verifiedWorkspaceCapabilities.set(capability, resolvedRoot);
+  return capability;
+}
+
+export function assertVerifiedNonQuarantinedWorkspaceCapability(
+  capability: VerifiedNonQuarantinedWorkspaceCapability | undefined,
+  dataRoot: string,
+): void {
+  const resolvedRoot = path.resolve(dataRoot);
+  const boundRoot = capability ? verifiedWorkspaceCapabilities.get(capability) : undefined;
+  if (!boundRoot || boundRoot !== resolvedRoot) {
+    throw new Error(
+      'WORKSPACE_QUARANTINE_CAPABILITY_REQUIRED: writable store initialization requires a verified non-quarantined workspace capability',
+    );
+  }
+  if (inspectRestoreQuarantineMarker(boundRoot).quarantined) {
+    throw createRestoreReprovisionRequiredError();
+  }
+}
+
 export function resolveStartupRestoreQuarantine(params: {
   dataRoot: string;
   readOnly: boolean;
@@ -183,11 +237,7 @@ export function resolveStartupRestoreQuarantine(params: {
 }): { restoreQuarantine: boolean; executionAuthorityRoot: string } {
   const restoreQuarantine = inspectRestoreQuarantineMarker(params.dataRoot).quarantined;
   if (restoreQuarantine && !params.readOnly) {
-    throw new Error(
-      'RESTORE_REPROVISION_REQUIRED: Restored data root is quarantined pending offline reprovisioning. ' +
-      'Start with readOnly: true to inspect restored projects and jobs, or run ' +
-      '`tools/local-backup.ts reprovision-restored <data-root> [--init-missing]` while the server is stopped.',
-    );
+    throw createRestoreReprovisionRequiredError();
   }
   const defaultAuthorityRoot = resolveDefaultExecutionAuthorityRoot(params.dataRoot);
   const selectedAuthorityRoot = restoreQuarantine
@@ -270,17 +320,33 @@ function ensureAutoExecutionAuthorityRoot(params: {
   }).then(() => undefined);
 }
 
-export async function initializeAutoModeAuthority(params: {
+interface AutoModeAuthorityBaseParams {
   dataRoot: string;
   executionAuthorityRoot: string;
   explicitAuthorityRoot: boolean;
   envApprovalHmacKey?: string;
   automaticLocal: boolean;
-  readOnly: boolean;
   restoreQuarantine?: boolean;
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
-}): Promise<string | undefined> {
+}
+
+export type InitializeAutoModeAuthorityParams =
+  | (AutoModeAuthorityBaseParams & {
+      readOnly: true;
+      workspaceCapability?: VerifiedNonQuarantinedWorkspaceCapability;
+    })
+  | (AutoModeAuthorityBaseParams & {
+      readOnly: false;
+      workspaceCapability: VerifiedNonQuarantinedWorkspaceCapability;
+    });
+
+export async function initializeAutoModeAuthority(
+  params: InitializeAutoModeAuthorityParams,
+): Promise<string | undefined> {
+  if (!params.readOnly) {
+    assertVerifiedNonQuarantinedWorkspaceCapability(params.workspaceCapability, params.dataRoot);
+  }
   if (params.restoreQuarantine) return undefined;
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
@@ -294,9 +360,8 @@ export async function initializeAutoModeAuthority(params: {
   return approvalHmacKey;
 }
 
-export interface BoundStoreInputs {
+interface BoundStoreBaseInputs {
   dataRoot: string;
-  readOnly: boolean;
   writerFenceToken?: WriterFenceToken;
   repository: ProjectRepository;
   now?: () => number;
@@ -305,6 +370,16 @@ export interface BoundStoreInputs {
   approvalStore?: LocalApprovalStore;
   claimJournal?: ApprovalClaimJournal;
 }
+
+export type BoundStoreInputs =
+  | (BoundStoreBaseInputs & {
+      readOnly: true;
+      workspaceCapability?: VerifiedNonQuarantinedWorkspaceCapability;
+    })
+  | (BoundStoreBaseInputs & {
+      readOnly: false;
+      workspaceCapability: VerifiedNonQuarantinedWorkspaceCapability;
+    });
 
 function bindStoreFenceTokens(
   stores: {
@@ -352,6 +427,9 @@ async function loadAndRecoverBoundStores(
 
 export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
   const { dataRoot, readOnly, writerFenceToken, repository, now } = inputs;
+  if (!readOnly) {
+    assertVerifiedNonQuarantinedWorkspaceCapability(inputs.workspaceCapability, dataRoot);
+  }
   const fenceOption = writerFenceToken ? { fenceToken: writerFenceToken } : {};
   const nowOption = now ? { now } : {};
   const jobStore = inputs.jobStore ?? new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'), {

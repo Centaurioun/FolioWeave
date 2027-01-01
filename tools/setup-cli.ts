@@ -13,17 +13,11 @@ import { resolveLocalExecutionMode } from '../src/server/local-pairing.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import {
   getDefaultDataRoot,
-  initializeAutoModeAuthority,
-  initializeBoundServerStores,
   resolveDefaultExecutionAuthorityRoot,
 } from '../r01/server-startup-helpers.ts';
-import { ProjectRepository } from '../src/server/repository.ts';
-import {
-  acquireProjectWriterLease,
-  bindProjectRepository,
-  getProjectWriterFenceToken,
-  withProjectWriterOperation,
-} from '../src/server/writer-authority.ts';
+import type { ProjectRepository } from '../src/server/repository.ts';
+import { openWritableWorkspace } from '../src/server/workspace-access.ts';
+import { withProjectWriterOperation } from '../src/server/writer-authority.ts';
 import {
   POPPLER_BINARIES,
   buildClientEnv,
@@ -597,40 +591,39 @@ async function seedSampleInboxIfPresent(inboxDir: string): Promise<string[]> {
 }
 
 async function initializeWorkspaceOnDisk(params: { dataDir: string; mode: SetupLocalMode; withSample: boolean; inboxDir?: string }) {
-  await ensurePrivateDirectory(params.dataDir);
-  preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: params.dataDir } });
-  const lease = await acquireProjectWriterLease(params.dataDir, { createRoot: true, adjustRootPermissions: true });
+  const workspace = await openWritableWorkspace({
+    dataRoot: params.dataDir,
+    createRoot: true,
+    adjustRootPermissions: true,
+    beforeAcquireLease: async () => {
+      await ensurePrivateDirectory(params.dataDir);
+      preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: params.dataDir } });
+    },
+    initializeAuthority: {
+      automaticLocal: params.mode === 'auto',
+      explicitAuthorityRoot: false,
+    },
+    initializeStores: true,
+    withinWriterOperation: true,
+  });
   try {
-    const repository = new ProjectRepository(path.join(params.dataDir, 'projects-v1'));
-    bindProjectRepository(lease, repository);
-    const executionAuthorityRoot = resolveDefaultExecutionAuthorityRoot(params.dataDir);
-    let approvalKeyConfigured = false;
-    let sampleProjectId: string | null = null;
-
-    await withProjectWriterOperation(repository, async () => {
-      await repository.ensureInitialized();
-      const writerFenceToken = getProjectWriterFenceToken(repository);
-      approvalKeyConfigured = Boolean(await initializeAutoModeAuthority({
-        dataRoot: params.dataDir,
-        executionAuthorityRoot,
-        explicitAuthorityRoot: false,
-        automaticLocal: params.mode === 'auto',
-        readOnly: false,
-        repository,
-        writerFenceToken,
-      }));
-      await initializeBoundServerStores({ dataRoot: params.dataDir, readOnly: false, writerFenceToken, repository });
-      sampleProjectId = params.withSample
-        ? await seedSampleProjectIfMissing(repository)
-        : (repository.listProjects().find((p) => p.isSampleData)?.projectId ?? null);
-    });
-
+    const sampleProjectId = await withProjectWriterOperation(workspace.repository, async () => (
+      params.withSample
+        ? seedSampleProjectIfMissing(workspace.repository)
+        : (workspace.repository.listProjects().find((p) => p.isSampleData)?.projectId ?? null)
+    ));
     const canSeedInbox = params.withSample && Boolean(params.inboxDir)
       && !isOverlappingDirectory(path.resolve(params.inboxDir!), params.dataDir);
     const seededInboxFiles = canSeedInbox ? await seedSampleInboxIfPresent(path.resolve(params.inboxDir!)) : [];
-    return { dataDir: params.dataDir, executionAuthorityRoot, approvalKeyConfigured, sampleProjectId, seededInboxFiles };
+    return {
+      dataDir: params.dataDir,
+      executionAuthorityRoot: workspace.executionAuthorityRoot,
+      approvalKeyConfigured: Boolean(workspace.approvalHmacKey),
+      sampleProjectId,
+      seededInboxFiles,
+    };
   } finally {
-    await lease.release();
+    await workspace.release();
   }
 }
 
