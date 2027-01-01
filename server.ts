@@ -106,6 +106,8 @@ export interface AppServerOptions {
   agentProposalsEnabled?: boolean;
   /** Optional explicit per-boot proposal session capability token for MCP loopback writes. */
   proposalSessionToken?: string;
+  /** Optional explicit private inbox directory for MCP profile/source imports. */
+  inboxDir?: string;
   /** Canonical loopback origin (`http://127.0.0.1:<port>`) matching the active listening port; defaults to `http://127.0.0.1:<port|3000>` when omitted. */
   nativeDiscoveryEndpointOrigin?: string;
   /** Test seam; never configured by production callers. */
@@ -319,6 +321,8 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     app,
     repository,
     dataRoot,
+    inboxDir: options.inboxDir,
+    automaticLocal,
     agentProposalsEnabled,
     proposalSessionToken,
     isStandardLoopbackApiRequest: originGuards.isStandardLoopbackApiRequest,

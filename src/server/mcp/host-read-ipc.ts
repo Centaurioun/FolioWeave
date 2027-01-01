@@ -24,9 +24,11 @@ import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
 import { registerImagePlanning } from './image-planning.ts';
 import { registerIssuePlanning } from './issue-planning.ts';
 import { registerIssueWorkflow } from './issue-workflow.ts';
+import { registerJointPlanning } from './joint-planning.ts';
 import { registerManuscriptTools } from './manuscripts.ts';
 import { registerProduction } from './production.ts';
 import { registerPublicationDesign } from './publication-design.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
 import {
   READ_MAX_GRANTS,
   READ_SCHEMA_VERSION,
@@ -185,14 +187,20 @@ async function createReadOnlySuiteHostSession(options: {
     proposals: options.agentProposalsEnabled,
     inbox: options.inboxConfigured,
   };
+  const requiresEditorApproval = async () =>
+    !(options.agentProposalsEnabled && await automaticDraftMode(options.canonicalDataDir, process.env));
   registerManuscriptTools(server, authorizedRead);
-  registerPublicationDesign(server, authorizedRead);
+  registerPublicationDesign(server, authorizedRead, {
+    root: options.canonicalDataDir,
+    writable: false,
+  });
   registerIssuePlanning(server, authorizedRead);
+  registerJointPlanning(server, authorizedRead);
   registerEditorialDiagnostics(server, authorizedRead);
   registerIssueWorkflow(server, authorizedRead, suiteFlags);
   registerProduction(server, authorizedRead, suiteFlags, undefined);
-  registerComposition(server, authorizedRead, undefined);
-  registerImagePlanning(server, authorizedRead, undefined);
+  registerComposition(server, authorizedRead, undefined, requiresEditorApproval);
+  registerImagePlanning(server, authorizedRead, undefined, requiresEditorApproval);
 
   if (options.agentProposalsEnabled) {
     registerAgentProposalReadTools(server, options.canonicalDataDir, authorizedRead);

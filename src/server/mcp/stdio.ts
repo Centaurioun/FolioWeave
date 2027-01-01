@@ -7,8 +7,13 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
-import { localDraftWriterRunning } from '../agent-proposal-store.ts';
+import {
+  CallToolRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
+  ListToolsRequestSchema,
+  type Tool,
+} from '@modelcontextprotocol/sdk/types.js';
 import { registerAgentProposalWriteTools } from './agent-proposals.ts';
 import { registerCompositionWriteTools } from './composition.ts';
 import { loadHostMcpSession } from './host-read-ipc.ts';
@@ -17,12 +22,14 @@ import { registerInbox } from './inbox.ts';
 import { createLoopbackWriteClient } from './loopback-write-client.ts';
 import { registerNativeStageExecutionWriteTools } from './neon106/native-stage-tools.ts';
 import { registerProductionDraftWriteTools } from './production-drafts.ts';
+import { registerProductionGuide } from './production-guide.ts';
 import { registerProductionRunWriteTools } from './production-runs.ts';
+import { registerPublicationDesignWriteTools } from './publication-design.ts';
 import { READ_BOUNDARY } from './read-boundary.ts';
 import { connectReadIpc } from './read-ipc-auth.ts';
 import { READ_IPC_SUITE_MAX_FRAME } from './read-ipc-contract.ts';
 import { createReadIpcRpcTransport } from './read-ipc-frames.ts';
-import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
 import {
   formatPreflightError,
   McpPreflightError,
@@ -83,6 +90,48 @@ function assertWorkspaceInitializedMarker(preflight: ValidatedMcpDataDir): void 
   }
 }
 
+const PROPOSAL_GATED_READ_TOOLS = new Set([
+  'list_issue_runs',
+  'inspect_native_draft',
+  'get_proposal_status',
+  'lookup_proposal_key',
+  'list_interrupted_requests',
+  'inspect_proposal_effects',
+]);
+
+function alignNextIssueStepReply(
+  reply: Awaited<ReturnType<Client['callTool']>>,
+  clientAutomatic: boolean,
+): Awaited<ReturnType<Client['callTool']>> {
+  if (reply.isError || !Array.isArray(reply.content) || reply.content.length !== 1) return reply;
+  const first = reply.content[0] as { type?: string; text?: string };
+  if (first?.type !== 'text' || typeof first.text !== 'string') return reply;
+  try {
+    const parsed = JSON.parse(first.text) as Record<string, unknown>;
+    const features = parsed.features as Record<string, unknown> | undefined;
+    if (!features || typeof features.automaticLocal !== 'boolean' || features.automaticLocal === clientAutomatic) {
+      return reply;
+    }
+    features.automaticLocal = clientAutomatic;
+    const pending = Array.isArray(parsed.pending) ? parsed.pending as Array<{ state?: string }> : [];
+    if (pending.length > 0) {
+      const hasProject = typeof parsed.projectId === 'string';
+      if (hasProject) {
+        parsed.step = clientAutomatic ? 'reconcile-request' : 'await-editor';
+      } else {
+        const uncertain = clientAutomatic || pending.some((item) => item.state !== 'pending');
+        parsed.step = uncertain ? 'reconcile-creation' : 'await-editor';
+        const tools = uncertain ? ['get_proposal_status', 'inspect_proposal_effects'] : ['get_proposal_status'];
+        if (typeof parsed.publications === 'number' && parsed.publications > 0) tools.push('list_project_page');
+        parsed.tools = tools;
+      }
+    }
+    return { ...reply, content: [{ type: 'text', text: JSON.stringify(parsed) }] };
+  } catch {
+    return reply;
+  }
+}
+
 async function listAllTools(client: Client): Promise<Tool[]> {
   const tools: Tool[] = [];
   let cursor: string | undefined;
@@ -119,11 +168,12 @@ export async function startStdioMcpServer(
       preflight.source,
     );
   }
+  const automaticMode = await automaticDraftMode(preflight.canonicalDataDir, env);
   const automaticProposalsEnabled =
     proposalMode === undefined &&
     hostSession.agentProposalsEnabled &&
     Boolean(hostSession.proposalSessionToken) &&
-    (isExplicitAutoLocalMode(env) || (await localDraftWriterRunning(preflight.canonicalDataDir)));
+    automaticMode;
   const proposalsActive = proposalsRequested || automaticProposalsEnabled;
 
   let ipcChannel: Awaited<ReturnType<typeof connectReadIpc>>;
@@ -151,12 +201,14 @@ export async function startStdioMcpServer(
     ]);
     ipcChannel.close();
   };
-
   try {
     await hostClient.connect(createReadIpcRpcTransport(ipcChannel));
     const discoveredHostTools = await listAllTools(hostClient);
     const hostReadTools = discoveredHostTools.filter(
-      (tool) => tool.annotations?.readOnlyHint === true && tool.annotations?.destructiveHint !== true,
+      (tool) =>
+        tool.annotations?.readOnlyHint === true &&
+        tool.annotations?.destructiveHint !== true &&
+        (proposalsActive || !PROPOSAL_GATED_READ_TOOLS.has(tool.name)),
     );
     const hostReadToolNames = new Set(hostReadTools.map((tool) => tool.name));
 
@@ -164,6 +216,7 @@ export async function startStdioMcpServer(
       ? createLoopbackWriteClient({
           origin: hostSession.loopbackOrigin,
           token: hostSession.proposalSessionToken,
+          manualOnly: !automaticMode,
         })
       : undefined;
 
@@ -174,6 +227,7 @@ export async function startStdioMcpServer(
       registerCompositionWriteTools(localToolsServer, writeClient);
       registerImagePlanningWriteTools(localToolsServer, writeClient);
       registerNativeStageExecutionWriteTools(localToolsServer, writeClient);
+      registerPublicationDesignWriteTools(localToolsServer, writeClient);
     }
 
     const inbox = env.FOLIOWEAVE_INBOX_DIR;
@@ -181,21 +235,27 @@ export async function startStdioMcpServer(
       await registerInbox(localToolsServer, inbox, preflight.canonicalDataDir, writeClient);
     }
 
-    let localTools: Tool[] = [];
-    if (writeClient || inbox) {
-      const [localClientTransport, localServerTransport] = InMemoryTransport.createLinkedPair();
-      await localToolsServer.connect(localServerTransport);
-      await localToolsClient.connect(localClientTransport);
-      const discoveredLocalTools = await listAllTools(localToolsClient);
-      localTools = discoveredLocalTools.filter((tool) => !hostReadToolNames.has(tool.name));
-    }
+    const registeredTools = new Set<string>(hostReadToolNames);
+    registerProductionGuide(
+      localToolsServer,
+      { root: preflight.canonicalDataDir, proposals: proposalsActive, inbox: Boolean(inbox) },
+      registeredTools,
+      env,
+    );
+
+    const [localClientTransport, localServerTransport] = InMemoryTransport.createLinkedPair();
+    await localToolsServer.connect(localServerTransport);
+    await localToolsClient.connect(localClientTransport);
+    const discoveredLocalTools = await listAllTools(localToolsClient);
+    const localTools = discoveredLocalTools.filter((tool) => !hostReadToolNames.has(tool.name));
     const localToolNames = new Set(localTools.map((tool) => tool.name));
+    for (const name of localToolNames) registeredTools.add(name);
 
     const allTools: Tool[] = [...hostReadTools, ...localTools];
 
     const server = new Server(
       { name: 'folioweave-mcp', version: '1.0.0' },
-      { capabilities: { tools: {} } },
+      { capabilities: { tools: {}, prompts: {} } },
     );
 
     server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: allTools }));
@@ -203,7 +263,10 @@ export async function startStdioMcpServer(
       const toolName = request.params.name;
       const args = request.params.arguments ?? {};
       if (hostReadToolNames.has(toolName)) {
-        return await hostClient.callTool({ name: toolName, arguments: args });
+        const reply = await hostClient.callTool({ name: toolName, arguments: args });
+        return toolName === 'next_issue_step'
+          ? alignNextIssueStepReply(reply, proposalsActive && automaticMode)
+          : reply;
       }
       if (localToolNames.has(toolName)) {
         return await localToolsClient.callTool({ name: toolName, arguments: args });
@@ -213,6 +276,10 @@ export async function startStdioMcpServer(
         content: [{ type: 'text', text: JSON.stringify({ error: 'UNKNOWN_TOOL' }) }],
       };
     });
+    server.setRequestHandler(ListPromptsRequestSchema, async () => localToolsClient.listPrompts());
+    server.setRequestHandler(GetPromptRequestSchema, async (request) =>
+      localToolsClient.getPrompt({ name: request.params.name, arguments: request.params.arguments }),
+    );
 
     const originalClose = server.close.bind(server);
     let closePromise: Promise<void> | undefined;

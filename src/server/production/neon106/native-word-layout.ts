@@ -7,6 +7,8 @@ import type { ProjectRepository } from '../../repository.ts';
 import { assertNoUnexplainedTemplateLeftovers } from '../../template-remainders.ts';
 import { IssueError } from '../issue.ts';
 import { projectNativeWordStructures } from '../native-word-structures.ts';
+import { nativeRevisionBaseline } from '../revision-native-baseline.ts';
+import type { NativeStageLedger } from './native-run-stages.ts';
 import { NativeWordStyleReview, verifyNativeWordStyles } from './native-word-styles.ts';
 import { verifiedImageFrameRefs, type LayoutRef } from './run-step-helpers.ts';
 import { lookupPastStep, type PastStepReceipt, type RunSelectionData } from './run-storage.ts';
@@ -14,7 +16,9 @@ import { lookupPastStep, type PastStepReceipt, type RunSelectionData } from './r
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
 type Recipe = Awaited<ReturnType<typeof import('../run.ts')['savedRecipe']>>;
 type LayoutReport = ReturnType<typeof loadLayout>['report'];
-type VerifiedStyles = Awaited<ReturnType<typeof verifyNativeWordStyles>>;
+type VerifiedStyles = Awaited<ReturnType<typeof verifyNativeWordStyles>> & {
+  revisionBaseline: Awaited<ReturnType<typeof nativeRevisionBaseline>>;
+};
 type LayoutRun = { root: string; plan: IssuePlan; selection: RunSelectionData };
 
 export async function checkNativeWordLayoutSources(repo: ProjectRepository, plan: IssuePlan) {
@@ -120,6 +124,7 @@ function compositionIdentity(selection: RunSelectionData, plan: IssuePlan, layou
   return 'native-word-' + fingerprint([
     'native-word-layout-v2', selection.projectId, selection.runRef, plan, layout.layoutFileId,
     layout.layoutSha256, styles.profileDigest, [...styles.articles],
+    ...(styles.revisionBaseline ? ['revision-baseline-v1', [...styles.revisionBaseline]] : []),
   ]);
 }
 
@@ -132,13 +137,13 @@ export async function resolveNativeWordLayout(
   const { savedRecipe } = await import('../run.ts');
   const recipe = await savedRecipe(root, selection);
   if (!recipe.nativeWordStructures) return null;
-  if (plan.derivedFrom?.purpose === 'manuscript-revision') throw new NativeWordStyleReview('revision');
   const layout = await resolvePinnedNativeWordTemplate({ root, selection, plan }, recipe);
   const selected = { projectId: selection.projectId, planId: plan.planId, expectedVersion: plan.version, ...layout };
   const current = loadLayout(repo, selected);
   if (fingerprint(current.plan) !== fingerprint(plan)) bindingRequired();
   assertTemplateBindings(repo, plan, current.report);
-  const styles = await verifyNativeWordStyles({ root, repo, selected, recipe, plan, report: current.report });
+  const verified = await verifyNativeWordStyles({ root, repo, selected, recipe, plan, report: current.report });
+  const styles = { ...verified, revisionBaseline: await nativeRevisionBaseline(repo, plan) };
   if (repo.getIssuePlan(plan.planId)?.version !== plan.version) bindingRequired();
   const compositionId = compositionIdentity(selection, plan, layout, styles);
   return {
@@ -152,8 +157,16 @@ export async function resolveNativeWordLayout(
   };
 }
 
+function selectedRevisionBlocks(
+  ledger: NativeStageLedger | undefined, styles: VerifiedStyles, articleId: string,
+  blocks: readonly ComposeMultiArticleBlockInput[],
+) {
+  if (ledger?.stages.three_way_revision?.status === 'running') return blocks;
+  return styles.revisionBaseline?.get(articleId) ?? blocks;
+}
+
 export function resolveNativeWordStyles(
-  run: LayoutRun & { repo: ProjectRepository },
+  run: LayoutRun & { repo: ProjectRepository; ledger?: NativeStageLedger },
   articleId: string,
   blocks: readonly ComposeMultiArticleBlockInput[],
   verified: NonNullable<Awaited<ReturnType<typeof resolveNativeWordLayout>>>,
@@ -164,7 +177,8 @@ export function resolveNativeWordStyles(
   const article = verified.styles.articles.get(articleId);
   if (!article || article.blocksDigest !== fingerprint(blocks)) throw new NativeWordStyleReview('source-changed');
   if (sourceForPlan(repo, plan.projectId, articleId).article.sourceSha256 !== article.sourceSha256) throw new NativeWordStyleReview('source-changed');
-  return blocks.map((block, index) => {
+  const selected = selectedRevisionBlocks(run.ledger, verified.styles, articleId, blocks);
+  return selected.map((block, index) => {
     const styleName = article.names[index];
     return styleName ? { ...block, styleName } : block;
   });

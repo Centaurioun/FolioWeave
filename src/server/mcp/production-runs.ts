@@ -17,9 +17,10 @@ import {
   savedRecipe,
 } from '../production/run.ts';
 import type { ProjectRepository } from '../repository.ts';
-import { bounded, failure, readHints } from './production-responses.ts';
+import { bounded, failure, readHints, sessionRunView } from './production-responses.ts';
 import { proposalHints } from './agent-proposals.ts';
 import type { LoopbackWriteClient } from './loopback-write-client.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
 import {
   buildImportedIssueSummary,
   buildInspectCategoryItems,
@@ -123,7 +124,7 @@ function registerImportedIssuePreview({ server, read, root }: RunTools): void {
   );
 }
 
-function registerRunHistoryReadTools({ server, read, root }: RunTools): void {
+function registerRunHistoryReadTools({ server, read, root, env }: RunTools): void {
   server.registerTool(
     'list_issue_runs',
     {
@@ -153,7 +154,13 @@ function registerRunHistoryReadTools({ server, read, root }: RunTools): void {
     async (selection) => {
       try {
         await readProject(read, selection.projectId);
-        return bounded(await runHistory(root, selection));
+        const history = await runHistory(root, selection);
+        if (history.blocked && await automaticDraftMode(root, env)) {
+          for (const row of history.items) {
+            if (row.resolution === 'await-editor') row.resolution = 'reconcile-do-not-retry';
+          }
+        }
+        return bounded(history);
       } catch (e) {
         return failure(e);
       }
@@ -234,7 +241,7 @@ function registerAdjustmentAndResumeReadTools({ server, read, root, env }: RunTo
     },
     async (input) => {
       try {
-        return bounded((await nextRunStep(root, await read(), input, env)).view);
+        return bounded(sessionRunView((await nextRunStep(root, await read(), input, env)).view));
       } catch (e) {
         return failure(e);
       }
@@ -331,7 +338,7 @@ export function registerProductionRunWriteTools(
     'advance_issue_run',
     {
       description:
-        'Recompute and queue at most the single reviewed next proposal. Never approves it. Use resume_issue_run after approval, interruption or lost response. No retry of uncertain work.',
+        'Recompute and submit one reviewed proposal. Auto mode applies drafts. Manual mode requires paired editor approval. Use resume_issue_run after submission, interruption or lost response. No retry of uncertain work.',
       annotations: proposalHints,
       inputSchema: RunSelection.extend({ expectedDigest: ProposalHash }),
     },

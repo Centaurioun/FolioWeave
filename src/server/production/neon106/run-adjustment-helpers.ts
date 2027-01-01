@@ -174,8 +174,8 @@ export function applyImageFramePins<
   if (!images) throw new IssueError('NO_PENDING_IMAGES');
   const pins = new Map(imageFrames.pinned.map((row) => [row.sourceSha256, row.frameRef]));
   const duplicatePin = pins.size !== imageFrames.pinned.length || new Set(pins.values()).size !== pins.size;
-  const missingSource = [...pins.keys()].some((hash) => !images.sources.some((s) => s.sourceSha256 === hash));
-  if (duplicatePin || missingSource) throw new IssueError('IMAGE_PIN_CONFLICT');
+  const ambiguousSource = [...pins.keys()].some((hash) => images.sources.filter((s) => s.sourceSha256 === hash).length !== 1);
+  if (duplicatePin || ambiguousSource) throw new IssueError('IMAGE_PIN_CONFLICT');
   return {
     ...images,
     allowedFrames: imageFrames.allowedFrames,

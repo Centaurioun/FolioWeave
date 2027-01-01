@@ -32,13 +32,13 @@ async function guardReply(
 export function registerAgentProposalWriteTools(server: McpServer, writeClient: LoopbackWriteClient): void {
   server.registerTool('propose_profile_template', {
     title: 'Request an independent issue draft using a publication template',
-    description: 'Use a selectable candidate from compare_publication_templates and its draftDigest as expectedDigest. Requires paired editor approval. New story suggestions remain unconfirmed. No native composition or publication.',
+    description: 'Use a selectable candidate from compare_publication_templates and its draftDigest as expectedDigest. Auto mode applies drafts. Manual mode requires paired editor approval. New story suggestions remain unconfirmed. No native composition or publication.',
     annotations: proposalHints, inputSchema: ProfileTemplate.extend({ requestKey, expectedDigest: ProposalHash }),
   }, (input) => writeClient.submitProposal('propose_profile_template', input));
 
   server.registerTool('propose_reference_era', {
     title: 'Request a separate design era from selected issues',
-    description: 'Use two to six distinct IDML file identities from the same project and expectedStateVersion from get_publication_design (zero if absent). Creates a new active era only after editor approval. Derived rules are not approved automatically.',
+    description: 'Use two to six distinct IDML file identities from the same project and expectedStateVersion from get_publication_design (zero if absent). Auto mode creates a draft era. Manual mode requires paired editor approval. Derived rules are not approved automatically.',
     annotations: proposalHints, inputSchema: ReferenceEraDraft.extend({ requestKey }),
   }, (input) => writeClient.submitProposal('propose_reference_era', input));
 
@@ -50,7 +50,7 @@ export function registerAgentProposalWriteTools(server: McpServer, writeClient: 
 
   server.registerTool('propose_issue', {
     title: 'Request a new issue plan',
-    description: 'Use ordered manuscript IDs and source hashes from list_manuscripts. Proposes a new plan with unassigned layouts. No article is edited or placed. Requires paired editor approval.',
+    description: 'Use ordered manuscript IDs and source hashes from list_manuscripts. Proposes a new plan with unassigned layouts. No article is edited or placed. Auto mode applies drafts. Manual mode requires paired editor approval.',
     annotations: proposalHints, inputSchema: IssueDraft.extend({ requestKey }),
   }, (input) => writeClient.submitProposal('propose_issue', input));
 }
@@ -83,7 +83,7 @@ export function registerAgentProposalReadTools(
   }, ({ requestId }) => readReply(async () => observeProposal(await read(), root, requestId), 'RECONCILIATION_UNAVAILABLE'));
 
   server.registerTool('get_proposal_status', {
-    title: 'Check editor decision',
+    title: 'Check operation receipt',
     description: 'Only applied indicates completion. For partial, stale or uncertain outcomes reconcile project state with the editor. Never retry uncertain actions automatically.',
     annotations: readHints,
     inputSchema: z.object({ requestId: ProposalHash }).strict(),

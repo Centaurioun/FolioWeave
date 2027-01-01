@@ -24,6 +24,8 @@ export const PROPOSAL_WRITE_TOOLS = [
   'advance_native_stage',
   'package_native_draft',
   'reconcile_failed_native_draft',
+  'export_publication_profile',
+  'import_publication_profile',
 ] as const;
 
 export const RECIPE_WRITE_TOOLS = [
@@ -59,6 +61,7 @@ export interface CreateLoopbackWriteClientOptions {
   origin: string;
   token: string;
   timeoutMs?: number;
+  manualOnly?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -115,7 +118,11 @@ export function createLoopbackWriteClient(options: CreateLoopbackWriteClientOpti
           Origin: origin,
           [PROPOSAL_SESSION_TOKEN_HEADER]: options.token,
         },
-        body: JSON.stringify({ tool, payload }),
+        body: JSON.stringify(
+          options.manualOnly && endpoint === '/api/mcp/proposals'
+            ? { tool, payload, manualOnly: true }
+            : { tool, payload },
+        ),
         signal: controller.signal,
       });
       const text = await response.text();

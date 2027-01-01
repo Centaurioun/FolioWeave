@@ -15,7 +15,7 @@ import {
   type ProposalAction,
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
-import { enqueueProposal, fingerprint, localDraftWriterRunning, proposalStatus } from '../agent-proposal-store.ts';
+import { enqueueProposal, fingerprint, loadProposal, localDraftWriterRunning, proposalStatus } from '../agent-proposal-store.ts';
 import { prepareBindings, prepareComposition } from '../agent-layout.ts';
 import { continuationDraft } from '../continuation-draft.ts';
 import { prepareImagePlan } from '../issue-image-plan.ts';
@@ -57,7 +57,13 @@ import {
   type ProposalWriteToolName,
   type RecipeWriteToolName,
 } from './loopback-write-client.ts';
-import { nativeStageReply } from './production-responses.ts';
+import { nativeStageReply, sessionRunView } from './production-responses.ts';
+import {
+  ExportPublicationProfile,
+  ImportPublicationProfile,
+  exportPublicationProfile,
+  importPublicationProfile,
+} from '../production/portable-profile.ts';
 import { NativeRunControls } from './neon106/native-stage-input.ts';
 import {
   ADVANCE_NATIVE_STAGE_SCHEMA,
@@ -112,6 +118,7 @@ const StartImportedIssueSchema = ImportedIssueSchema.extend({
 const PROPOSAL_ENVELOPE_SCHEMA = z.object({
   tool: z.enum(PROPOSAL_WRITE_TOOLS),
   payload: z.record(z.string(), z.unknown()),
+  manualOnly: z.boolean().optional(),
 }).strict();
 
 const RECIPE_ENVELOPE_SCHEMA = z.object({
@@ -138,10 +145,17 @@ const IMAGE_PLAN_ERRORS = new Set([
   'IMAGE_SIGNATURE_UNAVAILABLE', 'UNKNOWN_IMAGE_ASSIGNMENT', 'UNCHANGED_IMAGE_ASSIGNMENT',
 ]);
 
+const PROFILE_ERRORS = new Set([
+  'PROFILE_CHANGED', 'PROFILE_REFERENCE_CHANGED', 'PROFILE_FILE_CHANGED',
+  'SELECT_REFERENCE_SET', 'REFERENCE_MISSING', 'UNSAFE_PROFILE_INBOX',
+]);
+
 export interface RegisterMcpLoopbackWriteRoutesOptions {
   app: Express;
   repository: ProjectRepository;
   dataRoot: string;
+  inboxDir?: string;
+  automaticLocal?: boolean;
   agentProposalsEnabled: boolean;
   proposalSessionToken: string | undefined;
   isStandardLoopbackApiRequest: (req: Request) => boolean;
@@ -163,9 +177,12 @@ export interface AgentProposalSessionConfig {
 interface ProposalExecutionContext {
   payload: Record<string, unknown>;
   root: string;
+  inboxDir?: string;
+  automaticLocal?: boolean;
   repo: ProjectRepository;
   activeRuns: Set<string>;
   signal: AbortSignal;
+  manualOnly: boolean;
 }
 
 interface RecipeExecutionContext {
@@ -297,11 +314,20 @@ async function submitValidatedProposal(
   repo: ProjectRepository,
   key: string,
   action: ProposalAction,
+  manualOnly = false,
 ) {
   const before = proposalBaseline(repo, action);
   const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-  const initialReceipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
-  const automatic = initialReceipt.state === 'pending' && await localDraftWriterRunning(root);
+  const initialReceipt = await enqueueProposal(root, {
+    version: 1,
+    created: Date.now(),
+    requestKey: key,
+    before,
+    action,
+    manualOnly: manualOnly ? true : undefined,
+  });
+  const storedManualOnly = (await loadProposal(root, initialReceipt.requestId)).manualOnly === true;
+  const automatic = !manualOnly && !storedManualOnly && initialReceipt.state === 'pending' && await localDraftWriterRunning(root);
   const receipt = automatic ? await awaitAutomaticDraftReceipt(root, initialReceipt) : initialReceipt;
   return {
     ...receipt,
@@ -322,19 +348,19 @@ function parseOrThrow<T>(
 
 async function handleProposeProject(ctx: ProposalExecutionContext): Promise<unknown> {
   const { requestKey: key, ...draft } = parseOrThrow(ProjectDraft.extend({ requestKey: RequestKeySchema }), ctx.payload);
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'create_project', ...draft });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'create_project', ...draft }, ctx.manualOnly);
 }
 
 async function handleProposeIssue(ctx: ProposalExecutionContext): Promise<unknown> {
   const { requestKey: key, ...draft } = parseOrThrow(IssueDraft.extend({ requestKey: RequestKeySchema }), ctx.payload);
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'create_issue', ...draft });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'create_issue', ...draft }, ctx.manualOnly);
 }
 
 async function handleProposeProfileTemplate(ctx: ProposalExecutionContext): Promise<unknown> {
   const { requestKey: key, expectedDigest, ...input } = parseOrThrow(ProfileTemplate.extend(ACCEPTANCE), ctx.payload);
   const { digest } = profileDraft(ctx.repo, input);
   if (digest !== expectedDigest) throw new LoopbackDomainError('RESTART_TEMPLATE_COMPARISON');
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { ...input, kind: 'profile_template', digest });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { ...input, kind: 'profile_template', digest }, ctx.manualOnly);
 }
 
 async function handleProposeReferenceEra(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -344,7 +370,7 @@ async function handleProposeReferenceEra(ctx: ProposalExecutionContext): Promise
   );
   try {
     const { digest } = prepareReferenceEra(ctx.repo, input);
-    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...input, kind: 'reference_era', digest });
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...input, kind: 'reference_era', digest }, ctx.manualOnly);
   } catch (error) {
     const message = error instanceof Error ? error.message : '';
     throw new LoopbackDomainError(message === 'REFERENCE_ERA_EXISTS' ? 'REFERENCE_ERA_EXISTS' : 'REFERENCE_ERA_UNAVAILABLE');
@@ -355,7 +381,7 @@ async function handleProposeContinuationDraft(ctx: ProposalExecutionContext): Pr
   const { requestKey: key, expectedDigest, ...selection } = parseOrThrow(LayoutSelection.extend(ACCEPTANCE), ctx.payload);
   const { digest } = continuationDraft(ctx.repo, selection);
   if (digest !== expectedDigest) throw new LoopbackDomainError('CONTINUATION_CHANGED');
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { ...selection, kind: 'continuation_draft', digest });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { ...selection, kind: 'continuation_draft', digest }, ctx.manualOnly);
 }
 
 async function handleProposeIssueRevision(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -363,7 +389,7 @@ async function handleProposeIssueRevision(ctx: ProposalExecutionContext): Promis
   try {
     const { digest } = await prepareRevision(ctx.repo, draft);
     if (digest !== expectedDigest) throw new LoopbackDomainError('REVISION_PREVIEW_CHANGED');
-    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...draft, kind: 'revise_issue', digest });
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...draft, kind: 'revise_issue', digest }, ctx.manualOnly);
   } catch (error) {
     mapAllowlistedError(error, REVISION_ERRORS, 'REVISION_UNAVAILABLE');
   }
@@ -372,7 +398,7 @@ async function handleProposeIssueRevision(ctx: ProposalExecutionContext): Promis
 async function handleProposeStoryBindings(ctx: ProposalExecutionContext): Promise<unknown> {
   const { requestKey: key, ...draft } = parseOrThrow(BindingDraft.extend({ requestKey: RequestKeySchema }), ctx.payload);
   prepareBindings(ctx.repo, draft);
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'bind_stories', ...draft });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'bind_stories', ...draft }, ctx.manualOnly);
 }
 
 async function handleProposeIdmlComposition(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -385,7 +411,7 @@ async function handleProposeIdmlComposition(ctx: ProposalExecutionContext): Prom
     if (expectedDigest !== undefined && expectedDigest !== digest) {
       throw new LoopbackDomainError('COMPOSITION_PREVIEW_CHANGED');
     }
-    return await submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'compose_idml', ...draft, digest });
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'compose_idml', ...draft, digest }, ctx.manualOnly);
   } catch (error) {
     mapAllowlistedError(error, COMPOSITION_PROPOSAL_ERRORS, 'COMPOSITION_PROPOSAL_REFUSED', true);
   }
@@ -396,7 +422,7 @@ async function handleProposeImagePlan(ctx: ProposalExecutionContext): Promise<un
   try {
     const { digest } = prepareImagePlan(ctx.repo, draft);
     if (digest !== expectedDigest) throw new LoopbackDomainError('IMAGE_PLAN_CHANGED');
-    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...draft, kind: 'plan_images', digest });
+    return await submitValidatedProposal(ctx.root, ctx.repo, key, { ...draft, kind: 'plan_images', digest }, ctx.manualOnly);
   } catch (error) {
     mapAllowlistedError(error, IMAGE_PLAN_ERRORS, 'IMAGE_PLAN_UNAVAILABLE');
   }
@@ -408,7 +434,7 @@ async function handleProposeRevisionReuse(ctx: ProposalExecutionContext): Promis
   if (!proposal || fingerprint([selection, proposal, rows]) !== expectedDigest) {
     throw new LoopbackDomainError('RESTART_REVISION_REVIEW');
   }
-  return submitValidatedProposal(ctx.root, ctx.repo, key, proposal);
+  return submitValidatedProposal(ctx.root, ctx.repo, key, proposal, ctx.manualOnly);
 }
 
 async function handleProposeOrderedBindings(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -417,7 +443,7 @@ async function handleProposeOrderedBindings(ctx: ProposalExecutionContext): Prom
   if (!draft || fingerprint([selection, draft]) !== expectedDigest) {
     throw new LoopbackDomainError('RESTART_BINDING_PREVIEW');
   }
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'bind_stories', ...BindingDraft.parse(draft) });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'bind_stories', ...BindingDraft.parse(draft) }, ctx.manualOnly);
 }
 
 async function handleProposeStyledIssue(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -426,7 +452,7 @@ async function handleProposeStyledIssue(ctx: ProposalExecutionContext): Promise<
   if (!prepared || prepared.digest !== expectedDigest) {
     throw new LoopbackDomainError('RESTART_STYLE_PREVIEW');
   }
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'compose_idml', ...prepared.draft, digest: prepared.digest });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'compose_idml', ...prepared.draft, digest: prepared.digest }, ctx.manualOnly);
 }
 
 async function handleProposeIssueImages(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -435,20 +461,20 @@ async function handleProposeIssueImages(ctx: ProposalExecutionContext): Promise<
   if (!result.draft || result.digest !== expectedDigest) {
     throw new LoopbackDomainError('RESTART_IMAGE_PREVIEW');
   }
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'plan_images', ...result.draft, digest: result.digest });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'plan_images', ...result.draft, digest: result.digest }, ctx.manualOnly);
 }
 
 async function handleProposeInboxImport(ctx: ProposalExecutionContext): Promise<unknown> {
   const { requestKey: key, projectId, files } = parseOrThrow(InboxImportPayloadSchema, ctx.payload);
-  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'import_files', projectId, files });
+  return submitValidatedProposal(ctx.root, ctx.repo, key, { kind: 'import_files', projectId, files }, ctx.manualOnly);
 }
 
 async function handleAdvanceIssueRun(ctx: ProposalExecutionContext): Promise<unknown> {
   const { expectedDigest, ...selection } = parseOrThrow(RunSelection.extend({ expectedDigest: ProposalHash }), ctx.payload);
   const { view, proposal } = await nextRunStep(ctx.root, ctx.repo, selection);
-  if (!proposal) return view;
+  if (!proposal) return sessionRunView(view);
   if (proposal.expectedDigest !== expectedDigest) throw new LoopbackDomainError('STEP_CHANGED_RESUME_FIRST');
-  return submitValidatedProposal(ctx.root, ctx.repo, proposal.key, proposal.action);
+  return submitValidatedProposal(ctx.root, ctx.repo, proposal.key, proposal.action, ctx.manualOnly);
 }
 
 async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -463,7 +489,7 @@ async function handleRunControlledIssue(ctx: ProposalExecutionContext): Promise<
       read: async () => ctx.repo,
       submit: async (key, action) => ({
         isError: false,
-        content: [{ type: 'text' as const, text: JSON.stringify(await submitValidatedProposal(ctx.root, ctx.repo, key, action)) }],
+        content: [{ type: 'text' as const, text: JSON.stringify(await submitValidatedProposal(ctx.root, ctx.repo, key, action, ctx.manualOnly)) }],
       }),
       selection,
       env: process.env,
@@ -502,7 +528,11 @@ async function handleAdvanceNativeStage(ctx: ProposalExecutionContext): Promise<
 
 async function handlePackageNativeDraft(ctx: ProposalExecutionContext): Promise<unknown> {
   const { projectId, runRef, ...expected } = parseOrThrow(PACKAGE_NATIVE_DRAFT_SCHEMA, ctx.payload);
-  return packageNativeDraft(ctx.root, { projectId, runRef }, expected, process.env);
+  const effectiveEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    FOLIOWEAVE_LOCAL_MODE: ctx.automaticLocal && !ctx.manualOnly ? 'auto' : 'manual',
+  };
+  return packageNativeDraft(ctx.root, { projectId, runRef }, expected, effectiveEnv, ctx.repo);
 }
 
 async function handleReconcileFailedNativeDraft(ctx: ProposalExecutionContext): Promise<unknown> {
@@ -511,6 +541,32 @@ async function handleReconcileFailedNativeDraft(ctx: ProposalExecutionContext): 
     ctx.payload,
   );
   return reconcileFailedNativeDraft(ctx.root, { projectId, runRef }, { executionRunId, expectedDigest }, process.env);
+}
+
+async function handleExportPublicationProfile(ctx: ProposalExecutionContext): Promise<unknown> {
+  const input = parseOrThrow(ExportPublicationProfile, ctx.payload);
+  try {
+    return await exportPublicationProfile(async () => ctx.repo, input, {
+      root: ctx.root,
+      writable: true,
+      inbox: ctx.inboxDir ?? process.env.FOLIOWEAVE_INBOX_DIR,
+    });
+  } catch (error) {
+    mapAllowlistedError(error, PROFILE_ERRORS, 'PUBLICATION_PROFILE_UNAVAILABLE');
+  }
+}
+
+async function handleImportPublicationProfile(ctx: ProposalExecutionContext): Promise<unknown> {
+  const input = parseOrThrow(ImportPublicationProfile, ctx.payload);
+  try {
+    return await importPublicationProfile(async () => ctx.repo, input, {
+      root: ctx.root,
+      writable: true,
+      inbox: ctx.inboxDir ?? process.env.FOLIOWEAVE_INBOX_DIR,
+    });
+  } catch (error) {
+    mapAllowlistedError(error, PROFILE_ERRORS, 'PUBLICATION_PROFILE_UNAVAILABLE');
+  }
 }
 
 const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToolHandler>> = {
@@ -533,6 +589,8 @@ const PROPOSAL_TOOL_HANDLERS: Readonly<Record<ProposalWriteToolName, ProposalToo
   advance_native_stage: handleAdvanceNativeStage,
   package_native_draft: handlePackageNativeDraft,
   reconcile_failed_native_draft: handleReconcileFailedNativeDraft,
+  export_publication_profile: handleExportPublicationProfile,
+  import_publication_profile: handleImportPublicationProfile,
 };
 
 async function handleStartIssueRun(ctx: RecipeExecutionContext): Promise<unknown> {
@@ -617,9 +675,12 @@ async function handleProposalWriteRoute(
     const result = await handler({
       payload: envelope.data.payload,
       root: options.dataRoot,
+      inboxDir: options.inboxDir,
+      automaticLocal: options.automaticLocal,
       repo: options.repository,
       activeRuns,
       signal: controller.signal,
+      manualOnly: envelope.data.manualOnly === true,
     });
     return res.status(200).json({ ok: true, result });
   } catch (error) {

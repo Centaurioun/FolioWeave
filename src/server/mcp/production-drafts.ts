@@ -52,6 +52,7 @@ function isEligibleProfileRow(row: ProfileSummaryRow): boolean {
   if (!row.selectable || row.hard) return false;
   if (row.unknown || row.conflicts) return false;
   if (row.exceedsBudget || row.unpaired) return false;
+  if (row.decisionCount || row.projectedRemainders.placementBlocked) return false;
   return !row.suggestions.some((s) => s.roleReview);
 }
 
@@ -107,6 +108,7 @@ async function handleRecommendIssueTemplate(
   read: RepoReader,
   input: z.infer<typeof ProfileSelection>,
   proposalsEnabled?: boolean,
+  requiresEditorApproval?: () => Promise<boolean>,
 ) {
   const result = profileSummary(await read(), input);
   const eligible = result.items.filter(isEligibleProfileRow);
@@ -120,7 +122,7 @@ async function handleRecommendIssueTemplate(
     snapshot: result.snapshot,
     eligible: eligible.length,
     recommended,
-    requiresEditorApproval: true,
+    requiresEditorApproval: (await requiresEditorApproval?.()) ?? true,
     next: recommended && proposalsEnabled ? 'propose_profile_template' : 'compare_publication_templates',
     nativeFitMeasured: false,
   });
@@ -129,6 +131,7 @@ async function handleRecommendIssueTemplate(
 async function handlePreviewOrderedBindings(
   read: RepoReader,
   input: z.infer<typeof ORDERED_BINDINGS_PREVIEW_SCHEMA>,
+  requiresEditorApproval?: () => Promise<boolean>,
 ) {
   const { offset, expectedSnapshot, ...selection } = input;
   const result = orderedLayout(await read(), selection);
@@ -136,6 +139,9 @@ async function handlePreviewOrderedBindings(
     position: a.position,
     sourceSha256: a.sourceSha256,
     storyRef: a.assignment?.storyRef ?? null,
+    reason: a.reason,
+    alternativeCount: a.alternativeCount,
+    bylines: a.bylines,
     characters: a.characters,
   }));
   return bounded({
@@ -146,7 +152,7 @@ async function handlePreviewOrderedBindings(
     outsideSelection: result.omitted,
     editorialRoleVerified: false,
     nativeFitMeasured: false,
-    requiresEditorApproval: true,
+    requiresEditorApproval: (await requiresEditorApproval?.()) ?? true,
   });
 }
 
@@ -154,6 +160,7 @@ async function handlePreviewIssueStyles(
   read: RepoReader,
   input: z.infer<typeof ISSUE_STYLES_PREVIEW_SCHEMA>,
   proposalsEnabled?: boolean,
+  requiresEditorApproval?: () => Promise<boolean>,
 ) {
   const { offset, expectedSnapshot, view, requestKey: key, ...selection } = input;
   const result = await styleDraft(await read(), selection, key);
@@ -166,7 +173,7 @@ async function handlePreviewIssueStyles(
     mappings: result.rows.length,
     expectedDigest: result.prepared?.digest ?? null,
     requiresTypographyConsent: Boolean(result.prepared?.review.typography),
-    requiresEditorApproval: true,
+    requiresEditorApproval: (await requiresEditorApproval?.()) ?? true,
     next: result.prepared && proposalsEnabled ? 'propose_styled_issue' : 'review_issue_mappings',
   });
 }
@@ -212,6 +219,7 @@ async function handlePreviewIssueImages(
   read: RepoReader,
   input: z.infer<typeof ISSUE_IMAGES_PREVIEW_SCHEMA>,
   proposalsEnabled?: boolean,
+  requiresEditorApproval?: () => Promise<boolean>,
 ) {
   const { offset, expectedSnapshot, ...selection } = input;
   const result = imageBatch(await read(), selection);
@@ -222,7 +230,7 @@ async function handlePreviewIssueImages(
     fit: 'contain',
     evidence: 'approximate-structural-idml',
     placementVerified: false,
-    requiresEditorApproval: true,
+    requiresEditorApproval: (await requiresEditorApproval?.()) ?? true,
     next: result.draft && proposalsEnabled ? 'propose_issue_images' : 'list_image_replacement_options',
   });
 }
@@ -329,6 +337,7 @@ function registerTemplateAndStylePreviewTools(
   server: McpServer,
   read: RepoReader,
   proposalsEnabled?: boolean,
+  requiresEditorApproval?: () => Promise<boolean>,
 ): void {
   server.registerTool('recommend_issue_template', {
     description: 'Use saved design era and approved profile evidence. Surface ties instead of choosing by filename. Never carries approval between issues.',
@@ -336,7 +345,7 @@ function registerTemplateAndStylePreviewTools(
     inputSchema: ProfileSelection,
   }, async (input) => {
     try {
-      return await handleRecommendIssueTemplate(read, input, proposalsEnabled);
+      return await handleRecommendIssueTemplate(read, input, proposalsEnabled, requiresEditorApproval);
     } catch (e) {
       return failure(e);
     }
@@ -348,7 +357,7 @@ function registerTemplateAndStylePreviewTools(
     inputSchema: ORDERED_BINDINGS_PREVIEW_SCHEMA,
   }, async (input) => {
     try {
-      return await handlePreviewOrderedBindings(read, input);
+      return await handlePreviewOrderedBindings(read, input, requiresEditorApproval);
     } catch (e) {
       return failure(e);
     }
@@ -360,7 +369,7 @@ function registerTemplateAndStylePreviewTools(
     inputSchema: ISSUE_STYLES_PREVIEW_SCHEMA,
   }, async (input) => {
     try {
-      return await handlePreviewIssueStyles(read, input, proposalsEnabled);
+      return await handlePreviewIssueStyles(read, input, proposalsEnabled, requiresEditorApproval);
     } catch (e) {
       return failure(e);
     }
@@ -371,6 +380,7 @@ function registerImageAndRevisionPreviewTools(
   server: McpServer,
   read: RepoReader,
   proposalsEnabled?: boolean,
+  requiresEditorApproval?: () => Promise<boolean>,
 ): void {
   server.registerTool('list_image_replacement_options', {
     description: 'List candidate empty graphic rectangles and linked JPEG or PNG frames for a specific article image. Existing links are never read. Choose a frameRef explicitly before requesting replacement in a working copy. File labels are untrusted.',
@@ -385,12 +395,12 @@ function registerImageAndRevisionPreviewTools(
   });
 
   server.registerTool('preview_issue_images', {
-    description: 'Match each image to an explicitly selected linked frame on the same article page. A paired editor must authorize replacement in the working copy. Estimate PPI and empty area. No proposal if any selected image remains unmatched.',
+    description: 'Match each image to an explicitly selected linked frame on the same article page. Confirm replacement rights for the working copy. Estimate PPI and empty area. No proposal if any selected image remains unmatched.',
     annotations: readHints,
     inputSchema: ISSUE_IMAGES_PREVIEW_SCHEMA,
   }, async (input) => {
     try {
-      return await handlePreviewIssueImages(read, input, proposalsEnabled);
+      return await handlePreviewIssueImages(read, input, proposalsEnabled, requiresEditorApproval);
     } catch (e) {
       return failure(e);
     }
@@ -409,7 +419,7 @@ function registerImageAndRevisionPreviewTools(
   });
 
   server.registerTool('preview_revision_reuse', {
-    description: 'Inspect previous confirmed story targets or retained images for a revised plan. Only unchanged target choices are eligible. Proposals need fresh approval and new composition. No manual INDD edits are imported.',
+    description: 'Inspect previous confirmed story targets or retained images for a revised plan. Only unchanged target choices are eligible. Check the current plan and recompose. No manual INDD edits are imported.',
     annotations: readHints,
     inputSchema: LAYOUT_WINDOW_SCHEMA,
   }, async (input) => {
@@ -426,25 +436,25 @@ export function registerProductionDraftWriteTools(
   writeClient: LoopbackWriteClient,
 ): void {
   server.registerTool('propose_revision_reuse', {
-    description: 'Submit the reviewed revision target choices to the paired editor. After approval reload the plan version and preview again for images.',
+    description: 'Submit the reviewed revision target choices. After application reload the plan version and preview again for images.',
     annotations: proposalHints,
     inputSchema: PROPOSE_REVISION_REUSE_SCHEMA,
   }, (input) => writeClient.submitProposal('propose_revision_reuse', input));
 
   server.registerTool('propose_ordered_bindings', {
-    description: 'Recompute preview_ordered_bindings and submit exact assignments for paired review only. No partial match submission.',
+    description: 'Recompute preview_ordered_bindings and submit exact assignments. No partial match submission.',
     annotations: proposalHints,
     inputSchema: PROPOSE_ORDERED_BINDINGS_SCHEMA,
   }, (input) => writeClient.submitProposal('propose_ordered_bindings', input));
 
   server.registerTool('propose_styled_issue', {
-    description: 'Regenerate the exact style preview and request paired editor approval for a structural IDML copy. Never launches InDesign.',
+    description: 'Regenerate the exact style preview and request a structural IDML copy. Never launches InDesign.',
     annotations: proposalHints,
     inputSchema: PROPOSE_STYLED_ISSUE_SCHEMA,
   }, (input) => writeClient.submitProposal('propose_styled_issue', input));
 
   server.registerTool('propose_issue_images', {
-    description: 'Recompute preview_issue_images and submit the complete assignment set to the editor. No image bytes are modified.',
+    description: 'Recompute preview_issue_images and submit the complete assignment set. No image bytes are modified.',
     annotations: proposalHints,
     inputSchema: PROPOSE_ISSUE_IMAGES_SCHEMA,
   }, (input) => writeClient.submitProposal('propose_issue_images', input));
@@ -455,9 +465,10 @@ export function registerProductionDrafts(
   read: RepoReader,
   proposalsEnabled?: boolean,
   writeClient?: LoopbackWriteClient,
+  requiresEditorApproval?: () => Promise<boolean>,
 ) {
-  registerTemplateAndStylePreviewTools(server, read, Boolean(proposalsEnabled || writeClient));
-  registerImageAndRevisionPreviewTools(server, read, Boolean(proposalsEnabled || writeClient));
+  registerTemplateAndStylePreviewTools(server, read, Boolean(proposalsEnabled || writeClient), requiresEditorApproval);
+  registerImageAndRevisionPreviewTools(server, read, Boolean(proposalsEnabled || writeClient), requiresEditorApproval);
   if (writeClient) {
     registerProductionDraftWriteTools(server, writeClient);
   }

@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { readWordTextBoxSources } from '../../../packages/docx-core/src/text-box-inventory.ts';
 import type { ComposeMultiArticleBlockInput } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
+import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import { IssueError } from './issue.ts';
 
 type NativeBox = NonNullable<ComposeMultiArticleBlockInput['textBoxes']>[number];
@@ -124,12 +126,42 @@ function coverageCounts(rows: readonly SourceRow[], contents: readonly (BoxConte
   return counts;
 }
 
-export async function projectNativeWordTextBoxes(bytes: Buffer) {
+// Match each XML occurrence, including fallback copies, before projecting only
+// the selected stories. Aggregate counts alone cannot detect exchanged anchors.
+function assertBoxEvidence(
+  coverage: CompiledArticleArtifact['coverage'],
+  source: ReturnType<typeof readWordTextBoxSources>,
+  counts: ReadonlyMap<string, number>,
+) {
+  const fragments = coverage.reviewFragments.filter(item => item.kind === 'text_box');
+  if (fragments.length !== source.rows.length || !isDeepStrictEqual(coverage.textBoxes.rows, source.rows)) {
+    reviewBox(undefined, 'INVENTORY_INCOMPLETE');
+  }
+  for (const [index, row] of source.rows.entries()) {
+    const fragment = fragments[index];
+    const content = source.contents[index];
+    if (!content || fragment.part !== 'body' || fragment.position !== row.bodyPosition ||
+        fragment.text !== content.paragraphs.join('\n') + '\n') reviewBox(row, 'EVIDENCE_MISMATCH');
+  }
+  verifyBoxCounts(coverage, counts);
+}
+
+function verifyBoxCounts(coverage: CompiledArticleArtifact['coverage'], counts: ReadonlyMap<string, number>) {
+  for (const kind of ['text_box', 'drawing', 'legacy_graphic', 'alternate_content']) {
+    const expected = counts.get(kind) ?? 0;
+    if (!expected) continue;
+    const findings = coverage.findings.filter(row => row.part === 'body' && row.kind === kind);
+    if (findings.length !== 1 || findings[0].count !== expected) reviewBox(undefined, 'EVIDENCE_MISMATCH');
+  }
+}
+
+export async function projectNativeWordTextBoxes(bytes: Buffer, coverage?: CompiledArticleArtifact['coverage']) {
   const { entries } = await loadAndValidateZipArchive(bytes, {
     archiveLabel: 'DOCX', maxCompressedBytes: 25 * 1024 * 1024, maxUncompressedBytes: 60 * 1024 * 1024,
     maxSingleEntryUncompressedBytes: 25 * 1024 * 1024, maxEntries: 1000, maxCompressionRatio: 120,
   });
-  const { rows, contents, omitted } = readWordTextBoxSources(scanArchiveXmlEntries(entries));
+  const source = readWordTextBoxSources(scanArchiveXmlEntries(entries));
+  const { rows, contents, omitted } = source;
   if (omitted || !rows.length) reviewBox(undefined, 'INVENTORY_INCOMPLETE');
   const boxesByPosition = new Map<number, NativeBox[]>();
   for (const row of selectRepresentations(rows)) {
@@ -139,5 +171,7 @@ export async function projectNativeWordTextBoxes(bytes: Buffer) {
     boxes.push(projectBox(row, contents[row.ordinal - 1] ?? null));
     boxesByPosition.set(row.bodyPosition, boxes);
   }
-  return { boxesByPosition, counts: coverageCounts(rows, contents) };
+  const counts = coverageCounts(rows, contents);
+  if (coverage) assertBoxEvidence(coverage, source, counts);
+  return { boxesByPosition, counts };
 }

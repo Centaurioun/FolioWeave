@@ -3,6 +3,7 @@ import { link, lstat, open, readdir, realpath, rm, unlink } from 'node:fs/promis
 import { basename, join } from 'node:path';
 import JSZip from 'jszip';
 import { z } from 'zod';
+import { fingerprint } from '../agent-proposal-store.ts';
 import { includePackageAsset, isValidLinkMtimeMs, readBounded, sha256Hex, verifyArtifactDigestAndSize } from './delivery-files.ts';
 import type { NativeStageRecord } from './neon106/native-run-stages.ts';
 import { restoreDelivery, type PackageEntry } from './restore-delivery.ts';
@@ -51,7 +52,7 @@ function matchesProofPair({ runRef, stage, indd, pdf }: ProofPair) {
 
 // Only the draft's own proof pair and content-addressed planned assets can be extracted.
 // No legacy publishing-engine receipt, host qualification or article measurements are inferred.
-export const NativeDraftManifestSchema = z.object({
+const legacyDraftManifest = z.object({
   schemaVersion: z.literal('1.0.0'),
   packageScope: z.literal(draftClaims.packageScope),
   validationStatus: z.literal(draftClaims.validationStatus),
@@ -71,7 +72,36 @@ export const NativeDraftManifestSchema = z.object({
   indd: artifact,
   pdf: artifact,
   linkInventory: z.array(expectedLink).max(4997),
-}).strict().refine(matchesProofPair);
+}).strict();
+
+// The ledger's v1 fingerprint uses plan order for placements and first-use order
+// for unique files. The ZIP inventory itself is sorted independently by filename.
+function matchesPlacementInventory(data: {
+  linkInventory: NativeDraftLink[]; placementNames: string[]; draftLinksSha256: string;
+}) {
+  const inventory = new Map(data.linkInventory.map(link => [link.name, link]));
+  const firstUse = new Map<string, NativeDraftLink>();
+  const placements = [];
+  for (const name of data.placementNames) {
+    const link = inventory.get(name);
+    if (!link) return false;
+    const { sha256, sizeBytes, mtimeMs } = link;
+    placements.push({ name, sha256, sizeBytes });
+    firstUse.set(name, { name, sha256, sizeBytes, mtimeMs });
+  }
+  if (firstUse.size !== data.linkInventory.length) return false;
+  return fingerprint(['native-draft-links-v1', placements, [...firstUse.values()]]) === data.draftLinksSha256;
+}
+
+const currentDraftManifest = legacyDraftManifest.extend({
+  schemaVersion: z.literal('1.1.0'),
+  placementNames: z.array(z.string().min(1).max(128)).max(5497),
+}).refine(matchesProofPair).refine(matchesPlacementInventory, 'NATIVE_DRAFT_LINK_CHANGED');
+
+// Legacy drafts can still be extracted but lack recoverable placement evidence.
+export const NativeDraftManifestSchema = z.discriminatedUnion('schemaVersion', [
+  legacyDraftManifest.refine(matchesProofPair), currentDraftManifest,
+]);
 
 function hasOrderedPages({ pageCount, proofPages }: NativeStageRecord) {
   if (!pageCount || proofPages?.length !== pageCount) return false;
@@ -80,7 +110,8 @@ function hasOrderedPages({ pageCount, proofPages }: NativeStageRecord) {
 
 function hasRevisionEvidence(proof: NativeStageRecord) {
   const { threeWayRevision, oversetAfter, tocConvergence } = proof;
-  if (!threeWayRevision?.applicable || oversetAfter !== false) return false;
+  if (!threeWayRevision?.applicable || threeWayRevision.conflicts || !threeWayRevision.remeasuredOverset ||
+      oversetAfter !== false) return false;
   return tocConvergence?.converged && threeWayRevision.revisedInddSha256 === proof.derivativeInddSha256;
 }
 
@@ -194,6 +225,7 @@ export async function writeNativeDraftDelivery(input: {
   runRef: string;
   proof: NativeStageRecord;
   links: readonly NativeDraftLink[];
+  placementNames: readonly string[];
 }) {
   const runRef = hash.parse(input.runRef);
   const dir = join(await realpath(input.root), '.local', 'artifacts', 'publishing', 'run-' + runRef.slice(0, 16));
@@ -214,13 +246,14 @@ export async function writeNativeDraftDelivery(input: {
     await includePackageAsset({ ...shared, entry: { ...item, size: item.sizeBytes } });
   }
   const [indd, pdf, ...linkInventory] = expected;
-  const manifest = Buffer.from(JSON.stringify(NativeDraftManifestSchema.parse({
-    schemaVersion: '1.0.0', ...draftClaims, runRef, stage: input.proof.stage,
+  const manifest = Buffer.from(JSON.stringify(currentDraftManifest.parse({
+    schemaVersion: '1.1.0', ...draftClaims, runRef, stage: input.proof.stage, placementNames: input.placementNames,
     proofDigest: input.proof.digest, draftLinksSha256: input.proof.draftLinksSha256, pageCount: input.proof.pageCount,
     indd: { ...pair[0], sizeBytes: indd.sizeBytes }, pdf: { ...pair[1], sizeBytes: pdf.sizeBytes }, linkInventory,
   })));
   zip.file('manifest.json', manifest, { date: defaultDate, compression: 'STORE' });
-  expected.push({ name: 'manifest.json', sizeBytes: manifest.length, sha256: sha256Hex(manifest) });
+  const manifestSha256 = sha256Hex(manifest);
+  expected.push({ name: 'manifest.json', sizeBytes: manifest.length, sha256: manifestSha256 });
   const bytes = await zip.generateAsync({ type: 'nodebuffer', platform: 'UNIX' });
   const { root, verifiedEntries, datedLinks } = await restoreDelivery(bytes, expected);
   await rm(root, { recursive: true, force: true });
@@ -228,5 +261,8 @@ export async function writeNativeDraftDelivery(input: {
   await verifyLinkDirectory(dir, links);
   const sha256 = sha256Hex(bytes);
   const path = await publishArchive(dir, bytes, sha256);
-  return { path, sha256, sizeBytes: bytes.length, verifiedEntries, datedLinks, ...draftClaims };
+  return {
+    path, sha256, manifestSha256, sizeBytes: bytes.length, verifiedEntries, datedLinks,
+    placementCount: input.placementNames.length, placementInventoryVerified: true, ...draftClaims,
+  };
 }

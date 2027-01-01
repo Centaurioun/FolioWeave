@@ -19,7 +19,7 @@ export function registerImagePlanningWriteTools(server: McpServer, writeClient: 
 }
 
 export function registerImagePlanning(server: McpServer, read: () => Promise<ProjectRepository>,
-  writeClient?: LoopbackWriteClient) {
+  writeClient?: LoopbackWriteClient, requiresEditorApproval?: () => Promise<boolean>) {
   const annotations = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
   server.registerTool('inspect_image_plan', {
     title: 'Inspect image assignments and visible frame candidates',
@@ -79,7 +79,7 @@ export function registerImagePlanning(server: McpServer, read: () => Promise<Pro
       return proposalReply({ digest, retained: review.retained, changes: review.changes.length,
         offPageOrUncertain: review.changes.filter(c => c.operation !== 'remove' && !c.sameStoryPage).length,
         possibleCrops: review.changes.filter(c => c.operation !== 'remove' && c.fit === 'cover').length,
-        placement: 'planned-only', requiresEditorApproval: true });
+        placement: 'planned-only', requiresEditorApproval: (await requiresEditorApproval?.()) ?? true });
     } catch (error) { return refused(error); }
   });
   if (!writeClient) return;
