@@ -110,6 +110,7 @@ async function jsonRequest(
   const response = await fetch(`${baseUrl}${route}`, {
     method,
     headers: {
+      Origin: baseUrl,
       'Content-Type': 'application/json',
       'X-FolioWeave-Local-Token': tokensByBaseUrl.get(baseUrl) ?? '',
     },
