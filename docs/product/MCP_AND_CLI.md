@@ -143,7 +143,30 @@ yalnızca bu kopyaya aittir. Uygulama veritabanı, yayın onayı ve baskı
 hazırlığı ayrı değerlendirilir. Özgün ZIP ve çıkarılmış kaynak korunur.
 
 Word aktarımında dikdörtgen birleşimler, görünür metinli HTTP(S) bağlantıları,
-tek metin çalıştırmalı sabit HYPERLINK alanları ve yalın doğrusal OMML metni
+çok parçalı sabit HYPERLINK alanları, açık not başlangıç numaraları, yalın OMML metni ve basit üst/alt indisler
 desteklenir. Dinamik alanlar çalıştırılmaz. Yapısal denklemler, etkin gömülü
 nesneler, özel not imleri ve not içi medya otomatik yerleştirme öncesi inceleme
 gerektirir. Kaynak korunur. İçeriği eksik taslak başarılı sayılmaz.
+
+### Karmaşık Word sayfalarını sabit içerik olarak yerleştirme
+
+Mac üzerinde LibreOffice ve Homebrew Poppler kuruluysa
+`npm run fw -- word pages -` komutuna standart girdiden
+`{"path":"/.../article.docx","sourceSha256":"...","outputDirectory":"/.../review"}`
+gönderin. Kaynak özetini içe aktarma kaydından alın. Çıktı klasörü önceden var
+olmalıdır. Her çalıştırma ayrı bir dizinde tek sayfalık PDF dosyaları ve
+`manifest.json` üretir. Kaynak DOCX'i ayrıca saklayın.
+
+Bu yol düzenlenebilir Word aktarımından ayrı bir statik seçenektir.
+Denklemler ve not görselleri LibreOffice tarafından çizilir. Excel/OLE
+için yalnızca Word'de saklı görsel kullanılır. Çalışma kitabı çalıştırılmaz
+ve güncellenmez. Önbellekteki görsel eski olabilir. Dinamik alanlar
+kaynak belge kapsamında işlenir. `sourcePagination` varsa sayfa alanları
+derginin folyosuyla karşılaştırılmalıdır. Dış bağlantılar ve desteklenmeyen
+alanlar inceleme gerektirir.
+
+Görsel karşılaştırmadan sonra onaylanan PDF'leri gelen kutusuna aktarın.
+Sayı planında her sayfayı kendi dosya özetiyle `fixedPageAssets` içine ekleyin.
+Aynı yazıyı ayrıca akan metin olarak dizmeyin. Sayfa içeriği InDesign'da
+bağlı PDF olarak değiştirilir. Metin ve görsel sayımları tek başına kayıpsız
+aktarım kanıtı oluşturmaz. Son INDD ve PDF provasını ayrıca inceleyin.
