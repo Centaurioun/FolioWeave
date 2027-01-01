@@ -1,3 +1,4 @@
+import {printDimensions} from './print-images.ts';
 import { estimateFrameFit } from '../../packages/contracts/src/image-fit.ts';
 import type { IdmlImageFrameRecord } from '../../packages/contracts/src/index.ts';
 
@@ -14,7 +15,7 @@ function dimensions(bytes: Buffer) {
       i += length + 12;
     }
   }
-  if (bytes.length < 10 || bytes.readUInt16BE(0) !== 0xffd8) return null;
+  if (bytes.length < 10 || bytes.readUInt16BE(0) !== 0xffd8) return printDimensions(bytes);
   let pixels = null;
   for (let i = 2, count = 0; i + 4 <= bytes.length && count < 512; count++) {
     if (bytes[i++] !== 255) return null;
