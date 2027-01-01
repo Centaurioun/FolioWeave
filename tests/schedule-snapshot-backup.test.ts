@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  digestIssueCompositionProposal,
   SCHEMA_VERSION,
   WholeIssueScheduleSnapshotSchema,
   type VersionedIssuePlan,
@@ -12,6 +13,7 @@ import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/
 import { estimateHeuristicPageRange } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { parseAndValidatePersistedWorkspace } from '../src/server/project-store-contract.ts';
+import { digestIssuePlanSync } from '../src/server/schedule-snapshot-service.ts';
 import { buildStagedContinuationArticles, type StagedContinuationDraft } from '../src/components/ContinuationStagingBanner.tsx';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
@@ -135,4 +137,39 @@ test('buildStagedContinuationArticles applies read-only page delta only to targe
   // Original array must remain unmutated
   assert.equal(original[0].estimatedPages.min, 2);
   assert.equal(original[0].estimatedPages.max, 3);
+});
+
+test('digestIssuePlanSync omits explicit undefined object properties to match JSON-persisted canonical digests', async () => {
+  const planWithUndefined: VersionedIssuePlan = {
+    schemaVersion: SCHEMA_VERSION,
+    planId: 'plan-undef',
+    projectId: 'proj-1',
+    publicationId: 'pub-1',
+    issueTitle: 'Sayı 1',
+    issueNumber: '1',
+    version: 1,
+    updatedAt: '2026-12-31T00:00:00.000Z',
+    createdBy: 'user-authored',
+    nativeLayoutVerified: false,
+    isSampleData: false,
+    status: 'proposed',
+    targetPageBudget: 16,
+    articles: [
+      {
+        articleId: 'art-1',
+        sectionId: undefined,
+        sectionLabel: 'Dosya',
+        position: 1,
+        estimatedPages: { min: 1, max: 2, source: 'heuristic-unmeasured' },
+        archetypeCandidates: ['unassigned-archetype'],
+        locked: false,
+        reviewRequired: false,
+        bindingStatus: 'unassigned',
+      },
+    ],
+  };
+
+  const jsonRoundTripped = JSON.parse(JSON.stringify(planWithUndefined)) as VersionedIssuePlan;
+  assert.equal(digestIssuePlanSync(planWithUndefined), await digestIssueCompositionProposal(jsonRoundTripped));
+  assert.throws(() => digestIssuePlanSync({ ...planWithUndefined, targetPageBudget: Number.NaN }), /finite/);
 });

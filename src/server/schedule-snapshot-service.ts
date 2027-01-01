@@ -33,10 +33,23 @@ export const MAX_SCHEDULE_SNAPSHOT_ARTICLES = 250;
 
 const pageFitAdapter = new OfflineHeuristicPageFitAdapter();
 
+function stripUndefinedObjectProperties(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripUndefinedObjectProperties);
+  }
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .map(([key, entryValue]) => [key, stripUndefinedObjectProperties(entryValue)]);
+  return Object.fromEntries(entries);
+}
+
 export function digestIssuePlanSync(plan: VersionedIssuePlan): string {
   return crypto
     .createHash('sha256')
-    .update(canonicalizeIssueCompositionProposal(plan), 'utf8')
+    .update(canonicalizeIssueCompositionProposal(stripUndefinedObjectProperties(plan)), 'utf8')
     .digest('hex');
 }
 

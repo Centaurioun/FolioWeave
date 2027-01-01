@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import {
-  digestIssueCompositionProposal,
   SCHEMA_VERSION,
   StoryContinuationPlanningResultSchema,
   type IdmlInspectionReport,
@@ -17,6 +16,7 @@ import {
 } from './design-dna-state.ts';
 import type { ProjectRepository } from './repository.ts';
 import {
+  digestIssuePlanSync,
   projectSavedPlanSchedule,
   toWholeIssuePlanningResult,
   verifyScheduleSnapshotBindings,
@@ -85,7 +85,7 @@ export class StoryFlowReviewService {
     if (!flow) throw new StoryFlowServiceError(404, 'STORY_FLOW_STORY_NOT_FOUND');
     const binding = state.plan.articles.find((item) => item.articleId === state.article.articleId);
     if (!binding) throw new StoryFlowServiceError(409, 'STORY_FLOW_ARTICLE_NOT_IN_PLAN');
-    const planDigest = await digestIssueCompositionProposal(state.plan);
+    const planDigest = digestIssuePlanSync(state.plan);
 
     return {
       projectId,
@@ -120,7 +120,7 @@ export class StoryFlowReviewService {
     if (!parsed.success) throw new StoryFlowServiceError(400, 'STORY_FLOW_CONTINUATION_REQUEST_INVALID');
     const request = parsed.data;
     const state = await this.resolveCurrentState(projectId, request);
-    const planDigest = await digestIssueCompositionProposal(state.plan);
+    const planDigest = digestIssuePlanSync(state.plan);
     if (request.expectedPlanDigest !== planDigest) {
       throw new StoryFlowServiceError(409, 'STORY_FLOW_PLAN_DIGEST_STALE');
     }
