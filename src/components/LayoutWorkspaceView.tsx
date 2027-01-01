@@ -20,7 +20,8 @@ import {
   VersionedIssuePlan,
   IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
-import { EditableIssueComposerPanel, type OverflowComposerHandoff } from './EditableIssueComposerPanel.tsx';
+import { type OverflowComposerHandoff } from './EditableIssueComposerPanel.tsx';
+import { LayoutWorkspaceComposerSection } from './LayoutWorkspaceComposerSection.tsx';
 import { EditorialComparisonView } from './EditorialComparisonView.tsx';
 import { StructuralGeometryInspector, DEFAULT_GEOMETRY_LAYERS, GeometryLayers } from './StructuralGeometryInspector.tsx';
 import { DesignerContextSummary, DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
@@ -246,20 +247,6 @@ export function StructuralSpreadCanvas({ activeSpread, spreadImages, spreadFrame
                   </svg>
 
 </>);
-}
-
-type CompletedIssueCompositionRecord = IssueCompositionRecord & {
-  lifecycleStatus: 'completed';
-  derivativeArtifactId: string;
-  qcArtifactId: string;
-  idmlSourceFileId: string;
-  articles: Array<{ articleId: string }>;
-};
-
-function isCompletedIssueCompositionRecord(record: IssueCompositionRecord): record is CompletedIssueCompositionRecord {
-  return 'lifecycleStatus' in record && record.lifecycleStatus === 'completed' &&
-    'idmlSourceFileId' in record && typeof record.derivativeArtifactId === 'string' &&
-    typeof record.qcArtifactId === 'string' && Array.isArray(record.articles);
 }
 
 interface LayoutWorkspaceViewProps {
@@ -550,17 +537,16 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
       storyId: handoff.storyId,
       nonce: Date.now(),
     });
-    composerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (composerSectionRef.current) {
+      composerSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   }, []);
 
-  const completedCompositions = [...issueCompositions]
-    .filter(isCompletedIssueCompositionRecord)
-    .filter((record) => record.idmlSourceFileId === (activeReport?.fileId ?? ''))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const selectedPersistedComposition = completedCompositions.find((record) => record.compositionId === selectedCompositionId);
-  const activeComposedRecord = composedRecord?.projectId === projectId && composedRecord.record.planId === plan?.planId && composedRecord.record.planVersion === plan?.version ? composedRecord.record : null;
-  const shownComposition = activeComposedRecord ?? selectedPersistedComposition ?? completedCompositions[0];
-  const shownCompositionArticleCount = shownComposition && Array.isArray(shownComposition.articles) ? shownComposition.articles.length : 1;
+  const handleSelectCompositionId = useCallback((compositionId: string) => {
+    setSelectedCompositionId(compositionId);
+    setComposedRecord(null);
+    setComposerStatus('idle');
+  }, []);
 
   return (
     <div className="space-y-6">
@@ -979,35 +965,30 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
           )}
         </div>
       </div>
-      {activeReport && onComposeIssue && plan && <section ref={composerSectionRef} className="rounded-md border border-[#E7E2D8] bg-white p-4" aria-label="Düzenlenebilir sayı oluşturucu">
-        {completedCompositions.length > 0 && <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
-          <label htmlFor="reopen-composition" className="text-xs font-semibold text-[#57534E]">Tamamlanmış yapısal sayıyı yeniden aç</label>
-          <select id="reopen-composition" className="w-full min-w-0 max-w-full rounded border border-[#D6CEBE] bg-white px-2.5 py-2 text-sm text-[#1C1917] focus:outline-none focus:ring-2 focus:ring-[#9A3412]" value={selectedCompositionId || completedCompositions[0]!.compositionId} onChange={(event) => { setSelectedCompositionId(event.target.value); setComposedRecord(null); setComposerStatus('idle'); }}>
-            {completedCompositions.map((record) => <option key={record.compositionId} value={record.compositionId}>{record.compositionId} · {record.articles.length} makale · {new Date(record.createdAt).toLocaleString('tr-TR')}</option>)}
-          </select>
-        </div>}
-        <EditableIssueComposerPanel
+      {activeReport && onComposeIssue && plan && (
+        <LayoutWorkspaceComposerSection
+          sectionRef={composerSectionRef}
           projectId={projectId}
           plan={plan}
+          activeReport={activeReport}
           idmlSources={nonSampleIdmlSources}
           sourceIdmlFileId={resolvedIdmlFileId}
           onSourceIdmlFileIdChange={handleComposerSourceIdmlChange}
           articles={nonSampleArticles}
-          activeStories={activeReport.stories}
-          textFrames={activeReport.textFrames}
-          styles={activeReport.styles}
-          confirmed={composerConfirmed}
+          issueCompositions={issueCompositions}
+          composedRecord={composedRecord}
+          selectedCompositionId={selectedCompositionId}
+          onSelectCompositionId={handleSelectCompositionId}
+          composerConfirmed={composerConfirmed}
           onConfirmationChange={setComposerConfirmed}
           onCompose={handleCompose}
           onBindCompositionProfile={onBindCompositionProfile}
           overflowHandoff={overflowHandoff}
-          status={composerStatus === 'idle' && shownComposition ? 'success' : composerStatus}
-          statusMessage={composerMessage || (composerStatus === 'idle' && shownComposition ? `Önceki tamamlanmış kayıt: ${shownComposition.compositionId} · ${shownCompositionArticleCount} makale` : undefined)}
-          structuralDownloadUrl={shownComposition?.derivativeArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.derivativeArtifactId)}/download` : null}
-          qcDownloadUrl={shownComposition?.qcArtifactId ? `/api/artifacts/${encodeURIComponent(shownComposition.qcArtifactId)}/download` : null}
+          composerStatus={composerStatus}
+          composerMessage={composerMessage}
           disabled={isBusy}
         />
-      </section>}
+      )}
     </div>
   );
 };
