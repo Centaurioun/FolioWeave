@@ -128,8 +128,17 @@ export const NativeFolioMismatchSchema = z.object({
   actualPage: z.string().trim().min(1).max(64).nullable(),
 }).strict();
 
+export const NativeArticleStartSchema = z.object({
+  storyId: SafeIdSchema,
+  pageIndex: z.number().int().nonnegative(),
+  pageLabel: z.string().min(1).max(64),
+}).strict();
+
 export const NativeTocAndFolioConvergenceSchema = z.object({
   converged: z.boolean(),
+  articleStarts: z.array(NativeArticleStartSchema).max(500).optional(),
+  layoutConverged: z.boolean().optional(),
+  tocContentVerified: z.boolean().optional(),
   iterations: z.number().int().nonnegative(),
   maxIterations: z.number().int().positive(),
   tocEntriesCount: z.number().int().nonnegative(),
