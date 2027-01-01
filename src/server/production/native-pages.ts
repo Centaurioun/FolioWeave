@@ -1,6 +1,6 @@
 import type { VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
 import { z } from 'zod';
-import { PagePolicy, planPages } from './pages.ts';
+import { inspectFinalFixedPages, PagePolicy, planPages } from './pages.ts';
 
 const index = z.number().int().nonnegative();
 export const NativePageEvidence = z.object({
@@ -54,16 +54,16 @@ function collectPageLabelIssues(
 function collectGlobalIssues(options: {
   readonly proof: ProofEvidence;
   readonly plan: VersionedIssuePlan;
-  readonly policy: Policy;
+  readonly reservationIssues: readonly string[];
   readonly schedule: PageSchedule;
   readonly labels: readonly (string | null)[] | undefined;
   readonly imageConflicts: readonly number[];
 }): string[] {
-  const { proof, plan, policy, schedule, labels, imageConflicts } = options;
+  const { proof, plan, reservationIssues, schedule, labels, imageConflicts } = options;
   const issues = collectPageLabelIssues(labels, proof.pages);
   if (!schedule.complete) issues.push('INCOMPLETE_ESTIMATE');
   if (proof.pages > plan.targetPageBudget) issues.push('PAGE_BUDGET_EXCEEDED');
-  if (policy.reservedPages.some((p) => p > proof.pages)) issues.push('RESERVED_PAGE_ABSENT');
+  issues.push(...reservationIssues);
   if (imageConflicts.length) issues.push('IMAGE_ON_RESERVED_PAGE');
   return issues;
 }
@@ -159,7 +159,9 @@ function collectReadingOrderFindings(options: {
   const findings: string[] = [];
   if (isOutOfReadingOrder(start, end, previous, pages)) findings.push('CHECK_READING_ORDER');
   if (pinnedStart !== undefined && pinnedStart !== start) findings.push('PINNED_START_MOVED');
-  return { findings, nextPrevious: start };
+  if (pages?.length && (pages[0] !== start || pages[pages.length - 1] !== end ||
+      pages.some(page => page < start || page > end))) findings.push('OCCUPANCY_RANGE_MISMATCH');
+  return { findings, nextPrevious: Math.max(previous, start, end, ...(pages ?? [])) };
 }
 
 function resolveArticlePageBounds(measured: ProofArticle, proofPages: number) {
@@ -194,10 +196,11 @@ function evaluateMeasuredArticle(
     pinnedStart: context.fixed.get(item.position),
   });
   findings.push(...readingOrder.findings);
-  const collisions = (pages ?? []).filter((p) => context.reserved.has(p));
+  const knownPages = [...new Set([...(pages ?? []), start, end].filter((page): page is number => page !== null))];
+  const collisions = knownPages.filter((p) => context.reserved.has(p));
   if (collisions.length) findings.push('RESERVED_PAGE_USED');
   const usedLockedSection = inspectArticleSectionPages({
-    pages,
+    pages:knownPages,
     sectionConstraints: context.sectionConstraints,
     articleSectionId: item.sectionId,
     occupied: context.occupied,
@@ -264,14 +267,16 @@ export function measuredPagePlan(plan: VersionedIssuePlan, policy: Policy, data:
     throw new Error('ARTICLE_COUNT_CHANGED');
   }
   const schedule = planPages(plan, policy);
-  const reserved = new Set(policy.reservedPages);
+  const targets = inspectFinalFixedPages(policy, proof.pages);
+  const reserved = new Set(targets.reservedPages);
   const fixed = new Map(policy.fixedStarts.map((p) => [p.position, p.page]));
   const occupied = new Map<string, Set<number>>();
   const labels = proof.pageLabels?.length === proof.pages ? proof.pageLabels : undefined;
   const imageConflicts = proof.imagePageIndices
     .map((v) => toPhysicalPage(v, proof.pages))
     .filter((page) => reserved.has(page));
-  const issues = collectGlobalIssues({ proof, plan, policy, schedule, labels, imageConflicts });
+  const issues = collectGlobalIssues({ proof, plan, reservationIssues: targets.issues, schedule, labels, imageConflicts });
+  const { shiftedFixedPages } = targets;
 
   const context: ArticleEvaluationContext = {
     proofPages: proof.pages,
@@ -304,6 +309,7 @@ export function measuredPagePlan(plan: VersionedIssuePlan, policy: Policy, data:
       pageNumbers: 'one-based-physical',
       printedFoliosVerified: false,
       issues,
+      ...(shiftedFixedPages.length && !targets.issues.length ? { shiftedFixedPages } : {}),
       conflictingImagePages: imageConflicts,
       articlesShifted: articles.filter((a) => a.shifted).length,
       rowsNeedingReview: rows.filter((r) => r.findings.length).length,

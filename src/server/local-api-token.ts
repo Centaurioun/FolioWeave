@@ -1,4 +1,9 @@
 import crypto from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import path from 'node:path';
+import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import type { WriterFenceToken } from './writer-authority.ts';
 
 export const LOCAL_API_TOKEN_HEADER = 'X-FolioWeave-Local-Token';
 export const LOCAL_API_TOKEN_HEADER_LOWER = 'x-folioweave-local-token';
@@ -57,4 +62,62 @@ export function buildLocalApiTokenCookieHeader(token: string): string {
     throw new Error('INVALID_LOCAL_API_TOKEN');
   }
   return `${LOCAL_API_TOKEN_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/api`;
+}
+
+export interface LocalApiTokenFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly token: string;
+}
+
+/** Publishes local-api-token via fencedAtomicReplaceFile and returns its (dev, ino, token) identity. */
+export async function publishLocalApiTokenFile(
+  tokenFilePath: string,
+  token: string,
+  fenceToken?: WriterFenceToken,
+): Promise<LocalApiTokenFileIdentity | undefined> {
+  const tempPath = path.join(path.dirname(tokenFilePath), `.${path.basename(tokenFilePath)}.${crypto.randomUUID()}.tmp`);
+  await fencedAtomicReplaceFile({
+    targetPath: tokenFilePath,
+    tempPath,
+    content: `${token}\n`,
+    fenceToken,
+    mode: 0o600,
+    ignoreUnsupportedDirSync: true,
+  });
+  const stat = await lstat(tokenFilePath);
+  if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+  return { dev: stat.dev, ino: stat.ino, token };
+}
+
+function matchesOwnedTokenFd(fd: number, identity: LocalApiTokenFileIdentity): boolean {
+  const fdStat = fstatSync(fd);
+  if (!fdStat.isFile() || fdStat.dev !== identity.dev || fdStat.ino !== identity.ino || fdStat.size > 256) {
+    return false;
+  }
+  return isValidLocalApiToken(readFileSync(fd, 'utf8').trim(), identity.token);
+}
+
+/** Removes local-api-token only if its current (dev, ino) and token content match the recorded identity. */
+export function cleanupOwnedLocalApiTokenFileSync(
+  tokenFilePath: string,
+  identity: LocalApiTokenFileIdentity | undefined,
+): boolean {
+  if (!identity) return false;
+  try {
+    const current = lstatSync(tokenFilePath);
+    const sameFile = current.isFile() && !current.isSymbolicLink() &&
+      current.dev === identity.dev && current.ino === identity.ino;
+    if (!sameFile) return false;
+    const fd = openSync(tokenFilePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      if (!matchesOwnedTokenFd(fd, identity)) return false;
+    } finally {
+      closeSync(fd);
+    }
+    unlinkSync(tokenFilePath);
+    return true;
+  } catch {
+    return false;
+  }
 }

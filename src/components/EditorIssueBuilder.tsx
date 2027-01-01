@@ -1,19 +1,22 @@
 import React, { useRef, useState } from 'react';
+import { useAutomaticDraft } from '../hooks/useAutomaticDraft.tsx';
 import { IssueDraft } from '../../packages/contracts/src/agent-proposals.ts';
 import { apiFetch } from '../lib/local-api-token.ts';
 import type { WorkspaceSnapshot } from '../lib/api.ts';
 
 type Selection = { fileId: string; sourceSha256: string; section: string };
 
-export function EditorIssueBuilder({ snapshot, disabled, review }: {
-  snapshot: WorkspaceSnapshot; disabled: boolean; review: () => Promise<void>;
+export function EditorIssueBuilder({ snapshot, disabled, review, automatic }: {
+  automatic?: boolean;
+  snapshot: WorkspaceSnapshot; disabled: boolean; review: () => Promise<unknown>;
 }) {
   const [rows, setRows] = useState<Selection[]>([]);
   const [status, setStatus] = useState('');
   const [sending, setSending] = useState(false);
   const pending = useRef<{ body: string; key: string } | null>(null);
   const lock = useRef(false);
-  const files = snapshot.files.filter(f => f.kind === 'docx' && !f.isSampleData &&
+  const draft = useAutomaticDraft(review, setStatus, () => { pending.current = null; });
+  const files = snapshot.files.filter(f => f.kind === 'docx' && !f.isSampleData && f.projectId === snapshot.project.projectId &&
     (f.status === 'parsed' || f.status === 'partially-parsed') &&
     snapshot.articles.some(a => a.sourceFileId === f.fileId && !a.isSampleData && a.sourceSha256 === f.sha256));
   const remaining = files.filter(f => !rows.some(row => row.sourceSha256 === f.sha256));
@@ -27,7 +30,7 @@ export function EditorIssueBuilder({ snapshot, disabled, review }: {
   }
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (lock.current || disabled) return;
+    if (lock.current || disabled || draft.locked) return;
     const form = new FormData(event.currentTarget);
     const parsed = IssueDraft.safeParse({
       projectId: snapshot.project.projectId, issueTitle: form.get('title'), issueNumber: form.get('number'),
@@ -51,7 +54,8 @@ export function EditorIssueBuilder({ snapshot, disabled, review }: {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...parsed.data, requestKey: pending.current.key }),
       });
-      if (response.status === 401) return setStatus('Önce bu tarayıcıyı yerel uygulamayla eşleyin.');
+      if (response.status === 401) return setStatus(automatic ? 'Yerel oturumu ve uygulama bağlantısını kontrol edin.' :
+        'Önce bu tarayıcıyı yerel uygulamayla eşleyin.');
       if (!response.ok) {
         const { error } = await response.json();
         if (error === 'REVIEW_CLOSED') {
@@ -61,17 +65,20 @@ export function EditorIssueBuilder({ snapshot, disabled, review }: {
         if (error === 'ISSUE_EXISTS') return setStatus('Bu sayı kayıtlı. Projeyi yenileyin.');
         throw new Error('REVIEW_UNAVAILABLE');
       }
+      if (automatic) return await draft.watch(response);
       setStatus('Öneri alındı. Aşağıdaki listeden sayı adını, yazı sırasını ve sayfa tahminini inceleyip onaylayın.');
       await review();
     } catch {
-      setStatus('İstek doğrulanamadı. Önce bekleyen önerilere ve kayıtlı sayılara bakın.');
+      setStatus(automatic ? 'İstek doğrulanamadı. Tekrar denemeden önce kayıtlı sayıları kontrol edin.' :
+        'İstek doğrulanamadı. Önce bekleyen önerilere ve kayıtlı sayılara bakın.');
     } finally { lock.current = false; setSending(false); }
   }
-  return <details>
+  return <details id="fw-issue-builder" className="text-sm">
     <summary className="cursor-pointer font-semibold">Word dosyalarından yeni sayı planla</summary>
     {!files.length && !rows.length ? <p>Önce bu projeye Word dosyalarını aktarın.</p> :
       <form onSubmit={submit} onChange={() => setStatus('')}>
-        <fieldset disabled={disabled || sending} className="space-y-3 py-3">
+        <fieldset disabled={disabled || sending || draft.locked} className="space-y-3 py-3">
+          <p>Yeni bir sayı numarası girin. Kaydedilmiş bir sayı üzerinde çalışmak için mevcut planı açın.</p>
           <div className="flex flex-wrap gap-3">
             <label>Sayı adı <input className="border p-1" name="title" required maxLength={120} /></label>
             <label>Sayı no <input className="border p-1 w-24" name="number" required maxLength={32} /></label>
@@ -100,10 +107,11 @@ export function EditorIssueBuilder({ snapshot, disabled, review }: {
             </li>;
           })}</ol>
           <button type="submit" disabled={!rows.length || rows.some(row => !source(row))} className="font-semibold underline">
-            {sending ? 'Hazırlanıyor…' : 'Onay öncesi planı göster'}
+            {sending ? 'Hazırlanıyor…' : automatic ? 'Sayı planını oluştur' : 'Onay öncesi planı göster'}
           </button>
         </fieldset>
         <p role="status">{status}</p>
+        {draft.retry}
       </form>}
   </details>;
 }
