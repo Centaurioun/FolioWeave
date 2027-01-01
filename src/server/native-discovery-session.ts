@@ -162,6 +162,7 @@ export class NativeDiscoverySessionStore {
       enabled?: boolean;
       fault?: (point: string) => void;
       fencePolicy: WriterFencePolicy;
+      readOnly?: boolean;
     },
   ) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
@@ -284,7 +285,32 @@ export class NativeDiscoverySessionStore {
       return this.tryPersistRecordOrMarkUncertain(record);
     });
   }
-  async status(sessionId: string): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
+  async readOnlyStatus(sessionId: string): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
+    return this.lock(async () => {
+      const journal = await this.readJournalSnapshotWithoutMutation();
+      const record = journal.records.find((item) => item.sessionId === sessionId);
+      if (!record) return null;
+      const state: DiscoveryState =
+        record.state === 'active' && this.now() >= Date.parse(record.expiresAt) ? 'expired' : record.state;
+      return { sessionId: record.sessionId, state, expiresAt: record.expiresAt };
+    });
+  }
+  async readOnlyList(): Promise<Array<{ sessionId: string; state: DiscoveryState; expiresAt: string }>> {
+    return this.lock(async () => {
+      const journal = await this.readJournalSnapshotWithoutMutation();
+      const now = this.now();
+      return journal.records.map(({ sessionId, state, expiresAt }) => ({
+        sessionId,
+        state: state === 'active' && now >= Date.parse(expiresAt) ? 'expired' : state,
+        expiresAt,
+      }));
+    });
+  }
+  async status(
+    sessionId: string,
+    options: { readOnly?: boolean } = {},
+  ): Promise<{ sessionId: string; state: DiscoveryState; expiresAt: string } | null> {
+    if (options.readOnly || this.options.readOnly) return this.readOnlyStatus(sessionId);
     return this.lock(async () => {
       await this.reloadJournalForActivation();
       const record = this.journal.records.find((item) => item.sessionId === sessionId);
@@ -297,6 +323,7 @@ export class NativeDiscoverySessionStore {
   }
   /** Safe owner-console recovery view. Never exposes ticket credentials, digests, report data, or version claims. */
   async list(): Promise<Array<{ sessionId: string; state: DiscoveryState; expiresAt: string }>> {
+    if (this.options.readOnly) return this.readOnlyList();
     return this.lock(async () => {
       if (!this.ready || this.blocked) throw new Error('discovery-session-store-unavailable');
       await this.reloadJournalForActivation();
@@ -361,6 +388,15 @@ export class NativeDiscoverySessionStore {
       onBeforeRename: () => { this.options.fault?.('before-journal-rename'); },
       onAfterRename: () => { this.options.fault?.('after-journal-rename'); },
     });
+  }
+  private async readJournalSnapshotWithoutMutation(): Promise<Journal> {
+    try {
+      const bytes = await readDiscoveryJournalBytes(this.journalPath, 'discovery-journal-permissions-invalid');
+      return parseValidatedDiscoveryJournal(bytes);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, records: [] };
+      throw new Error('discovery-journal-unavailable');
+    }
   }
   private async reloadJournalForActivation(): Promise<void> {
     try {

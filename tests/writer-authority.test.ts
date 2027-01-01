@@ -1,3 +1,6 @@
+import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
+import { createReadOnlyNativeDiscoverySessionStore } from '../r01/read-only-store-facades.ts';
+import { initializeBoundServerStores } from '../r01/server-startup-helpers.ts';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
@@ -966,4 +969,171 @@ test('failed server construction does not partially bind an earlier injected sto
   // If preflight had already bound this earlier dependency to serverLease, the
   // supported subsequent binding to the still-active foreign authority would reject.
   assert.doesNotThrow(() => bindNativeJobStoreWriterFence(unboundFirst, getLeaseWriterFenceToken(foreignLease)));
+});
+
+test('read-only facades reject every mutating method across all five auxiliary stores without touching disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-facades-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
+    dataRoot: root,
+    readOnly: true,
+    repository,
+  });
+  const discoveryStore = createReadOnlyNativeDiscoverySessionStore(
+    new NativeDiscoverySessionStore(path.join(root, 'native-discovery-v1', 'journal.json'), {
+      enabled: true,
+      readOnly: true,
+      fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' },
+    }),
+  );
+
+  // 1. NativeJobStore write methods
+  await assert.rejects(jobStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(
+    jobStore.create({
+      projectId: 'project-1',
+      idempotencyKey: 'idem-1',
+      requestDigest: 'a'.repeat(64),
+      mode: 'inspect',
+      documentId: 'doc-1',
+      sourceArtifactId: 'art-1',
+      sourceSha256: 'b'.repeat(64),
+      issuePlanId: 'plan-1',
+      issuePlanVersion: 1,
+    }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(jobStore.transition('job-1', 'running'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(jobStore.recordWorkerLifecycle('job-1', {} as never), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(jobStore.recordHostChannelLifecycle('job-1', {} as never), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(
+    jobStore.recordIdmlInddLineage('job-1', {} as never, {
+      issuePlanId: 'plan-1',
+      issuePlanVersion: 1,
+      issuePlanDigest: 'e'.repeat(64),
+    }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(jobStore.recover(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(jobStore.reload(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(jobStore.reloadAndReconcile(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+
+  // 2. LocalArtifactStore write methods
+  await assert.rejects(artifactStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(
+    artifactStore.putSource({ projectId: 'project-1', bytes: Buffer.from('synthetic') }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(
+    artifactStore.putDerivative({
+      projectId: 'project-1',
+      sourceArtifactId: 'art-1',
+      jobId: 'job-1',
+      bytes: Buffer.from('synthetic'),
+    }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(
+    artifactStore.putReport({
+      projectId: 'project-1',
+      sourceArtifactId: 'art-1',
+      jobId: 'job-1',
+      bytes: Buffer.from('synthetic'),
+    }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(artifactStore.recordMaterialization({} as never), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(artifactStore.cleanupEligibleDerivatives(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+
+  // 3. LocalApprovalStore write methods
+  const sampleScope = {
+    projectId: 'project-1',
+    documentId: 'doc-1',
+    sourceSha256: 'b'.repeat(64),
+    documentFingerprint: 'c'.repeat(64),
+    operationDigest: 'd'.repeat(64),
+    planId: 'plan-1',
+    planVersion: 1,
+    capabilities: ['inspect'],
+  };
+  await assert.rejects(approvalStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(approvalStore.reload(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(
+    approvalStore.create(sampleScope, 'actor-1', new Date(Date.now() + 60_000).toISOString()),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(approvalStore.revoke('approval-1', 'actor-1'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(approvalStore.consume('approval-1', sampleScope, 'actor-1'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+
+  // 4. ApprovalClaimJournal write methods
+  await assert.rejects(claimJournal.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(
+    claimJournal.reconcileApprovalClaims({ approvalStore, jobStore }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(claimJournal.markDispatched('claim-1', jobStore), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(claimJournal.markUnknownOutcome('claim-1', jobStore, 'reason'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(
+    claimJournal.reconcileClaimOutcome('claim-1', { outcome: 'aborted' } as never, jobStore),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  await assert.rejects(claimJournal.executeFencedAdmission({} as never), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+
+  // 5. NativeDiscoverySessionStore write methods
+  assert.equal(discoveryStore.enabled, false);
+  assert.equal(await discoveryStore.activationReady(), false);
+  await assert.rejects(discoveryStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(discoveryStore.activate('21.6.0', 'uxp-9.3.0-local'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(discoveryStore.accept('a'.repeat(43), Buffer.from('{}')), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(discoveryStore.rejectInput('a'.repeat(43)), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(discoveryStore.revoke('11111111-1111-4111-8111-111111111111'), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+
+  assert.deepEqual(await readdir(root, { recursive: true }), [], 'read-only facades must never write to disk');
+});
+
+test('read-only discovery store reports expired active records without modifying journal.json', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-discovery-status-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { chmod, mkdir, readFile, stat, writeFile } = await import('node:fs/promises');
+  const discoveryDir = path.join(root, 'native-discovery-v1');
+  const journalPath = path.join(discoveryDir, 'journal.json');
+  await mkdir(discoveryDir, { recursive: true, mode: 0o700 });
+  await chmod(discoveryDir, 0o700);
+
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const requestId = '22222222-2222-4222-8222-222222222222';
+  const issuedAt = '2026-01-01T00:00:00.000Z';
+  const expiresAt = '2026-01-01T00:05:00.000Z';
+  const afterExpiryMs = Date.parse('2026-01-01T00:10:00.000Z');
+  const initialJournal = JSON.stringify({
+    version: 1,
+    records: [
+      {
+        protocolVersion: 'folio-native-host-discovery-v1',
+        sessionId,
+        requestId,
+        credentialDigest: 'a'.repeat(64),
+        issuedAt,
+        expiresAt,
+        expectedHostVersion: '21.6.0',
+        expectedUxpVersion: 'uxp-9.3.0-local',
+        state: 'active',
+      },
+    ],
+  });
+  await writeFile(journalPath, initialJournal, { mode: 0o600 });
+  await chmod(journalPath, 0o600);
+  const beforeBytes = await readFile(journalPath);
+  const beforeMtimeMs = (await stat(journalPath)).mtimeMs;
+
+  const store = createReadOnlyNativeDiscoverySessionStore(
+    new NativeDiscoverySessionStore(journalPath, { fencePolicy: { mode: 'explicit-unfenced', reason: 'read-only-server' }, readOnly: true, now: () => afterExpiryMs }),
+  );
+  const expected = { sessionId, state: 'expired', expiresAt };
+  assert.deepEqual(await store.status(sessionId), expected);
+  assert.deepEqual(await store.list(), [expected]);
+  assert.deepEqual(await readFile(journalPath), beforeBytes, 'read-only discovery status must not rewrite journal.json');
+  assert.equal((await stat(journalPath)).mtimeMs, beforeMtimeMs, 'read-only discovery status must not touch journal.json mtime');
 });
