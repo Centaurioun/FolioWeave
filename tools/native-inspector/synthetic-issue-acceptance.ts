@@ -72,6 +72,12 @@ function geometry(corners: string[]) {
 
 async function template() {
   const doc = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('turkish-multipage-base'));
+  // The unnumbered reference needs a body comparable to the expanded
+  // manuscript. Keep the normal length-based matching policy in effect.
+  const story = 'Stories/Story_u201.xml';
+  const xml = await doc.file(story)!.async('string');
+  doc.file(story, xml.replace('Gövde metni yer tutucusu.',
+    'Önceki yazının gövde metni, tablo açıklaması ve iki kaynak notu için örnek içerik.'), dated);
   const spread = 'Spreads/Spread_u101.xml';
   const first = await doc.file(spread)!.async('string');
   const rectangle = '<Rectangle Self="u301" Name="Synthetic chart" ContentType="GraphicType" Visible="true" Locked="false" ' +
