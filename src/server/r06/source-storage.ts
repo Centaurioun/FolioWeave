@@ -1,3 +1,4 @@
+import {printImageType,validPrintSignature} from '../print-images.ts';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import {
@@ -150,11 +151,13 @@ export function validateIncomingSourceFile(
 ): { sanitizedName: string; lower: string } {
   const sanitizedName = sanitizeFilename(originalName);
   const lower = sanitizedName.toLowerCase();
-  if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
+  if (!/\.(idml|zip|docx|pdf|png|jpe?g|tiff?|psd|ai|eps|indt|indd)$/.test(lower)) {
     throw new Error(
       `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
     );
   }
+  const printMime=printImageType(lower);
+  if(printMime && !validPrintSignature(printMime,buffer)) throw Error('INVALID_PRINT_IMAGE_SIGNATURE');
   assertValidMagicSignature({ lower, buffer });
   return { sanitizedName, lower };
 }

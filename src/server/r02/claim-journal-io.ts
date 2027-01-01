@@ -148,6 +148,8 @@ export async function appendClaimJournalLine(params: {
   });
 }
 
+export { unlinkLockIfSameInode as unlinkClaimWriterLockIfSameInode } from '../store-writer-lock.ts';
+
 function isLockOwnerProcessAlive(ownerPid: number): boolean {
   try {
     process.kill(ownerPid, 0);
@@ -210,10 +212,10 @@ export async function withClaimWriterLock<T>(
 ): Promise<T> {
   assertWriterFenceToken(params.fenceToken);
   const lockPath = path.join(params.root, CLAIM_WRITER_LOCK_FILENAME);
-  const lockHandle = await acquireClaimWriterLock(lockPath, params.lockTimeoutMs);
+  const lock = await acquireClaimWriterLock(lockPath, params.lockTimeoutMs);
   try {
     return await action();
   } finally {
-    await releaseWriterLock(lockPath, lockHandle);
+    await releaseWriterLock(lockPath, lock);
   }
 }

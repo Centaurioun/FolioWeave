@@ -15,7 +15,14 @@ import {
 import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { inspectPidLockFile, publishPidLockFile, releaseWriterLock, unlinkLockIfSameInode, WriterLockUnsafeError } from './store-writer-lock.ts';
+import {
+  inspectPidLockFile,
+  publishPidLockFile,
+  releaseWriterLock,
+  unlinkLockIfSameInode,
+  WriterLockUnsafeError,
+  type PublishedWriterLock,
+} from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
@@ -929,8 +936,7 @@ async function clearStaleWriterLock(lockPath: string): Promise<void> {
   assertProcessNotRunning(ownerPid);
   await unlinkLockIfSameInode(lockPath, inspected);
 }
-
-async function acquireWriterLock(lockPath: string) {
+async function acquireWriterLock(lockPath: string): Promise<PublishedWriterLock> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return await publishPidLockFile(lockPath);
@@ -943,6 +949,7 @@ async function acquireWriterLock(lockPath: string) {
   throw new Error('Unable to acquire native job writer lock');
 }
 function isAlreadyExists(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST'; }
+export { unlinkLockIfSameInode as unlinkOwnedLock } from './store-writer-lock.ts';
 
 export function bindNativeJobStoreWriterFence(store: NativeJobStore, token: WriterFenceToken): void {
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
@@ -953,3 +960,5 @@ export function assertNativeJobStoreWriterFenceBinding(store: NativeJobStore, to
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
   store[BIND_SERVER_WRITER_FENCE](token, false);
 }
+
+export {reloadNativeJobStore,type NativeJobStoreReloadPolicy,type NativeJobStoreReloadResult} from './native-job-reload.ts';
