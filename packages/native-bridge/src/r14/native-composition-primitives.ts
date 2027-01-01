@@ -174,6 +174,7 @@ export interface ComposeMultiArticleBlockInput {
     };
   }>;
   readonly footnotes?: ReadonlyArray<{
+    readonly startAt?: number;
     readonly kind?: 'endnote';
     readonly emphasis?: readonly NativeWordEmphasis[];
     readonly text: string;

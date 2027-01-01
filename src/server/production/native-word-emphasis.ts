@@ -1,3 +1,4 @@
+import {confirmFrozenField, frozenMetadata} from './frozen-word-fields.ts';
 import type { ContentLedgerFieldReference, ContentLedgerRun } from '../../../packages/docx-core/src/content-ledger.ts';
 import type { NativeWordEmphasis } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import { IssueError } from './issue.ts';
@@ -42,7 +43,7 @@ function projectRange(run: ContentLedgerRun, base: number, templateTypography: b
   };
 }
 
-// Only static, single-run web links are safe to materialize. Never execute
+// Only static web links are safe to materialize. Never execute
 // instructions or substitute the cached result for a dynamic Word field.
 function staticLinks(fields: readonly ContentLedgerFieldReference[]) {
   const links = new Map<string, {target:string; text:string}>();
@@ -57,11 +58,18 @@ function staticLinks(fields: readonly ContentLedgerFieldReference[]) {
   return links;
 }
 
-function bindField(links:ReturnType<typeof staticLinks>, key:string, run:ContentLedgerRun) {
+function bindField(links:ReturnType<typeof staticLinks>, ordinal:number, run:ContentLedgerRun) {
+  const key = ordinal + ":" + run.startUtf16;
   const link = links.get(key);
   if (!link) return run;
-  if (run.hyperlinkTarget || link.text !== run.text) reviewRequired();
+  if (run.hyperlinkTarget || !link.text.startsWith(run.text)) reviewRequired();
   links.delete(key);
+  const remainder = link.text.slice(run.text.length);
+  if (remainder) {
+    const next = ordinal + ':' + run.endUtf16;
+    if (links.has(next)) reviewRequired();
+    links.set(next,{target:link.target,text:remainder});
+  }
   return {...run,hyperlinkTarget:link.target};
 }
 
@@ -73,7 +81,11 @@ export function projectWordRuns(
   templateTypography: boolean,
   fields: readonly ContentLedgerFieldReference[] = [],
 ) {
-  const links = staticLinks(fields);
+  const links = staticLinks(fields.filter(field=>{
+    if (!frozenMetadata(field.instruction)) return true;
+    if (!confirmFrozenField(field,paragraphs)) reviewRequired();
+    return false;
+  }));
   const emphasis: NativeWordEmphasis[] = [];
   let index = 0;
   let base = 0;
@@ -83,7 +95,7 @@ export function projectWordRuns(
       const run = runs[index++];
       if (!run || !run.text || run.startUtf16 !== cursor || run.endUtf16 !== cursor + run.text.length ||
           !text.startsWith(run.text, cursor)) reviewRequired();
-      const bound = bindField(links, ordinal + ':' + cursor, run);
+      const bound = bindField(links, ordinal, run);
       const span = projectRange(bound, base, templateTypography);
       if (span) emphasis.push(span);
       cursor = run.endUtf16;
