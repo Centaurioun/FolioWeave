@@ -11,6 +11,12 @@ import { ProposalHash, ProposalId } from '../../../packages/contracts/src/agent-
 import type { ProjectRepository } from '../repository.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 import { inspectProjectManuscript } from '../manuscript-readiness.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
+import type { ProfileStorage } from '../production/profile-files.ts';
+import {
+  InspectPublicationProfile, ExportPublicationProfile, ImportPublicationProfile,
+  inspectPublicationProfile, exportPublicationProfile, importPublicationProfile,
+} from '../production/portable-profile.ts';
 
 type RepoReader = () => Promise<ProjectRepository>;
 type DesignProjection = NonNullable<ReturnType<ProjectRepository['getDesignDnaProjection']>>;
@@ -151,7 +157,7 @@ function formatEraDesignRow(dna: DesignDna, eraId: string) {
   const era = dna.eras.find((entry) => entry.eraId === eraId);
   return {
     eraId: z.string().min(1).max(128).parse(eraId),
-    untrustedLabel: (selection?.label ?? era?.label ?? '').slice(0, 120),
+    untrustedLabel: sanitizeUntrustedLabel(selection?.label ?? era?.label, 120),
     fixedSelection: Boolean(selection),
     referenceCount: selection?.hashes.length ?? era?.contributingIssueHashes.length ?? 0,
   };
@@ -161,7 +167,7 @@ function formatRuleDesignRow(rule: DesignDna['rules'][number]) {
   return {
     reference: fingerprint(rule.ruleId),
     category: rule.category,
-    untrustedTitle: rule.title.slice(0, 100),
+    untrustedTitle: sanitizeUntrustedLabel(rule.title, 100),
     enforcement: rule.enforcement,
     status: rule.status,
     approved: isApprovedDesignItem(rule),
@@ -172,7 +178,7 @@ function formatRuleDesignRow(rule: DesignDna['rules'][number]) {
 function formatArchetypeDesignRow(archetype: DesignDna['archetypes'][number]) {
   return {
     reference: fingerprint(archetype.archetypeId),
-    untrustedLabel: archetype.label.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(archetype.label, 100),
     contentRole: archetype.contentRole,
     pages: archetype.pageCount,
     columns: archetype.grid.columnCount ?? null,
@@ -274,7 +280,7 @@ function formatLayoutCandidate(candidate: RankedCandidate) {
   return {
     reference: fingerprint(candidate.archetypeId),
     rank: candidate.rank,
-    untrustedLabel: candidate.label.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(candidate.label, 100),
     structuralScore: candidate.overallScore,
     roleFit: candidate.factorBreakdown.roleFit.score,
     lengthFit: candidate.factorBreakdown.wordCountFit.score,
@@ -449,7 +455,42 @@ function registerDesignProfileTools(server: McpServer, read: RepoReader) {
   });
 }
 
-export function registerPublicationDesign(server: McpServer, read: RepoReader) {
+async function profileResponse(work: () => Promise<unknown>) {
+  try {
+    return respond(await work());
+  } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    const known = [
+      'PROFILE_CHANGED', 'PROFILE_REFERENCE_CHANGED', 'PROFILE_FILE_CHANGED',
+      'SELECT_REFERENCE_SET', 'REFERENCE_MISSING', 'UNSAFE_PROFILE_INBOX',
+    ];
+    return respond(known.includes(code) ? code : 'PUBLICATION_PROFILE_UNAVAILABLE', true);
+  }
+}
+
+function registerPortableProfiles(server: McpServer, read: RepoReader, storage?: ProfileStorage) {
+  server.registerTool('inspect_publication_profile', {
+    title: 'Inspect a versioned publication profile',
+    description: 'Use eraId and stateVersion as expectedVersion from get_publication_design. Checks 2–6 distinct IDML sources against project bytes. Supply draftSha256 for an imported local draft. Page through rules, layouts or exceptions with view and offset. No source text or paths returned.',
+    annotations: READ_HINTS, inputSchema: InspectPublicationProfile,
+  }, input => profileResponse(() => inspectPublicationProfile(read, input, storage)));
+
+  if (!storage?.writable) return;
+  const annotations = { ...READ_HINTS, readOnlyHint: false };
+  server.registerTool('export_publication_profile', {
+    title: 'Export a private publication profile draft',
+    description: 'Use expectedDigest from inspect_publication_profile. Writes a new file in publication-profiles-v1. Returns the filename and bundleSha256. No editor approvals, private assets or source text exported.',
+    annotations, inputSchema: ExportPublicationProfile,
+  }, input => profileResponse(() => exportPublicationProfile(read, input, storage)));
+  server.registerTool('import_publication_profile', {
+    title: 'Import a local publication profile for review',
+    description: 'Use the exported bundleSha256. The file profile-<bundleSha256>.json must be in publication-profiles-v1 (local) or the configured private inbox (inbox). Checks publication, version, era and live references. Creates a draft only. Never changes active layouts or transfers approval.',
+    annotations, inputSchema: ImportPublicationProfile,
+  }, input => profileResponse(() => importPublicationProfile(read, input, storage)));
+}
+
+export function registerPublicationDesign(server: McpServer, read: RepoReader, storage?: ProfileStorage) {
   registerTemplateComparisonTools(server, read);
   registerDesignProfileTools(server, read);
+  registerPortableProfiles(server, read, storage);
 }
