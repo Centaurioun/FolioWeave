@@ -77,8 +77,12 @@ export function resolveCanonicalIdmlStyleId(
   return knownStyleIds.has(canonical) ? canonical : null;
 }
 
-export function normalizeStyleIdForXmlAttribute(styleId: string): string {
-  return escapeXml(canonicalizeIdmlStyleId(styleId));
+export function normalizeStyleIdForXmlAttribute(styleId: string, canonical = false): string {
+  // XML attribute normalization changes literal tabs and line endings to spaces.
+  return escapeXml(canonical ? styleId : canonicalizeIdmlStyleId(styleId))
+    .replace(/\t/g, '&#x9;')
+    .replace(/\n/g, '&#xA;')
+    .replace(/\r/g, '&#xD;');
 }
 
 export function toIdmlText(value: string): string {

@@ -73,7 +73,7 @@ function buildReplacementParagraphNodes(
   paragraphs: ComposeIdmlParagraph[],
   canonicalStyleIds = false,
 ): OrderedXmlNode[] {
-  const serializeStyleId = canonicalStyleIds ? escapeXml : normalizeStyleIdForXmlAttribute;
+  const serializeStyleId = (id: string) => normalizeStyleIdForXmlAttribute(id, canonicalStyleIds);
   return paragraphs.map((paragraph, index) => {
     const runs = paragraph.characterRuns?.length
       ? paragraph.characterRuns

@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import JSZip from 'jszip';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { STORY_METADATA_LOCAL_TAGS as coreStoryMetadataTags } from '../packages/idml-core/src/index.ts';
-import { composeIdmlStories, STORY_METADATA_LOCAL_TAGS as composerStoryMetadataTags } from '../packages/idml-core/src/composer/index.ts';
+import {
+  composeIdmlStories,
+  composeMultiFrameIdmlPackage,
+  extractStoryParagraphsFromXml,
+  STORY_METADATA_LOCAL_TAGS as composerStoryMetadataTags,
+} from '../packages/idml-core/src/composer/index.ts';
 import { validateIssueCompositionOutput } from '../src/server/issue-composition-qc.ts';
 
 const expected = ['batch_a', 'batch_b', 'batch_c'].map((storyId, index) => ({
@@ -386,4 +391,55 @@ test('QC passes for paragraph and character style IDs containing &, <, >, ", \',
     { storyId: 'u201', paragraphs: legacyParagraphs },
   ]);
   assert.equal(qcLegacy.status, 'passed');
+});
+
+test('reopened IDML distinguishes literal percent, entity text and whitespace in exact style IDs', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const styles = await zip.file('Resources/Styles.xml')!.async('string');
+  const ids = [
+    ['A&B', 'A&amp;B'],
+    ['A&amp;B', 'A&amp;amp;B'],
+    ['A%B', 'A&#37;B'],
+    ['A%25B', 'A%25B'],
+    ['A%26B', 'A%26B'],
+    ['A B', 'A B'],
+    ['A\tB', 'A&#x9;B'],
+    ['A\nB', 'A&#xA;B'],
+    ['A\rB', 'A&#xD;B'],
+  ] as const;
+  const declarations = (kind: string) => ids.map(([, xml]) =>
+    `<${kind}Style Self="${kind}Style/${xml}" Name="${xml}"/>`,
+  ).join('');
+  zip.file('Resources/Styles.xml', styles
+    .replace('</RootParagraphStyleGroup>', declarations('Paragraph') + '</RootParagraphStyleGroup>')
+    .replace('</RootCharacterStyleGroup>', declarations('Character') + '</RootCharacterStyleGroup>'));
+  const source = await zip.generateAsync({ type: 'nodebuffer' });
+  const paragraphs = ids.map(([id], index) => ({
+    text: `İçerik % & ${index}`,
+    paragraphStyleId: 'ParagraphStyle/' + id,
+    characterStyleId: 'CharacterStyle/' + id,
+  }));
+  const storyId = 'u201';
+  const replacements = [{ storyId, paragraphs }];
+  const single = await composeIdmlStories({ source, replacements });
+  const multi = await composeMultiFrameIdmlPackage({
+    source, storyId, paragraphs,
+    frames: [{ frameId: 'tf_headline_12', spreadId: 'u101', pageId: 'p12' }],
+  });
+
+  for (const { buffer } of [single, multi]) {
+    const output = await JSZip.loadAsync(buffer);
+    const xml = await output.file('Stories/Story_u201.xml')!.async('string');
+    assert.doesNotMatch(xml, /Applied(?:Paragraph|Character)Style="[^"]*[\t\r\n]/);
+    const reopened = extractStoryParagraphsFromXml(xml);
+    assert.deepEqual(reopened.map(({ text, paragraphStyleId, characterStyleId }) =>
+      ({ text, paragraphStyleId, characterStyleId })), paragraphs);
+    const options = { allowLayoutSpreadChanges: buffer === multi.buffer };
+    const qc = await validateIssueCompositionOutput(source, buffer, replacements, options);
+    assert.equal(qc.status, 'passed');
+    const swapped = paragraphs.map((p, i) => i === 1 ? { ...p, paragraphStyleId: 'ParagraphStyle/A&B' } : p);
+    await assert.rejects(validateIssueCompositionOutput(source, buffer, [
+      { storyId, paragraphs: swapped },
+    ], options), /QC_STYLE_MISMATCH/);
+  }
 });
