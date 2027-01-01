@@ -21,12 +21,12 @@ type Transfer = {
   onFileHashed?: LocalBackupOptions['onFileHashed'];
 };
 
-async function addEntry(ctx: Transfer, name: string, bytes: Buffer) {
+async function addEntry(ctx: Transfer, name: string, bytes: Buffer, verifiedSha256?: string) {
   const path = PRODUCTION_RECOVERY + '/' + name;
   validateApplicationFilePath(path);
   const { state, maxFiles, maxBytes } = ctx;
   if (state.fileMap.has(path)) {
-    if (name.endsWith('.blob') && state.fileMap.get(path)!.sha256 === digest(bytes)) return;
+    if (name.endsWith('.blob') && state.fileMap.get(path)!.sha256 === (verifiedSha256 ?? digest(bytes))) return;
     throw new Error('PRODUCTION_RECOVERY_DUPLICATE_HISTORY');
   }
   if (state.fileMap.size >= maxFiles || bytes.length > maxBytes - state.totalBytes) {
@@ -44,7 +44,7 @@ async function copyDraftBlob(ctx: Transfer, path: string, expected: string, limi
   // The shared reader rejects writable-by-others, linked and changing files.
   const bytes = await readBounded({ path, limit: Math.min(limitMiB * 1024 * 1024, ctx.maxBytes) });
   if (!bytes.length || digest(bytes) !== expected) throw new Error('PRODUCTION_RECOVERY_DRAFT_CHANGED');
-  await addEntry(ctx, expected + '.blob', bytes);
+  await addEntry(ctx, expected + '.blob', bytes, expected);
 }
 
 const Draft = NativeStageRecordSchema.required({
