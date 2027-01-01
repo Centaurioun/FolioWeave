@@ -455,6 +455,17 @@ function verifySingleManifestEntry(
   return actualSha;
 }
 
+function collectExtraArtifactBlockers(
+  actualPaths: Iterable<string>,
+  declaredPaths: ReadonlySet<string>,
+  blockers: string[],
+): void {
+  const extraPaths = Array.from(actualPaths).filter((path) => !declaredPaths.has(path));
+  for (const extraPath of extraPaths) {
+    blockers.push(`Unexpected extra artifact not declared in manifest: ${extraPath}`);
+  }
+}
+
 function collectArtifactManifestBlockers(
   declaredArtifacts: readonly OfflineArtifactManifestEntry[],
   actualArtifacts: ReadonlyMap<string, Buffer> | Readonly<Record<string, Buffer>>,
@@ -479,11 +490,7 @@ function collectArtifactManifestBlockers(
     }
   }
 
-  for (const actualPath of artifactMap.keys()) {
-    if (!declaredPaths.has(actualPath)) {
-      blockers.push(`Unexpected extra artifact not declared in manifest: ${actualPath}`);
-    }
-  }
+  collectExtraArtifactBlockers(artifactMap.keys(), declaredPaths, blockers);
   return verifiedDerivativeSha256s;
 }
 
