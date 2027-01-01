@@ -12,9 +12,9 @@ type Location =
 function emphasisRows(block: ComposeMultiArticleBlockInput, index: number) {
   const rows: Array<NativeWordEmphasis & Location & { kind: 'emphasis'; blockPosition: number }> = [];
   function add(location: Location, spans: readonly NativeWordEmphasis[] = []) {
-    for (const { startUtf16, endUtf16, bold, italic, underline, position } of spans) {
+    for (const { startUtf16, endUtf16, bold, italic, underline, position, hyperlink, style } of spans) {
       rows.push({ kind: 'emphasis', blockPosition: index + 1, ...location, startUtf16, endUtf16,
-        bold, italic, underline, position });
+        bold, italic, underline, position, ...(hyperlink && {webLink:true}), ...(style && {namedStyle:true}) });
     }
   }
   add({ container: 'body' }, block.emphasis);
@@ -61,6 +61,11 @@ export async function reviewNativeTransfer(bytes: Buffer, artifact: CompiledArti
     const ledger=await buildDocxContentLedger(bytes);
     const cells=allWordTables(ledger).flatMap(table => table.rows.flatMap(row => row.cells));
     const review={
+      noteMedia:ledger.notes.reduce((n,note)=>n+note.media.length,0),
+      noteFields:ledger.notes.reduce((n,note)=>n+(note.fieldReferences?.length ?? 0),0),
+      objectsForInspection:artifact.coverage.findings
+        .filter(row=>['equation','equation_paragraph','embedded_object','field','field_boundary','drawing'].includes(row.kind))
+        .map(({part,kind,count})=>({part,kind,count})).slice(0,24),
       representationSha256:ledger.fingerprints.representationSha256,
       endnotes:ledger.notes.filter(note=>note.kind==='endnote').length,
       nestedTables:cells.reduce((total,cell)=>total+cell.nestedTables.length,0),

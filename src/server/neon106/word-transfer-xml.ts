@@ -1,3 +1,4 @@
+import {linearEquation} from '../../../packages/docx-core/src/linear-equation.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { parseDocxDocumentBody } from '../../../packages/docx-core/src/document-body.ts';
@@ -321,7 +322,7 @@ async function openTransferXml(bytes: Buffer, ignoreBodyCursor = false) {
   const bodies = childElements(roots[0]).filter((node) => getTagName(node) === 'w:body');
   if (bodies.length !== 1) refuseTransfer();
 
-  return { entries, body: bodies[0], document: roots[0] };
+  return { entries, body: bodies[0], document: roots[0], settings:parts.get('word/settings.xml') };
 }
 
 // Bind every non-body part, all properties and run boundaries. Mask only
@@ -444,6 +445,23 @@ function inspectNativeRunProperties(node: OrderedXmlNode, state: TransferInspect
   }
 }
 
+function inspectLink(node: OrderedXmlNode, state: TransferInspectionState) {
+  const attrs = node[':@'] ?? {};
+  if (!attrs['@_r:id'] || Object.keys(attrs).some(k => k !== '@_r:id' && k !== '@_w:history')) refuseTransfer();
+  const runs = childElements(node);
+  if (!runs.length || runs.some(run => getTagName(run) !== 'w:r')) refuseTransfer();
+  const text = runs.map(run => inspectNativeRun(run,state)).join('');
+  if (!text) refuseTransfer();
+  return text;
+}
+
+function inspectStaticField(child: OrderedXmlNode, state: TransferInspectionState) {
+  const runs = childElements(child);
+  if (Object.keys(child[':@'] ?? {}).some(k=>k!=='@_w:instr')) refuseTransfer();
+  if (runs.length !== 1 || getTagName(runs[0]) !== 'w:r') refuseTransfer();
+  return inspectNativeRun(runs[0],state);
+}
+
 function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionState): string {
   let text = '';
   for (const child of childElements(node)) {
@@ -452,6 +470,9 @@ function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionS
     else if (name === 'w:bookmarkStart' || name === 'w:bookmarkEnd') recordCursorMarker(child, state);
     else if (name === 'w:proofErr') inspectRunPart(child, state);
     else if (name === 'w:r') text += inspectNativeRun(child, state);
+    else if (name === 'w:hyperlink') text += inspectLink(child,state);
+    else if (name === 'w:fldSimple') text += inspectStaticField(child,state);
+    else if (name === 'm:oMath') text += linearEquation(child) ?? refuseTransfer();
     else if (name !== 'mc:AlternateContent') refuseTransfer();
   }
   state.paragraphs.push(text);
@@ -512,8 +533,18 @@ function assertNoteLabel(paragraphs: OrderedXmlNode[], kind: string) {
   if (!parts.length || getTagName(parts[0]) !== 'w:' + kind + 'Ref') refuseTransfer();
 }
 
+// InDesign generates its own note labels. Explicit source numbering cannot
+// silently inherit a different template convention.
+function inspectNoteNumbering(body: OrderedXmlNode, settings: string | undefined, kinds: Set<string>) {
+  const roots = settings ? parseSafeDocxXml<OrderedXmlNode[]>(settings,'word/settings.xml') : [];
+  const sections = childElements(body).filter(n=>getTagName(n)==='w:sectPr');
+  const properties = [...roots,...sections].flatMap(childElements).filter(n=>kinds.has(String(getTagName(n))));
+  const numbering = new Set(['w:numFmt','w:numRestart','w:numStart']);
+  if (properties.flatMap(childElements).some(n=>numbering.has(String(getTagName(n))))) refuseTransfer();
+}
+
 export async function inspectNativeTypography(bytes: Buffer) {
-  const { body, entries } = await openTransferXml(bytes, true);
+  const { body, entries, settings } = await openTransferXml(bytes, true);
   const state: TransferInspectionState = { allowed: new Set(), properties: new Set(), paragraphs: [] };
   const bodyText = inspectBodyTypography(body, state);
   const noteParagraphs = new Map<string, string[]>();
@@ -526,5 +557,11 @@ export async function inspectNativeTypography(bytes: Buffer) {
     }
   }
   verifyTransferMetadata(state, entries);
-  return { bodyText, noteParagraphs, allowed: state.allowed, properties: [...state.properties].sort() };
+  if (noteParagraphs.size) {
+    const kinds = new Set([...noteParagraphs.keys()].map(key=>'w:'+key.split(':')[0]+'Pr'));
+    inspectNoteNumbering(body,settings,kinds);
+  }
+  const equations = childElements(body).filter(n=>getTagName(n)==='w:p')
+    .flatMap(childElements).filter(n=>getTagName(n)==='m:oMath').length;
+  return { bodyText, noteParagraphs, equations, allowed: state.allowed, properties: [...state.properties].sort() };
 }

@@ -505,6 +505,42 @@
     };
   }
 
+  function placementInventory(doc, names) {
+    var remaining = {}, i;
+    if (!rt.isArray(names) || names.length !== doc.links.length) throw new Error("recovery-placement-count");
+    for (i = 0; i < names.length; i++) {
+      var name = names[i];
+      if (!/^Links\/fw-(fixed-)?[a-f0-9]{64}\.(png|jpg|tif|psd|ai|eps|pdf)$/.test(name)) throw new Error("recovery-placement-name");
+      remaining[name] = (remaining[name] || 0) + 1;
+    }
+    return remaining;
+  }
+
+  function recoverLink(link, root, remaining, repair) {
+    var key = "Links/" + link.name;
+    if (!remaining[key]) throw new Error("recovery-placement-unknown");
+    remaining[key]--;
+    var file = new File(root + "/" + key);
+    if (!file.exists) throw new Error("recovery-link-absent");
+    if (repair) {
+      link.relink(file);
+      link.update();
+      return;
+    }
+    if (link.status !== LinkStatus.NORMAL || rt.localLinkFile(link).fsName !== file.fsName) {
+      throw new Error("recovery-link-unverified");
+    }
+  }
+
+  function recoveredPlacements(doc, root, names, repair) {
+    var remaining = placementInventory(doc, names), i;
+    for (i = doc.links.length - 1; i >= 0; i--) recoverLink(doc.links.item(i), root, remaining, repair);
+    doc.recompose();
+    for (i = 0; i < doc.stories.length; i++) {
+      if (doc.stories.item(i).overflows) throw new Error("recovery-overset");
+    }
+  }
+
   function handleExportIdmlFromIndd(params, heartbeatPath) {
     var io = validateExportIdmlInputs(params);
     rt.writeHeartbeat(heartbeatPath, "opening-indd-for-idml-export", { sourceInddPath: params.sourceInddPath });
@@ -512,10 +548,22 @@
     try {
       doc = app.open(io.srcFile, false);
       assertOpenedDocExportable(doc);
+      if (params.recoveryPlacements) {
+        var output = new File(io.srcFile.parent.fsName + "/recovered.indd");
+        if (output.exists) throw new Error("recovery-output-exists");
+        recoveredPlacements(doc, io.srcFile.parent.fsName, params.recoveryPlacements, true);
+        doc.save(output);
+        doc.close(SaveOptions.NO);
+        doc = app.open(output, false);
+        assertOpenedDocExportable(doc);
+        recoveredPlacements(doc, output.parent.fsName, params.recoveryPlacements, false);
+      }
       rt.writeHeartbeat(heartbeatPath, "exporting-idml-from-indd", { destinationIdmlPath: params.destinationIdmlPath });
       doc.exportFile(EXPORT_IDML, io.outFile, false);
       if (!io.outFile.exists) throw new Error("idml-export-file-not-created");
-      return buildExportIdmlResult(doc, io, params);
+      var result = buildExportIdmlResult(doc, io, params);
+      if (params.recoveryPlacements) result.recoveryVerified = true;
+      return result;
     } finally {
       safeCloseDoc(doc);
     }
@@ -619,10 +667,12 @@
   }
 
   function hasValidEmphasis(span) {
+    if (span.hyperlink && (typeof span.hyperlink !== "string" || !/^https?:\/\/[^\s]+$/i.test(span.hyperlink) || span.hyperlink.length > 2048)) return false;
+    if (span.style && (typeof span.style !== "string" || span.style.length > 128)) return false;
     if (!isWordFlag(span.bold) || !isWordFlag(span.italic)) return false;
     if (!isWordFlag(span.underline)) return false;
     if (typeof span.position !== "undefined") return span.position === "superscript" || span.position === "subscript";
-    return span.bold || span.italic || span.underline;
+    return span.bold || span.italic || span.underline || span.style || span.hyperlink;
   }
 
   function validWordSpan(text, span, previousEnd) {
@@ -705,7 +755,39 @@
     assertEmphasisValue(range[key], expected);
   }
 
+  function checkWordLink(range, url, apply) {
+    var doc = app.documents.item(0);
+    if (apply) {
+      var source = doc.hyperlinkTextSources.add(range);
+      var dest = doc.hyperlinkURLDestinations.add(url);
+      doc.hyperlinks.add(source, dest);
+    }
+    var found = range.findHyperlinks();
+    var group = found.length === 1 ? found[0] : null;
+    var src = group && group.length === 1 ? group[0] : null;
+    if (!src || src.sourceText.characters.length !== range.characters.length) throw new Error("native-word-link-range");
+    for (var i = 0; i < doc.hyperlinks.length; i++) {
+      var link = doc.hyperlinks.item(i);
+      if (link.source.id === src.id && link.destination.destinationURL === url) return;
+    }
+    throw new Error("native-word-link-target");
+  }
+
+  function checkWordStyle(range, name, apply) {
+    var styles = app.documents.item(0).allCharacterStyles, style = null;
+    for (var i = 0; i < styles.length; i++) {
+      if (styles[i].name !== name) continue;
+      if (style) throw new Error("native-word-style-ambiguous");
+      style = styles[i];
+    }
+    if (!style) throw new Error("native-word-style-unavailable");
+    if (apply) range.appliedCharacterStyle = style;
+    if (range.characters.item(0).appliedCharacterStyle.id !== style.id) throw new Error("native-word-style-changed");
+  }
+
   function checkWordRange(range, span, apply) {
+    if (span.style) checkWordStyle(range, span.style, apply);
+    if (span.hyperlink) checkWordLink(range, span.hyperlink, apply);
     if (span.bold || span.italic) checkWordFont(range, span, apply);
     if (span.underline) wordProperty(range, "underline", true, apply);
     if (span.position) {
@@ -739,11 +821,57 @@
     for (var i = 0; i < spans.length; i++) visitWordSpan(ctx, spans[i]);
   }
 
+  function gridCell(table, block, row, column) {
+    var cells = table.rows.item(row).cells;
+    if (!block.merges) return cells.item(column);
+    for (var c = 0; c < cells.length; c++) {
+      if (cells.item(c).parentColumn.index === column) return cells.item(c);
+    }
+    throw new Error("native-grid-cell-missing");
+  }
+
+  function mergeGrid(table, block) {
+    var spans = block.merges || [];
+    for (var i = spans.length - 1; i >= 0; i--) {
+      var m = spans[i];
+      var first = gridCell(table, block, m.row, m.column);
+      var last = gridCell(table, block, m.row + m.height - 1, m.column + m.width - 1);
+      first.merge(last);
+    }
+  }
+
+  function registerSpanRow(grid, values, r, m) {
+    for (var c = m.column; c < m.column + m.width; c++) {
+      var key = r + ":" + c;
+      if (grid[key]) throw new Error("native-grid-overlap");
+      grid[key] = m;
+      if ((r !== m.row || c !== m.column) && values[c] !== "") throw new Error("native-grid-hidden-content");
+    }
+  }
+
+  function registerSpan(grid, block, m) {
+    if (!m || !rt.isSafeInt(m.row) || !rt.isSafeInt(m.column) || !rt.isSafeInt(m.width) || !rt.isSafeInt(m.height) ||
+          m.row < 0 || m.column < 0 || m.height < 1 || m.width < 1 || m.width + m.height < 3 ||
+          m.row + m.height > block.rows.length || m.column + m.width > block.rows[0].length ||
+          (m.row < block.headerRows && m.row + m.height > block.headerRows)) throw new Error("native-grid-invalid");
+    for (var r = m.row; r < m.row + m.height; r++) registerSpanRow(grid, block.rows[r], r, m);
+  }
+
+  function tableGrid(block) {
+    var grid = {};
+    if (typeof block.merges === "undefined") return grid;
+    if (!boundedArray(block.merges, 1, 100000)) throw new Error("native-grid-limit");
+    for (var i = 0; i < block.merges.length; i++) {
+      registerSpan(grid, block, block.merges[i]);
+    }
+    return grid;
+  }
+
   function wordTableEmphasis(table, block, apply, templateFont) {
     var cells = block.cellEmphasis || [];
     for (var i = 0; i < cells.length; i++) {
       var cell = cells[i];
-      var nativeText = table.rows.item(cell.row).cells.item(cell.column).texts.item(0);
+      var nativeText = gridCell(table, block, cell.row, cell.column).texts.item(0);
       if (apply && templateFont) nativeText.appliedFont = templateFont;
       wordEmphasis(nativeText, block.rows[cell.row][cell.column], cell.emphasis, {
         apply: apply, anchors: tableAnchors(block, cell.row, cell.column)
@@ -751,10 +879,12 @@
     }
   }
 
-  function populateTableRow(tbl, rowIndex, rowData) {
+  function populateTableRow(tbl, rowIndex, rowData, block) {
     for (var column = 0; column < rowData.length; column++) {
       var cell = tbl.rows.item(rowIndex).cells.item(column);
-      var expected = nativeMultilineText(rowData[column]);
+      if (block.merges && column >= tbl.rows.item(rowIndex).cells.length) break;
+      var sourceColumn = block.merges ? cell.parentColumn.index : column;
+      var expected = nativeMultilineText(rowData[sourceColumn]);
       cell.contents = expected;
       if (tbl.rows.item(rowIndex).cells.item(column).texts.item(0).contents !== expected) throw new Error("native-table-cell-readback-mismatch:" + rowIndex + ":" + column);
     }
@@ -776,14 +906,15 @@
   function insertAtPoint(point, block, templateFont) {
     var rows = block.rows;
     var tbl = point.tables.add({ bodyRowCount: rows.length - (block.headerRows || 0), headerRowCount: block.headerRows || 0, columnCount: rows[0].length });
-    for (var row = 0; row < rows.length; row++) populateTableRow(tbl, row, rows[row]);
+    mergeGrid(tbl, block);
+    for (var row = 0; row < rows.length; row++) populateTableRow(tbl, row, rows[row], block);
     if (block.headerRows) {
       if (tbl.headerRowCount !== block.headerRows || tbl.rows.length !== rows.length) throw new Error("native-table-header-mismatch");
     }
     var children = block.nested || [];
     for (var n = children.length - 1; n >= 0; n--) {
       var child = children[n];
-      var cell = tbl.rows.item(child.row).cells.item(child.column);
+      var cell = gridCell(tbl, block, child.row, child.column);
       var text = cell.texts.item(0);
       var offset = nativeCharacterIndex(text.contents, text.characters.length)(child.anchorUtf16);
       insertAtPoint(cell.insertionPoints.item(offset), child.table, templateFont);
@@ -1188,6 +1319,7 @@
     if (!block || typeof block !== "object") throw new Error("compose-block-invalid:" + index);
     if (block.kind === "table") {
       assertTableBlockShape(block, index);
+      tableGrid(block);
       assertTableEmphasis(block, index);
       assertNestedTables(block, depth || 0);
       return;
@@ -1535,11 +1667,14 @@
     };
   }
 
-  function verifyReopenedTableRow(row, block, ordinal) {
-    var values = block.rows[ordinal];
+  function verifyReopenedTableRow(row, block, ordinal, grid) {
+    var values = block.rows[ordinal], visible = 0;
     for (var c = 0; c < values.length; c++) {
       var text = nativeMultilineText(values[c]);
-      var cell = row.cells.item(c);
+      var span = grid[ordinal + ":" + c];
+      if (span && (span.row !== ordinal || span.column !== c)) continue;
+      var cell = row.cells.item(visible++);
+      if ((cell.columnSpan || 1) !== (span ? span.width : 1) || (cell.rowSpan || 1) !== (span ? span.height : 1)) throw new Error("native-reopened-merge-mismatch");
       var anchors = tableAnchors(block, ordinal, c);
       var actual = cell.texts.item(0);
       if ((cell.tables ? cell.tables.length : 0) !== anchors.length) throw new Error("native-nested-count-mismatch");
@@ -1558,7 +1693,8 @@
     if (!table || table.storyOffset.index !== anchor) throw new Error("native-reopened-table-shape-mismatch");
     if (table.headerRowCount !== (block.headerRows || 0)) throw new Error("native-reopened-header-mismatch");
     if (table.rows.length !== rows.length || table.columns.length !== rows[0].length) throw new Error("native-reopened-table-shape-mismatch");
-    for (var r = 0; r < rows.length; r++) verifyReopenedTableRow(table.rows.item(r), block, r);
+    var grid = tableGrid(block);
+    for (var r = 0; r < rows.length; r++) verifyReopenedTableRow(table.rows.item(r), block, r, grid);
     wordTableEmphasis(table, block, false);
   }
 
