@@ -107,7 +107,7 @@ export async function runStageWithRunningAndReconciliationGuards(
   { stage: nextStage, digest: currentDigest }: NativeDispatch,
   execute: StageHandler,
   lock: DurableHostLockHandle,
-  authority?: { readonly executionRunId: string; readonly jobId: string; readonly hostIdentity: string },
+  authority?: { readonly executionRunId: string; readonly jobId: string; readonly nativeJobId?: string; readonly hostIdentity: string },
 ) {
   const { root, ledger } = ctx;
   const attempt = authority ?? {

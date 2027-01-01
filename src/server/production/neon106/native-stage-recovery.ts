@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { z } from 'zod';
 import {
   COORDINATED_HOST_LOCK_PATH, DurableHostLockHandle, probeProcessState,
@@ -20,6 +20,8 @@ import { type NativeStageRecord } from './native-run-stages.ts';
 import { NATIVE_RUN_STEPS, readValidatedPrivateJsonFile, type RunSelectionData } from './run-storage.ts';
 
 const ipcFailure = 'RunnerSandboxError: RUNNER_PROCESS_FAILED: Host runtime reported an IPC error.';
+const invalidImagePayload = 'RunnerSandboxError: RUNNER_INVALID_INPUT: Dispatch params contain unsupported value type: undefined';
+const coverageFailure = /^PdfProofExportError: PDF_TEXT_COVERAGE_FAILED: [^\r\n]{1,8192}$/;
 const openTimeout = /^RunnerSandboxError: RUNNER_TIMEOUT_UNKNOWN_OUTCOME: Runner timed out after (30000|60000)ms; outcome unknown\.$/;
 const stoppedLock = z.object({
   lockId: z.uuid(), pid: z.number().int().positive(), sessionId: z.uuid(),
@@ -29,7 +31,7 @@ const stoppedLock = z.object({
   details: z.object({
     stage: z.enum(NATIVE_RUN_STEPS), digest: ProposalHash,
     step: z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/),
-    error: z.union([z.literal(ipcFailure), z.string().regex(openTimeout)]),
+    error: z.union([z.literal(ipcFailure), z.literal(invalidImagePayload), z.string().regex(coverageFailure), z.string().regex(openTimeout)]),
   }),
 });
 const rejectedCommand = z.object({
@@ -56,10 +58,19 @@ function assertScope(matches: boolean) {
 }
 
 function checkAttempt({ record, executionRunId, expectedDigest }: LockRecovery, lock: StoppedLock) {
-  const timedOut = lock.details.error !== ipcFailure;
   assertScope(record.status === 'reconciliation-required');
-  assertScope(record.errorCode === (timedOut ? 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME' : 'RUNNER_PROCESS_FAILED'));
-  if (timedOut) assertScope(record.stage === 'native_compose' && lock.details.step === 'open-composed-idml');
+  if (lock.details.error === invalidImagePayload) {
+    assertScope(record.stage === 'native_compose' && lock.details.step === '02b-place-images');
+    assertScope(record.errorCode === 'RUNNER_INVALID_INPUT' && record.reason === invalidImagePayload.slice('RunnerSandboxError: '.length));
+  } else if (coverageFailure.test(lock.details.error)) {
+    assertScope(record.stage === 'native_proof_render' && lock.details.step === 'export-pdf-proof');
+    assertScope(record.errorCode === 'PDF_TEXT_COVERAGE_FAILED' && record.reason === lock.details.error.slice('PdfProofExportError: '.length));
+  } else if (lock.details.error === ipcFailure) {
+    assertScope(record.errorCode === 'RUNNER_PROCESS_FAILED');
+  } else {
+    assertScope(record.errorCode === 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME');
+    assertScope(record.stage === 'native_compose' && lock.details.step === 'open-composed-idml');
+  }
   assertScope(record.stage === lock.details.stage && record.hostIdentity === lock.hostIdentity && record.jobId === lock.jobId);
   assertScope(record.executionRunId === lock.lockId && record.digest === lock.details.digest);
   assertScope(executionRunId === lock.lockId && expectedDigest === record.digest);
@@ -95,8 +106,62 @@ async function verifyLateOpen(runDir: string, lock: StoppedLock) {
   return { ...reply, workingSha256: working.sha256 };
 }
 
+const hostReply = z.object({ ok: z.literal(true), capturedAt: z.iso.datetime(), documentId: z.string().regex(/^[1-9][0-9]*$/) });
+const savedDocument = hostReply.extend({ saved: z.literal(true), modified: z.literal(false) });
+const pdfRequest = z.object({
+  operation: z.literal('export-pdf-proof'), expectedNativeDocumentId: z.number().int().positive(),
+  expectedPath: z.string(), destinationPath: z.string(), allowedFolder: z.string(), pdfExportPreset: z.string().min(1),
+});
+
+async function proofReceipts(runDir: string) {
+  const read = <T>(file: string, schema: z.ZodType<T>) => readValidatedPrivateJsonFile(path.join(runDir, file), schema);
+  const save = await read('save-indd-derivative-result.json', savedDocument.extend({
+    operation: z.literal('save-indd-derivative'), savedPath: z.string(),
+  }));
+  const reopen = await read('reopen-indd-derivative-result.json', savedDocument.extend({
+    operation: z.literal('open-target-document'), filePath: z.string(), pageCount: z.number().int().positive(),
+  }));
+  const request = await read('export-pdf-proof-params.json', pdfRequest);
+  const reply = await read('export-pdf-proof-result.json', hostReply.extend({
+    operation: z.literal('export-pdf-proof'), outputPath: z.string(), pdfExportPreset: z.string(), pageCount: z.number().int().positive(),
+  }));
+  return { save, reopen, request, reply };
+}
+
+// Only a completed host export followed by a local coverage rejection is
+// recoverable here. Never resume this run or promote the rejected proof.
+async function verifyRejectedProof({ runDir, record }: LockRecovery, lock: StoppedLock) {
+  const receipts = await proofReceipts(runDir);
+  const { save, reopen, request, reply } = receipts;
+  const stem = /^derivative-([a-f0-9]{12}-[a-f0-9-]{36})\.indd$/.exec(path.basename(save.savedPath))?.[1];
+  assertScope(!!stem && save.documentId === record.documentId && request.allowedFolder === runDir);
+  assertScope(save.savedPath === path.join(runDir, 'derivative-' + stem + '.indd'));
+  assertScope(save.savedPath === reopen.filePath && save.savedPath === request.expectedPath);
+  assertScope(reopen.documentId === String(request.expectedNativeDocumentId) && reopen.documentId === reply.documentId);
+  assertScope(reply.outputPath === request.destinationPath && reply.outputPath === path.join(runDir, 'proof-' + stem + '.pdf'));
+  assertScope(request.pdfExportPreset === reply.pdfExportPreset && reopen.pageCount === reply.pageCount);
+  const times = [lock.acquiredAt, save.capturedAt, reopen.capturedAt, reply.capturedAt, record.updatedAt, lock.heartbeatAt].map(Date.parse);
+  assertScope(times.every((time, i) => i === 0 || time >= times[i - 1]!));
+  const indd = await verifyAndHashRegularFile(save.savedPath);
+  const pdf = await verifyAndHashRegularFile(reply.outputPath);
+  assertScope(indd.canonicalPath === save.savedPath && pdf.canonicalPath === reply.outputPath);
+  return { capturedAt: reply.capturedAt, receipts, inddSha256: indd.sha256, pdfSha256: pdf.sha256 };
+}
+
 async function failedCommandReceipt(input: LockRecovery, lock: StoppedLock) {
   await requirePrivateRunDir(input.runDir);
+  if (coverageFailure.test(lock.details.error)) return verifyRejectedProof(input, lock);
+  if (lock.details.error === invalidImagePayload) {
+    // The runner rejected this specific request before writing its first IPC
+    // file. Only a successful conversion and unmodified staging may exist.
+    const opened = await verifyLateOpen(input.runDir, lock);
+    const allowed = new Set(['Links', opened.name + '.idml', 'open-composed-idml-params.json',
+      'open-composed-idml-bootstrap.jsx', 'open-composed-idml-result.json']);
+    assertScope((await readdir(input.runDir)).every(name => allowed.has(name)));
+    const recorded = Date.parse(input.record.updatedAt);
+    assertScope(Date.parse(opened.capturedAt) <= recorded && recorded <= Date.parse(lock.heartbeatAt));
+    return opened;
+  }
   if (lock.details.error !== ipcFailure) return verifyLateOpen(input.runDir, lock);
   const receipt = await readValidatedPrivateJsonFile(path.join(input.runDir, lock.details.step + '-result.json'), rejectedCommand);
   const captured = Date.parse(receipt.capturedAt);

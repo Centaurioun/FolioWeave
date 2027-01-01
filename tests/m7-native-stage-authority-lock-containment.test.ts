@@ -213,7 +213,8 @@ test('Authority enforcement: missing IDs, invalid HMAC, wrong stage, and replay 
   });
   assert.equal(completed.record.status, 'completed');
   assert.equal(completed.record.executionRunId, validGrant.executionRunId);
-  assert.equal(completed.record.jobId, validGrant.nativeJobId);
+  assert.equal(completed.record.nativeJobId, validGrant.nativeJobId);
+  assert.ok(completed.record.jobId);
   const callsAfterFirst = runnerCalls;
   assert.ok(callsAfterFirst > 0);
 

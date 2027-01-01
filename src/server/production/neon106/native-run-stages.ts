@@ -92,6 +92,7 @@ export const NativeStageRecordSchema = z
     digest: ProposalHash,
     executionRunId: z.string().min(1).max(160).optional(),
     jobId: z.string().min(1).max(160).optional(),
+    nativeJobId: z.string().min(1).max(160).optional(),
     hostIdentity: z.string().min(1).max(256).optional(),
     documentId: z.string().min(1).max(160).optional(),
     workingDocumentPath: z.string().min(1).max(1024).optional(),
@@ -179,7 +180,7 @@ function nativeAttempt(record: NativeStageRecord | undefined) {
 }
 
 function sameHostJob(row: NativeStageRecord, proof: NativeStageRecord) {
-  return row.hostIdentity === proof.hostIdentity && nativeAttempt(row);
+  return row.jobId === proof.jobId && row.hostIdentity === proof.hostIdentity && nativeAttempt(row);
 }
 
 export function hasVerifiedNativeLayout(ledger: NativeStageLedger | null, requiresRevision: boolean) {

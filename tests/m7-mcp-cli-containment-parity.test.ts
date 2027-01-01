@@ -428,7 +428,8 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
       assert.equal(advanced.stage, expectedStage);
       assert.equal(advanced.record.status, 'completed');
       assert.equal(advanced.record.executionRunId, grant.executionRunId);
-      assert.equal(advanced.record.jobId, grant.nativeJobId);
+      assert.equal(advanced.record.nativeJobId, grant.nativeJobId);
+      assert.ok(advanced.record.jobId);
     }
     await assert.rejects(() => advanceNativeStage(root, repo, run2Selection, { popplerSearchDirs, runner: mockRunner }), /ALL_NATIVE_STAGES_COMPLETED/);
     const skipGrant = await provisionNativeStageGrant({ root, repo, selection: run2Selection, stage: 'three_way_revision' });

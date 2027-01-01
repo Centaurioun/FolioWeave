@@ -9,6 +9,7 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  hasUnmappedNoteContent,
   type OrderedXmlNode,
 } from './ooxml-traversal.ts';
 import type { DocxFidelityBlock } from './compiler/ir-types.ts';
@@ -92,15 +93,16 @@ const NON_TEXT_CONTAINER_TAGS = new Set([
   'w:txbxContent',
   'mc:AlternateContent',
 ]);
-const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
-  'w:tab': '\t',
-  'w:br': '\n',
-  'w:cr': '\n',
-};
 const INLINE_LITERAL_CHARS: Record<string, string> = {
   'w:tab': '\t',
   'w:noBreakHyphen': '\u2011',
   'w:softHyphen': '\u00ad',
+};
+const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
+  ...INLINE_LITERAL_CHARS,
+  'w:ptab': '\t',
+  'w:br': '\n',
+  'w:cr': '\n',
 };
 const DEFAULT_TRUE_VALUES = new Set(['1', 'true', 'on']);
 const STYLE_TYPES = new Set(['paragraph', 'character']);
@@ -432,6 +434,13 @@ function scanDocumentBody(
   return position;
 }
 
+function startsWithAutomaticMarker(note: OrderedXmlNode, part: 'footnotes' | 'endnotes') {
+  const paragraph = getChildren(note).find(n => getTagName(n) === 'w:p');
+  const run = paragraph && getChildren(paragraph).find(n => getTagName(n) === 'w:r');
+  const first = run && getChildren(run).find(n => getTagName(n) && getTagName(n) !== 'w:rPr');
+  return first && getTagName(first) === (part === 'footnotes' ? 'w:footnoteRef' : 'w:endnoteRef');
+}
+
 function scanAuxiliaryNoteRoot(
   state: CoverageState,
   root: OrderedXmlNode,
@@ -443,6 +452,12 @@ function scanAuxiliaryNoteRoot(
     const type = getAttr(note, 'w:type');
     if (type === 'separator' || type === 'continuationSeparator') continue;
     flagFinding(state, 'note_definition', part);
+    if (!startsWithAutomaticMarker(note, part)) flagFinding(state, 'note_marker_position', part);
+    if (hasUnmappedNoteContent(note)) {
+      const kind = 'unmapped_note_content';
+      flagFinding(state, kind, part);
+      captureReviewFragment(state, note, { kind, part, position: 0 });
+    }
     walkXmlNode(state, note, { part, position: 0 });
   }
 }
