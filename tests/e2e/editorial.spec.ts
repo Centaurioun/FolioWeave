@@ -298,9 +298,9 @@ test('clears saved optional numeric section constraints without losing other sec
 
 test('same-origin browser status GET allows omitted Origin only behind pairing authentication', async ({ page }) => {
   await page.goto('/local-pairing');
-  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill('e2e-only-synthetic-local-pairing-secret-123456');
   const pairPromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   expect((await pairPromise).status()).toBe(200);
   await page.goto('/');
   const requestPromise = page.waitForRequest((request) => request.url().includes('/api/native-discovery/sessions/browser-header-probe'));
@@ -322,15 +322,17 @@ test('same-origin browser status GET allows omitted Origin only behind pairing a
 test('local pairing page submits through natural same-origin browser headers and receives an HttpOnly cookie', async ({ page, context }) => {
   await page.goto('/local-pairing');
   const requestPromise = page.waitForRequest((request) => request.url().endsWith('/api/local-identity/pair'));
-  await page.getByLabel('Local pairing secret').fill('e2e-only-synthetic-local-pairing-secret-123456');
+  await page.getByLabel('Yerel eşleştirme anahtarı').fill('e2e-only-synthetic-local-pairing-secret-123456');
   const responsePromise = page.waitForResponse((response) => response.url().endsWith('/api/local-identity/pair'));
-  await page.getByRole('button', { name: 'Pair this browser' }).click();
+  await page.getByRole('button', { name: 'Bu tarayıcıyı eşleştir' }).click();
   const [response, request] = await Promise.all([responsePromise, requestPromise]);
   const headers = await request.allHeaders();
   expect(response.status()).toBe(200);
   expect(headers.origin).toBe(new URL(page.url()).origin);
   expect(headers['sec-fetch-site']).toBe('same-origin');
-  expect(await page.getByRole('status').textContent()).toBe('Local owner session established.');
+  await expect(page.getByRole('status')).toHaveText('Bu tarayıcı eşleştirildi.');
+  await expect(page.getByLabel('Yerel eşleştirme anahtarı')).toHaveCount(0);
+  await expect(page.getByRole('link',{name:'Çalışma alanına dön'})).toHaveAttribute('href','/');
   const cookie = (await context.cookies()).find((item) => item.name === 'folio_local_session');
   expect(cookie?.httpOnly).toBe(true);
   expect(cookie?.sameSite).toBe('Strict');
@@ -1946,6 +1948,8 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   );
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await savePlanResponse).status()).toBe(200);
+  // The planner refreshes the workspace after PATCH before it clears the unsaved draft guard.
+  await expect(page.getByRole('status').filter({ hasText: /Sayı planı doğrulandı ve v\d+ olarak kaydedildi/ })).toBeVisible();
 
   await openSection(page, /Mizanpaj Çalışma Alanı/);
   const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
@@ -2008,3 +2012,14 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+
+test('shows source fingerprints only after opening source file details', async ({ page }) => {
+  await openSyntheticProject(page);
+  const details = page.getByText(/Kaynak dosya ayrıntıları/);
+  const fingerprintColumn = page.getByRole('columnheader', { name: 'Boyut / SHA-256' });
+  await expect(details).toBeVisible();
+  await expect(fingerprintColumn).toBeHidden();
+  await details.focus();
+  await page.keyboard.press('Enter');
+  await expect(fingerprintColumn).toBeVisible();
+});

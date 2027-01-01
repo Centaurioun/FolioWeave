@@ -1,3 +1,4 @@
+import type { guardStagedLinks, StagedLinkRepairs } from './staged-link-guard.ts';
 import path from 'node:path';
 import {
   verifyAndHashRegularFile,
@@ -19,6 +20,7 @@ export interface InddDerivativeRequest {
   readonly runner: AppleEventScriptRunner;
   readonly timeoutMs?: number;
   readonly verifyReopen?: boolean;
+  readonly stagedLinks?: Awaited<ReturnType<typeof guardStagedLinks>>;
 }
 
 export interface InddDerivativeReceipt {
@@ -31,6 +33,7 @@ export interface InddDerivativeReceipt {
   readonly savedStateVerified: boolean;
   readonly sourceImmutabilityVerified: boolean;
   readonly reopenVerified: boolean;
+  readonly linkRepairs?: StagedLinkRepairs;
   readonly reopenedNativeDocumentId?: number;
   readonly reopenedFilePath?: string;
   readonly durationMs: number;
@@ -73,6 +76,11 @@ export async function produceEditableInddDerivative(
     }
   }
 
+  if (request.stagedLinks) {
+    if (!request.verifyReopen || request.stagedLinks.runDir !== request.runDir ||
+        path.dirname(resolvedDest) !== request.runDir) throw new Error('IMAGE_HOST_SCOPE_CHANGED');
+    await request.stagedLinks.verify();
+  }
   // 2. Dispatch save-indd-derivative to InDesign DOM
   const saveDispatch = await request.runner({
     runDir: request.runDir,
@@ -121,6 +129,7 @@ export async function produceEditableInddDerivative(
   }
 
   // 5. Reopening & roundtrip inspection (if enabled): close saved doc first so InDesign reloads from disk
+  let linkRepairs: StagedLinkRepairs | undefined;
   let reopenVerified = false;
   let reopenedNativeDocumentId: number | undefined;
   let reopenedFilePath: string | undefined;
@@ -135,6 +144,7 @@ export async function produceEditableInddDerivative(
       timeoutMs: request.timeoutMs,
     });
 
+    linkRepairs = await request.stagedLinks?.beforeReopen();
     // Dispatch open-target-document on the derivative INDD
     const openDispatch = await request.runner({
       runDir: request.runDir,
@@ -154,12 +164,15 @@ export async function produceEditableInddDerivative(
         `Saved INDD derivative could not be reopened: ${String(openResult?.error ?? 'unknown')}`,
       );
     }
-    reopenVerified = true;
-    const parsedReopenId = Number(openResult.documentId);
-    if (Number.isFinite(parsedReopenId)) {
-      reopenedNativeDocumentId = parsedReopenId;
+    const id = Number(openResult.documentId);
+    if (!Number.isSafeInteger(id) || id <= 0 || openResult.filePath !== derivativeStat.canonicalPath ||
+        openResult.saved !== true || openResult.modified !== false) {
+      throw new InddDerivativeError('INDD_REOPEN_FAILED', 'Reopened derivative identity or saved state could not be verified.');
     }
-    reopenedFilePath = String(openResult.filePath ?? derivativeStat.canonicalPath);
+    await request.stagedLinks?.verify();
+    reopenVerified = true;
+    reopenedNativeDocumentId = id;
+    reopenedFilePath = derivativeStat.canonicalPath;
   }
 
   return {
@@ -172,6 +185,7 @@ export async function produceEditableInddDerivative(
     savedStateVerified: true,
     sourceImmutabilityVerified: sourceDigestsBefore.size > 0,
     reopenVerified,
+    ...(linkRepairs ? {linkRepairs} : {}),
     ...(reopenedNativeDocumentId !== undefined ? { reopenedNativeDocumentId } : {}),
     ...(reopenedFilePath !== undefined ? { reopenedFilePath } : {}),
     durationMs: saveDispatch.durationMs,
