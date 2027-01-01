@@ -16,7 +16,11 @@ import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLi
 import type { LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
-import { withAtomicPidWriterLock, type AtomicPidWriterLockErrors } from './writer-lock.ts';
+import {
+  unlinkLockIfSameInode,
+  withAtomicPidWriterLock,
+  type AtomicPidWriterLockErrors,
+} from './writer-lock.ts';
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 const ZERO_DIGEST = '0'.repeat(64);
@@ -907,6 +911,8 @@ const NATIVE_JOB_WRITER_LOCK_ERRORS: AtomicPidWriterLockErrors = {
   heldByLiveProcess: 'Native job store writer lock is held by a live process',
 };
 
+export { unlinkLockIfSameInode as unlinkOwnedLock };
+
 export function bindNativeJobStoreWriterFence(store: NativeJobStore, token: WriterFenceToken): void {
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
   store[BIND_SERVER_WRITER_FENCE](token, true);
@@ -916,3 +922,5 @@ export function assertNativeJobStoreWriterFenceBinding(store: NativeJobStore, to
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
   store[BIND_SERVER_WRITER_FENCE](token, false);
 }
+
+export {reloadNativeJobStore,type NativeJobStoreReloadPolicy,type NativeJobStoreReloadResult} from './native-job-reload.ts';

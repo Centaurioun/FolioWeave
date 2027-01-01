@@ -4,7 +4,11 @@ import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from '../fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from '../writer-authority.ts';
-import { withAtomicPidWriterLock, type AtomicPidWriterLockErrors } from '../writer-lock.ts';
+import {
+  unlinkLockIfSameInode,
+  withAtomicPidWriterLock,
+  type AtomicPidWriterLockErrors,
+} from '../writer-lock.ts';
 
 export const CLAIM_JOURNAL_FILENAME = 'approval-claims.journal';
 export const CLAIM_WRITER_LOCK_FILENAME = 'claims.writer-lock';
@@ -148,6 +152,8 @@ const CLAIM_WRITER_LOCK_ERRORS: AtomicPidWriterLockErrors = {
   unverifiable: 'CLAIM_WRITER_LOCK_UNVERIFIABLE',
   held: 'CLAIM_WRITER_LOCK_HELD',
 };
+
+export { unlinkLockIfSameInode as unlinkClaimWriterLockIfSameInode };
 
 export async function withClaimWriterLock<T>(
   params: {
