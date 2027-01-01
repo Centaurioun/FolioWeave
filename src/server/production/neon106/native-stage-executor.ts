@@ -29,7 +29,7 @@ import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import { ProjectRepository } from '../../repository.ts';
 import { assertWriterFenceToken, getLeaseWriterFenceToken, tryAcquireProjectWriterLease, type WriterFencePolicy } from '../../writer-authority.ts';
-import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
+import { isExplicitAutoLocalMode } from '../../mcp/auto-local-mode.ts';
 import { IssueError } from '../issue.ts';
 import { projectNativeWordStructures } from '../native-word-structures.ts';
 import { resolveNativeWordLayout, resolveNativeWordStyles } from './native-word-layout.ts';

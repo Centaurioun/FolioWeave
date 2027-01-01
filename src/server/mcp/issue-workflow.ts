@@ -6,7 +6,7 @@ import { fingerprint, lifetime, pendingProposals, unresolvedProjectCreations } f
 import { reviewIssueSources } from '../issue-source-review.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { proposalReply } from './agent-proposals.ts';
-import { automaticDraftMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './auto-local-mode.ts';
 
 type ProjectOverview = NonNullable<ReturnType<ProjectRepository['getProjectOverview']>>;
 type ProjectCounts = ReturnType<typeof summarizeProjectFiles>['counts'];

@@ -1,4 +1,4 @@
-import { automaticDraftMode } from '../mcp/standalone-auto-writer.ts';
+import { automaticDraftMode } from '../mcp/auto-local-mode.ts';
 import { StyleHistory, ReusableStyleProfile } from './style-consensus.ts';
 import path from 'node:path';
 import { z } from 'zod';

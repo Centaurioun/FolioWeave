@@ -1,9 +1,28 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  checkRuntimeImportCycleBudget,
+  findRuntimeImportCycles,
+  RUNTIME_IMPORT_CYCLE_BASELINE,
+  type RuntimeImportCycleBaseline,
+} from './runtime-import-cycles.ts';
+
+export {
+  checkRuntimeImportCycleBudget,
+  findRuntimeImportCycles,
+  RUNTIME_IMPORT_CYCLE_BASELINE,
+  type RuntimeImportCycleBaseline,
+};
 
 export interface HygieneIssue {
-  invariant: 'dependencies' | 'bun-lock' | 'runtime-pins' | 'scripts' | 'module-loc-budget';
+  invariant:
+    | 'dependencies'
+    | 'bun-lock'
+    | 'runtime-pins'
+    | 'scripts'
+    | 'module-loc-budget'
+    | 'runtime-import-cycle-budget';
   message: string;
 }
 
@@ -13,6 +32,7 @@ export interface HygieneReport {
 }
 
 interface PackageManifest {
+  name?: unknown;
   packageManager?: unknown;
   engines?: Record<string, unknown>;
   scripts?: Record<string, unknown>;
@@ -570,12 +590,15 @@ export function checkModuleLocBudget(
 
 export function checkToolchainHygiene(repositoryRoot: string): HygieneReport {
   const manifest = readPackageManifest(repositoryRoot);
+  const cycleBaseline: RuntimeImportCycleBaseline =
+    manifest.name === 'folioweave-studio' ? RUNTIME_IMPORT_CYCLE_BASELINE : {};
   const issues: HygieneIssue[] = [
     ...checkDeclaredDependencies(repositoryRoot, manifest),
     ...checkBunLockHygiene(repositoryRoot),
     ...checkRuntimePins(repositoryRoot, manifest),
     ...checkScriptTargets(repositoryRoot, manifest),
     ...checkModuleLocBudget(repositoryRoot),
+    ...checkRuntimeImportCycleBudget(repositoryRoot, cycleBaseline),
   ];
 
   return {

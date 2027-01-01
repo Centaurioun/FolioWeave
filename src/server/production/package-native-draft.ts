@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
+import { isExplicitAutoLocalMode } from '../mcp/auto-local-mode.ts';
 import { ProjectRepository } from '../repository.ts';
 import { tryAcquireProjectWriterLease } from '../writer-authority.ts';
 import { IssueError } from './issue.ts';

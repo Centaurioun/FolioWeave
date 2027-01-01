@@ -1,7 +1,8 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
-import { acquireLocalDataLease, LocalDataLeaseConflictError, type LocalDataLease } from './local-backup.ts';
+import { acquireLocalDataLease } from './r03/local-data-lease.ts';
+import { LocalDataLeaseConflictError, type LocalDataLease } from './r03/backup-contracts.ts';
 
 type LeaseState = 'active' | 'draining' | 'released' | 'invalidated';
 

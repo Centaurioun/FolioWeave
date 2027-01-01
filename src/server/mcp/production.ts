@@ -6,7 +6,7 @@ import {
 } from '../../../packages/native-bridge/src/pilot-preflight.ts';
 import { nativeProofDependencies } from '../../../packages/native-bridge/src/pdf-proof-service.ts';
 import { loadNativeApprovalKey } from '../native-approval-key.ts';
-import { automaticDraftMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './auto-local-mode.ts';
 import {
   registerNativeStageExecutionTools,
   registerNativeStageInspectionTools,

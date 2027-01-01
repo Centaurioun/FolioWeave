@@ -11,7 +11,7 @@ import type { ProjectRepository } from '../../repository.ts';
 import { bounded, nativeStageReply, sessionRunView } from '../production-responses.ts';
 import type { registerAgentProposals } from '../agent-proposals.ts';
 import { type NativeRunControls, nativeRecoveryTool } from './native-stage-input.ts';
-import { automaticDraftMode } from '../standalone-auto-writer.ts';
+import { automaticDraftMode } from '../auto-local-mode.ts';
 
 export const ImportedIssueSchema = IssueDraft.omit({ manuscripts: true }).extend({
   importRequests: z.array(ProposalHash).min(1).max(10),
