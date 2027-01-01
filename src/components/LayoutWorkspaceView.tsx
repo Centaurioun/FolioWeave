@@ -729,15 +729,18 @@ export const LayoutWorkspaceView: React.FC<LayoutWorkspaceViewProps> = ({
                     {aiAvailable ? 'AI Hazır' : 'Anahtar Yok'}
                   </span>
                 </div>
-                <p className="text-[#57534E]">
-                  Yapay zekâ kaynak metni asla yeniden yazmaz; yalnızca yapısal özet üzerinden kayıtlı arketip adaylarını sıralar.
+                <p id="layout-ai-status-note" className="text-[#57534E]">
+                  {aiAvailable
+                    ? 'Yapay zekâ kaynak metni asla yeniden yazmaz; yalnızca yapısal özet üzerinden kayıtlı arketip adaylarını sıralar.'
+                    : 'Deterministik mod aktif (GEMINI_API_KEY yok). Yapay zekâ önerileri kapalıdır; yerel arketip sıralamaları için Tasarım DNA’sı ve Sayı Planlayıcı görünümlerini kullanın.'}
                 </p>
                 {articles[0] && (
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || !aiAvailable}
+                    aria-describedby="layout-ai-status-note"
                     onClick={() => void onRequestAISuggestion(articles[0].articleId)}
-                    className="min-w-0 w-full px-3 py-1.5 text-left text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded transition-colors whitespace-normal break-words"
+                    className="min-w-0 w-full px-3 py-1.5 text-left text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#EBE6DF] rounded transition-colors whitespace-normal break-words"
                   >
                     &quot;{articles[0].title.slice(0, 32)}...&quot; İçin AI Önerisi İste
                   </button>

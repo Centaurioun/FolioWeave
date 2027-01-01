@@ -16,6 +16,7 @@ import type { DesignDnaRoleStyleMapping } from '../../packages/design-dna/src/in
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
 import {
   UNASSIGNED_ARCHETYPE_ID,
+  type ExistingArticleBinding,
   planWholeIssue,
   validateAndOptimizeIssueBudget,
 } from '../../packages/issue-planner/src/index.ts';
@@ -402,6 +403,16 @@ export async function previewIssuePlanOptimization(
       };
     });
 
+  const existingBindingsByArticleId = new Map<string, ExistingArticleBinding>();
+  for (const item of payload.articles) {
+    existingBindingsByArticleId.set(item.articleId, {
+      ...(item.targetIssueFileId !== undefined ? { targetIssueFileId: item.targetIssueFileId } : {}),
+      ...(item.targetStoryId !== undefined ? { targetStoryId: item.targetStoryId } : {}),
+      bindingStatus: item.bindingStatus,
+      ...(item.notes !== undefined ? { notes: item.notes } : {}),
+    });
+  }
+
   const knownArticleIds = new Set(snapshot.articles.map((article) => article.articleId));
   const knownArchetypeIds = new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId));
   const currentVersion = existingPlan?.version ?? 1;
@@ -426,6 +437,7 @@ export async function previewIssuePlanOptimization(
       knownArchetypeIds,
       inspectedIdmlByFileId,
       lockedArticles,
+      existingBindingsByArticleId,
       ...(hasSectionConstraints ? { sectionConstraints, sectionIdByArticleId } : {}),
     });
 
@@ -435,6 +447,7 @@ export async function previewIssuePlanOptimization(
       sectionConstraints: hasSectionConstraints ? sectionConstraints : undefined,
       sectionConstraintsUseStableIds: hasSectionConstraints,
       lockedArticles,
+      existingBindingsByArticleId,
       knownArticleIds,
       requireAllKnownArticles: false,
       knownArchetypeIds,
