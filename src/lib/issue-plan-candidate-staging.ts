@@ -4,6 +4,7 @@ import type {
   IssueSectionConstraint,
   VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import { hasMaterialSectionChange } from '../../packages/issue-planner/src/index.ts';
 import { collectAffectedSectionIds } from './issue-plan-section-membership.ts';
 
 export interface OptimizePreviewDraftInputs {
@@ -96,6 +97,16 @@ function isLockedArticlePinnedAtPosition(
     return false;
   }
   return atPosition.articleId === currentItem.articleId && atPosition.locked;
+}
+
+/** Verify the response against the captured request before offering any of its candidates. */
+export async function verifyPreviewInputDigest(inputKey: string, digest?: string): Promise<void> {
+  if (digest === undefined) return;
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(inputKey));
+  const expected = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  if (digest !== expected) {
+    throw new Error('Önizleme bu taslakla eşleşmiyor. Bütçe ve yerleşim önizlemesini yeniden oluşturun.');
+  }
 }
 
 function checkLockedArticles(
@@ -223,7 +234,7 @@ export function evaluateCandidateSectionCompatibility(
   candidate: AlternativeIssuePlanProposal,
   currentItems: ReadonlyArray<IssuePlanArticleItem>,
   sectionConstraints: ReadonlyArray<IssueSectionConstraint>,
-  savedPlan: Pick<VersionedIssuePlan, 'articles' | 'sectionConstraints'>
+  savedPlan: Pick<VersionedIssuePlan, 'articles' | 'sectionConstraints' | 'status'>
 ): CandidateSectionCompatibilityReport {
   const currentByArticleId = new Map(currentItems.map((item) => [item.articleId, item]));
   const constraintIds = new Set(sectionConstraints.map((section) => section.sectionId));
@@ -239,6 +250,15 @@ export function evaluateCandidateSectionCompatibility(
     ...emptySections.issues,
     ...findTransitionIssues(savedPlan, sectionConstraints, candidate.plan.articles),
   ];
+  // Staging replaces only the articles. Ordinary save uses the saved status and draft constraints.
+  if (
+    savedPlan.status === 'approved' &&
+    hasMaterialSectionChange(savedPlan, { articles: candidate.plan.articles, sectionConstraints })
+  ) {
+    issues.push(
+      'Plan onaylı. Aktarım sonrası bölüm etiketleri, kısıtlar, makale sırası veya bölüm üyelikleri kayıtlı plandan farklı olur. Kayıtlı düzeni koruyan bir aday seçin ya da “İptal” ile geri dönün.'
+    );
+  }
 
   return {
     compatible: issues.length === 0,

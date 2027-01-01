@@ -250,7 +250,7 @@ test('evaluateCandidateSectionCompatibility detects empty persisted sections and
     incompatibleCandidate,
     currentItems,
     constraints,
-    { articles: currentItems, sectionConstraints: constraints }
+    { status: 'proposed', articles: currentItems, sectionConstraints: constraints }
   );
   assert.equal(badReport.compatible, false);
   assert.deepEqual(badReport.emptySectionIds, ['sec-2']);
@@ -266,7 +266,7 @@ test('evaluateCandidateSectionCompatibility detects empty persisted sections and
     compatibleCandidate,
     currentItems,
     constraints,
-    { articles: currentItems, sectionConstraints: constraints }
+    { status: 'proposed', articles: currentItems, sectionConstraints: constraints }
   );
   assert.equal(okReport.compatible, true);
   assert.deepEqual(okReport.issues, []);
@@ -406,7 +406,7 @@ test('a deferral cannot silently renumber or unlock a pinned article', () => {
   const assess = (articles: IssuePlanArticleItem[], deferredArticleIds: string[]) =>
     evaluateCandidateSectionCompatibility(
       makeCandidate(articles, { strategy: 'defer-unlocked-overflow', deferredArticleIds }),
-      current, [], { articles: current }
+      current, [], { status: 'proposed', articles: current }
     );
   assert.equal(assess([{ ...pinned, position: 1 }, { ...after, position: 2 }], ['a']).compatible, false);
   // The staging mapper uses array order, even if a candidate still claims the old ordinal.
@@ -422,7 +422,7 @@ test('staging a nonempty persisted section with changed membership requires a se
   const current = [first, second];
   const proposal = makeCandidate([first], { strategy: 'defer-unlocked-overflow', deferredArticleIds: ['b'] });
   for (const locked of [false, true]) {
-    const saved = { articles: current, sectionConstraints: [{ ...section, locked }] };
+    const saved = { status: 'proposed' as const, articles: current, sectionConstraints: [{ ...section, locked }] };
     const report = evaluateCandidateSectionCompatibility(proposal, current, [section], saved);
     assert.equal(report.compatible, false);
     assert.match(report.issues.join(' '), locked ? /kilidini açıp kaydedin/ : /üyelik değişikliğini/);
@@ -433,9 +433,37 @@ test('staging a nonempty persisted section with changed membership requires a se
     }).canStage, false);
   }
   // A draft-only section can still be saved, and reordering members does not change identity.
-  assert.equal(evaluateCandidateSectionCompatibility(proposal, current, [section], { articles: [] }).compatible, true);
+  assert.equal(evaluateCandidateSectionCompatibility(proposal, current, [section], { status: 'proposed', articles: [] }).compatible, true);
   const reversed = makeCandidate([{ ...second, position: 1 }, { ...first, position: 2 }]);
   assert.equal(evaluateCandidateSectionCompatibility(reversed, current, [section], {
-    articles: current, sectionConstraints: [section],
+    status: 'proposed', articles: current, sectionConstraints: [section],
   }).compatible, true);
+});
+
+test('approved plans admit only candidates that preserve the saved sections and ordered membership', () => {
+  const first = makeArticleItem({ articleId: 'a' });
+  const second = makeArticleItem({ articleId: 'b', position: 2 });
+  const saved = { articles: [first, second], status: 'approved' as const };
+  const renamed = [{ ...first, sectionLabel: 'Yeni etiket' }, second];
+  for (const articles of [renamed, [second, first], [first]]) {
+    // A changed local draft cannot become the approval baseline.
+    const report = evaluateCandidateSectionCompatibility(makeCandidate(articles), articles, [], saved);
+    assert.equal(report.compatible, false);
+    assert.match(report.issues.join(' '), /Plan onaylı/);
+  }
+  const estimates = [{ ...first, estimatedPages: { ...first.estimatedPages, max: 8 } }, second];
+  assert.equal(evaluateCandidateSectionCompatibility(makeCandidate(estimates), renamed, [], saved).compatible, true);
+  assert.equal(evaluateCandidateSectionCompatibility(makeCandidate(renamed), saved.articles, [], {
+    ...saved, status: 'proposed',
+  }).compatible, true);
+});
+
+test('approval checks the draft constraints used on save even when candidate constraints differ', () => {
+  const section = { sectionId: 's', sectionLabel: 'Dosya', locked: false, maxPageBudget: 8 };
+  const articles = [makeArticleItem({ articleId: 'a', sectionId: 's' })];
+  const saved = { status: 'approved' as const, articles, sectionConstraints: [section] };
+  const candidate = makeCandidate(articles);
+  assert.equal(evaluateCandidateSectionCompatibility(candidate, articles, [section], saved).compatible, true);
+  const changed = [{ ...section, maxPageBudget: 7 }];
+  assert.equal(evaluateCandidateSectionCompatibility(candidate, articles, changed, saved).compatible, false);
 });

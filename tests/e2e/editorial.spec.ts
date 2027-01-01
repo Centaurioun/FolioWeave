@@ -2020,6 +2020,85 @@ test('shows source fingerprints only after opening source file details', async (
   await expect(fingerprintColumn).toBeVisible();
 });
 
+test('rejects a mismatched preview digest and accepts the next matching preview', async ({ page }) => {
+  await page.goto('/');
+  const { projectId } = await createComposerContext(page, 'preview-digest');
+  await page.reload();
+  await page.getByLabel(projectSelect).selectOption(projectId);
+  await openSection(page, /Sayı Planlayıcı/);
+  await page.route('**/issue-plans/optimize-preview', async (route) => {
+    const response = await route.fetch();
+    expect(response.status()).toBe(200);
+    const preview = await response.json();
+    expect(preview.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+    await route.fulfill({ response, json: { ...preview, inputDigest: '0'.repeat(64) } });
+  }, { times: 1 });
+  const preview = page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' });
+  const review = page.getByRole('button', { name: 'Adayları İncele ve Aktar' });
+  await preview.click();
+  await expect(page.getByText(/Önizleme bu taslakla eşleşmiyor/)).toBeVisible({ timeout: 4000 });
+  await expect(review).toHaveCount(0);
+  await preview.click();
+  await expect(review).toBeEnabled();
+  await expect(page.getByText(/Önizleme bu taslakla eşleşmiyor/)).toHaveCount(0);
+});
+
+test('approved plan explains ordinary save refusal and blocks incompatible candidates without changing the plan', async ({ page }) => {
+  await page.goto('/');
+  const headers = await getLocalApiHeaders(page);
+  const { projectId, planA } = await createComposerContext(page, 'approved-plan');
+  const url = `/api/issue-plans/${planA.planId}`;
+  const approval = await page.request.patch(url, {
+    headers, data: { expectedVersion: planA.version, status: 'approved' },
+  });
+  expect(approval.status()).toBe(200);
+  const saved: VersionedIssuePlan = (await approval.json()).plan;
+  expect(saved.status).toBe('approved');
+
+  await page.reload();
+  await page.getByLabel(projectSelect).selectOption(projectId);
+  await openSection(page, /Sayı Planlayıcı/);
+  const label = page.getByLabel('Bölüm etiketi sıra 1', { exact: true });
+  const discard = page.getByRole('button', { name: 'Taslağı bırak' });
+  let patchCount = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith(url) && request.method() === 'PATCH') patchCount++;
+  });
+  await expect(label).toHaveValue(saved.articles[0].sectionLabel);
+  await label.fill('Özel bölüm');
+  const pending = page.waitForResponse((res) => res.url().endsWith(url) && res.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  const refusal = await pending;
+  expect(refusal.request().postDataJSON().status).toBe('approved');
+  expect(refusal.status()).toBe(422);
+  const code = 'APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE';
+  expect((await refusal.json()).error).toBe(code);
+  const alert = page.getByRole('alert').filter({ hasText: 'Plan onaylı' });
+  await expect(alert).toContainText('Taslağı bırak');
+  await expect(alert).toContainText('bölüm');
+  await expect(page.getByText(code, { exact: false })).toHaveCount(0);
+  await expect(label).toHaveValue('Özel bölüm');
+  await discard.click();
+  await expect(alert).toHaveCount(0);
+  await expect(label).toHaveValue(saved.articles[0].sectionLabel);
+
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  await page.getByRole('button', { name: 'Adayları İncele ve Aktar' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Aday Planları İncele ve Yerel Taslağa Aktar' });
+  await drawer.getByRole('button', { name: /primary-balanced/ }).click();
+  await drawer.getByRole('button', { name: 'Sonraki Adım' }).click();
+  await expect(drawer.getByRole('alert')).toContainText('Plan onaylı');
+  await drawer.getByRole('button', { name: 'Sonraki Adım' }).click();
+  await drawer.getByRole('checkbox').check();
+  await expect(drawer.getByRole('button', { name: 'Adayı Taslağa Aktar' })).toBeDisabled();
+  await expect(drawer.getByRole('alert')).toBeVisible();
+  await drawer.getByRole('button', { name: 'İptal' }).click();
+  await expect(discard).toHaveCount(0);
+  expect(patchCount).toBe(1);
+  const current = await page.request.get(`/api/projects/${projectId}`, { headers });
+  expect((await current.json()).issuePlans[0]).toEqual(saved);
+});
+
 test('guides candidate review through 3-step drawer, enforces heuristic acknowledgment & drift gates, preserves unlocked IDML bindings on staging, and saves via versioned PATCH', async ({ page }) => {
   const projectName = `[Candidate Review Drawer E2E] ${Date.now()}`;
   await createSectionConstraintProject(page, projectName);

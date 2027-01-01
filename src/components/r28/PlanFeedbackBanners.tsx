@@ -74,9 +74,17 @@ export const PlanFeedbackBanners: React.FC<PlanFeedbackBannersProps> = ({
         </div>
       )}
       {saveError && (
-        <div className="p-3.5 bg-white border border-[#DC2626] rounded-md text-xs text-[#DC2626] flex items-center gap-2">
+        <div role="alert" className="p-3.5 bg-white border border-[#DC2626] rounded-md text-xs text-[#991B1B] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>Doğrulama Hatası: {saveError}</span>
+          {saveError === 'APPROVAL_CANNOT_SURVIVE_CONSTRAINT_CHANGE' ? (
+            <span>
+              Plan onaylı. Taslak kaydedilmedi. Mevcut onayı korumak için bölüm etiketlerini,
+              kısıtları, makale sırasını ve bölüm üyeliklerini kayıtlı hâline getirip yeniden deneyin.
+              Tüm yerel değişikliklerden vazgeçmek için <strong>Taslağı bırak</strong> düğmesini kullanın.
+            </span>
+          ) : (
+            <span>Doğrulama Hatası: {saveError}</span>
+          )}
         </div>
       )}
       {planWarnings.length > 0 && (

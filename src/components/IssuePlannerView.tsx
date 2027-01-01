@@ -16,7 +16,7 @@ import type {
   IssuePlanOptimizePreviewPayload,
   IssuePlanOptimizePreviewResponse,
 } from '../lib/api.ts';
-import { serializeOptimizePreviewInputs } from '../lib/issue-plan-candidate-staging.ts';
+import { serializeOptimizePreviewInputs, verifyPreviewInputDigest } from '../lib/issue-plan-candidate-staging.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 import { IssuePlanCandidateReviewDrawer } from './IssuePlanCandidateReviewDrawer.tsx';
 import {
@@ -454,6 +454,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         articles: items,
         ...(sectionConstraints.length > 0 ? { sectionConstraints } : {}),
       });
+      await verifyPreviewInputDigest(snapshotInputKey, result.inputDigest);
       setOptimizationPreview(result);
       setPreviewInputKey(snapshotInputKey);
     } catch (err) {

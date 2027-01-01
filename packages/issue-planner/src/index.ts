@@ -449,7 +449,12 @@ function sameConstraintExceptLabel(a: IssueSectionConstraint, b: IssueSectionCon
   return JSON.stringify(aRest) === JSON.stringify(bRest);
 }
 
-function hasMaterialSectionChange(a: VersionedIssuePlan, b: VersionedIssuePlan): boolean {
+type PlanSectionState = {
+  articles: readonly IssuePlanArticleItem[];
+  sectionConstraints?: readonly IssueSectionConstraint[];
+};
+
+export function hasMaterialSectionChange(a: PlanSectionState, b: PlanSectionState): boolean {
   const oldConstraints = a.sectionConstraints ?? [];
   const newConstraints = b.sectionConstraints ?? [];
   if (JSON.stringify(oldConstraints) !== JSON.stringify(newConstraints)) return true;

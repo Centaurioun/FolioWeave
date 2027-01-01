@@ -545,6 +545,11 @@ export const IssuePlanCandidateReviewDrawer: React.FC<IssuePlanCandidateReviewDr
               onReloadPlan={props.onReloadPlan}
             />
           )}
+          {selection.step === 3 && gate.hasSectionIncompatibility && (
+            <div role="alert" className="rounded border border-[#DC2626] bg-[#FEF2F2] p-3 text-xs text-[#991B1B]">
+              {sectionCompatibility.issues.map((issue, index) => <p key={index}>{issue}</p>)}
+            </div>
+          )}
           <DrawerStepContent
             step={selection.step}
             candidates={candidates}
