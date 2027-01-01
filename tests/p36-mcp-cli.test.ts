@@ -108,7 +108,7 @@ test('an automatic client cannot apply a manual proposal by replaying its UUID',
 
 test('a running automatic writer cannot override manual selection or a pairing secret', async t => {
   const root = await workspace(t);
-  const remove = await announceDraftWriter(root);
+  const remove = await announceDraftWriter(root, { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' } });
   t.after(remove);
   for (const selection of [
     { FOLIOWEAVE_LOCAL_MODE: 'manual' },

@@ -5,9 +5,15 @@ import {
   buildOfflineProofBundle,
   verifyOfflineProofBundle,
   evaluatePrintVisualPreflight,
+  computeCanonicalJsonSha256,
+  PrintVisualPreflightReportSchema,
   OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT,
   HumanEditorialReviewRecordSchema,
   verifyHumanEditorialReviewRecord,
+  NATIVE_AUDIT_REQUIRED_CHECKS,
+  NativeProofAttestationSchema,
+  type NativeProofAttestation,
+  type ProofTrustContext,
 } from '../packages/renderer-contracts/src/index.ts';
 import {
   buildStructuralQcLintSummary,
@@ -206,7 +212,7 @@ test('human editorial review rejects stale SHA-256 and mismatched project/artifa
 // FW-5.3.1 — Offline Verification Proof Bundle (FW-03-006)
 // ---------------------------------------------------------------------------
 
-test('buildOfflineProofBundle and verifyOfflineProofBundle succeed for an honest structural bundle', () => {
+test('buildOfflineProofBundle and verifyOfflineProofBundle succeed for an honest structural bundle', async () => {
   const { source, derivative, report } = sampleArtifacts();
   const preflight = evaluatePrintVisualPreflight({
     assertedPrintReady: false,
@@ -248,7 +254,7 @@ test('buildOfflineProofBundle and verifyOfflineProofBundle succeed for an honest
     ['reports/qc.json', report],
   ]);
 
-  const result = verifyOfflineProofBundle(bundle, actualMap);
+  const result = await verifyOfflineProofBundle(bundle, actualMap);
   assert.equal(result.valid, true);
   assert.equal(result.proofKind, 'approximate-structural-idml');
   assert.equal(result.nativeLayoutVerified, false);
@@ -256,7 +262,7 @@ test('buildOfflineProofBundle and verifyOfflineProofBundle succeed for an honest
   assert.equal(result.preflightStatus, 'NOT_TESTED');
 });
 
-test('verifyOfflineProofBundle fails closed on missing, tampered, extra artifacts, and tampered bundle digest', () => {
+test('verifyOfflineProofBundle fails closed on missing, tampered, extra artifacts, and tampered bundle digest', async () => {
   const { source, derivative, report } = sampleArtifacts();
   const preflight = evaluatePrintVisualPreflight({ assertedPrintReady: false });
   const bundle = buildOfflineProofBundle({
@@ -275,7 +281,7 @@ test('verifyOfflineProofBundle fails closed on missing, tampered, extra artifact
   });
 
   // Missing artifact
-  const missing = verifyOfflineProofBundle(bundle, {
+  const missing = await verifyOfflineProofBundle(bundle, {
     'sources/layout.idml': source,
     'derivatives/out.zip': derivative,
   });
@@ -283,7 +289,7 @@ test('verifyOfflineProofBundle fails closed on missing, tampered, extra artifact
   assert.match(missing.blockers.join(' '), /Missing declared artifact/);
 
   // Tampered artifact
-  const tampered = verifyOfflineProofBundle(bundle, {
+  const tampered = await verifyOfflineProofBundle(bundle, {
     'sources/layout.idml': source,
     'derivatives/out.zip': Buffer.from('TAMPERED-BYTES'),
     'reports/qc.json': report,
@@ -292,7 +298,7 @@ test('verifyOfflineProofBundle fails closed on missing, tampered, extra artifact
   assert.match(tampered.blockers.join(' '), /SHA-256 mismatch/);
 
   // Extra unexpected artifact
-  const extra = verifyOfflineProofBundle(bundle, {
+  const extra = await verifyOfflineProofBundle(bundle, {
     'sources/layout.idml': source,
     'derivatives/out.zip': derivative,
     'reports/qc.json': report,
@@ -303,7 +309,7 @@ test('verifyOfflineProofBundle fails closed on missing, tampered, extra artifact
 
   // Tampered bundle metadata (digest mismatch)
   const tamperedBundle = { ...bundle, rendererId: 'evil-renderer' };
-  const digestFail = verifyOfflineProofBundle(tamperedBundle, {
+  const digestFail = await verifyOfflineProofBundle(tamperedBundle, {
     'sources/layout.idml': source,
     'derivatives/out.zip': derivative,
     'reports/qc.json': report,
@@ -357,7 +363,7 @@ test('buildStructuralQcLintSummary keeps nativeLayoutVerified false and marks na
   assert.equal(summary.checks.find((c) => c.checkId === 'native-indesign-layout-and-overset')?.status, 'NOT_TESTED');
 });
 
-test('buildProductionOfflineProofBundle wraps IssueProductionOutput into a verifiable offline bundle', () => {
+test('buildProductionOfflineProofBundle wraps IssueProductionOutput into a verifiable offline bundle', async () => {
   const sourceLayoutBytes = Buffer.from('immutable-idml-layout');
   const outBytes = Buffer.from('handoff-zip-bytes');
   const productionOutput: IssueProductionOutput = {
@@ -387,9 +393,582 @@ test('buildProductionOfflineProofBundle wraps IssueProductionOutput into a verif
     sourceLayoutBytes,
   });
 
-  const verification = verifyOfflineProofBundle(bundle, artifacts);
+  assert.equal(bundle.nativeAttestation, null);
+  assert.equal(bundle.nativeLayoutVerified, false);
+  const verification = await verifyOfflineProofBundle(bundle, artifacts);
   assert.equal(verification.valid, true);
   assert.equal(verification.proofKind, 'approximate-structural-idml');
   assert.equal(verification.nativeLayoutVerified, false);
   assert.equal(verification.preflightStatus, 'NOT_TESTED');
+});
+
+// ---------------------------------------------------------------------------
+// NativeProofAttestation Delegation & Preflight / Review Binding Security Tests
+// ---------------------------------------------------------------------------
+
+function buildPassingPreflight() {
+  return evaluatePrintVisualPreflight({
+    assertedPrintReady: true,
+    nativePdfBinaryAvailable: true,
+    nativeFontBinariesAvailable: true,
+    bleedMm: { top: 3, right: 3, bottom: 3, left: 3 },
+    requiredBleedMm: 3,
+    colorSpace: 'CMYK',
+    iccProfileVerified: true,
+    outputIntentProfile: 'FOGRA39',
+    pdfUaTagged: true,
+    altTextComplete: true,
+    missingAltTextCount: 0,
+    fonts: [
+      { fontName: 'OpenEditorial', embedded: true, subset: true, fsType: 0x0008, eulaVerified: true },
+    ],
+    effectiveImageDpiMin: 300,
+    requiredImageDpiMin: 300,
+  });
+}
+
+function buildSyntheticNativeAttestation(options: {
+  projectId: string;
+  sourceSha256: string;
+  intermediateDerivativeSha256: string;
+  outputPdfSha256: string;
+}): NativeProofAttestation {
+  const { projectId, sourceSha256, intermediateDerivativeSha256, outputPdfSha256 } = options;
+  const source = {
+    projectId,
+    documentId: 'doc-native-1',
+    artifactId: 'source-idml-1',
+    sha256: sourceSha256,
+  };
+  const derivative = {
+    projectId,
+    documentId: 'doc-native-1',
+    artifactId: 'derivative-indd-1',
+    sha256: intermediateDerivativeSha256,
+  };
+  const measurements: Record<string, unknown> = {
+    'text-overset': { value: false },
+    'font-integrity': { value: 'embedded' },
+    'link-integrity': { value: 'linked' },
+    'effective-image-resolution': { value: 300, unit: 'dpi', expectedValue: 300 },
+    'color-print-compatibility': { value: 'FOGRA39', unit: 'profile', expectedValue: 'FOGRA39' },
+    'unsupported-constructs': { value: 0, unit: 'count', expectedValue: 0 },
+    'story-ledger-consistency': { value: true },
+    'source-derivative-identity': { value: true },
+    'pdf-export-provenance': { value: 'press-pdf-x4', unit: 'preset', expectedValue: 'press-pdf-x4' },
+    'coverage-completeness': { value: 10, unit: 'count', expectedValue: 10 },
+  };
+  return NativeProofAttestationSchema.parse({
+    schemaVersion: '1.0.0',
+    attestationId: 'att-native-1',
+    createdAt: NOW_ISO,
+    classification: 'native-app-verified',
+    projectId,
+    documentId: 'doc-native-1',
+    nativeDocumentId: 'native-doc-1',
+    source: {
+      artifactId: source.artifactId,
+      sha256: source.sha256,
+      mediaType: 'application/vnd.adobe.indesign-idml-package',
+    },
+    derivative: {
+      artifactId: derivative.artifactId,
+      sha256: derivative.sha256,
+      mediaType: 'application/x-indesign',
+    },
+    output: {
+      artifactId: 'output-pdf-1',
+      sha256: outputPdfSha256,
+      kind: 'pdf',
+    },
+    job: {
+      jobId: 'job-native-1',
+      requestId: 'req-native-1',
+      state: 'succeeded',
+    },
+    renderer: {
+      rendererId: 'adobe-indesign-uxp-bridge',
+      version: '1.0.0',
+    },
+    host: {
+      application: 'Adobe InDesign',
+      version: '21.0',
+      machineId: 'host-synthetic-1',
+      evidenceDigest: sha('host-evidence-synthetic'),
+    },
+    inspectionProfile: {
+      profileId: 'print-v1',
+      version: 'print-v1',
+    },
+    exportPreset: {
+      presetId: 'press-pdf-x4',
+      version: '1.0',
+      optionsSha256: sha('preset-options-synthetic'),
+    },
+    audit: {
+      schemaVersion: '1.0.0',
+      auditId: 'audit-native-1',
+      createdAt: NOW_ISO,
+      source,
+      derivative,
+      nativeDocumentId: 'native-doc-1',
+      inspectionOutcome: 'completed',
+      inspectionProfile: { profileId: 'print-v1', version: 'print-v1' },
+      inspectionVersion: 'inspector-v1',
+      humanReview: {
+        status: 'approved',
+        reviewerId: 'editor-1',
+        reviewedOutputSha256: outputPdfSha256,
+      },
+      checks: NATIVE_AUDIT_REQUIRED_CHECKS.map((category) => ({
+        checkId: `preflight.${category}`,
+        category,
+        state: 'pass',
+        inspectionProfileVersion: 'print-v1',
+        inspectionVersion: 'inspector-v1',
+        evidence: {
+          classification: 'native-observation',
+          sourceArtifactId: source.artifactId,
+          sourceSha256: source.sha256,
+          derivativeArtifactId: derivative.artifactId,
+          derivativeSha256: derivative.sha256,
+          evidenceArtifactId: `evidence-${category}`,
+          evidenceSha256: sha(`evidence-${category}`),
+        },
+        measurement: measurements[category],
+        capabilityState: 'enabled',
+        severity: 'info',
+        blocking: false,
+        findingCount: 0,
+        occurrenceIds: [],
+        observedCount: 1,
+        expectedCount: 1,
+        coverage: 'complete',
+        requiredCapabilities: ['inspect-document'],
+        availableCapabilities: ['inspect-document'],
+      })),
+    },
+    humanReview: {
+      status: 'approved',
+      reviewerId: 'editor-1',
+      reviewedAt: NOW_ISO,
+      reviewedOutputSha256: outputPdfSha256,
+    },
+  });
+}
+
+const allTrustCallbacksPassing: ProofTrustContext = {
+  verifyHostEvidence: () => true,
+  verifyArtifactProvenance: () => true,
+  verifyAuditEvidence: () => true,
+  verifyHumanReview: () => true,
+};
+
+test('evaluatePrintVisualPreflight never emits PASS for bleed or effective-image-resolution when nativePdfBinaryAvailable is false', () => {
+  const unasserted = evaluatePrintVisualPreflight({
+    assertedPrintReady: false,
+    nativePdfBinaryAvailable: false,
+    nativeFontBinariesAvailable: false,
+    bleedMm: { top: 5, right: 5, bottom: 5, left: 5 },
+    requiredBleedMm: 3,
+    effectiveImageDpiMin: 350,
+    requiredImageDpiMin: 300,
+  });
+  const unassertedById = new Map(unasserted.checks.map((c) => [c.checkId, c]));
+  assert.equal(unassertedById.get('bleed')?.status, 'NOT_TESTED');
+  assert.equal(unassertedById.get('effective-image-resolution')?.status, 'NOT_TESTED');
+  assert.equal(unasserted.overallStatus, 'NOT_TESTED');
+  assert.equal(unasserted.printReady, false);
+
+  const asserted = evaluatePrintVisualPreflight({
+    assertedPrintReady: true,
+    nativePdfBinaryAvailable: false,
+    nativeFontBinariesAvailable: false,
+    bleedMm: { top: 5, right: 5, bottom: 5, left: 5 },
+    requiredBleedMm: 3,
+    effectiveImageDpiMin: 350,
+    requiredImageDpiMin: 300,
+  });
+  const assertedById = new Map(asserted.checks.map((c) => [c.checkId, c]));
+  assert.equal(assertedById.get('bleed')?.status, 'FAIL');
+  assert.equal(assertedById.get('effective-image-resolution')?.status, 'FAIL');
+  assert.equal(asserted.overallStatus, 'FAIL');
+  assert.equal(asserted.printReady, false);
+});
+
+test('PrintVisualPreflightReportSchema rejects contradictory PASS reports', () => {
+  const validPass = buildPassingPreflight();
+  assert.equal(PrintVisualPreflightReportSchema.safeParse(validPass).success, true);
+
+  // Claiming PASS when nativePdfBinaryAvailable is false
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      nativePdfBinaryAvailable: false,
+    }).success,
+    false,
+  );
+
+  // Claiming PASS when nativeFontBinariesAvailable is false
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      nativeFontBinariesAvailable: false,
+    }).success,
+    false,
+  );
+
+  // Claiming overallStatus PASS while blockingFailures is populated
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      blockingFailures: ['bleed'],
+    }).success,
+    false,
+  );
+
+  // Claiming overallStatus PASS while a check is FAIL
+  const withFailCheck = {
+    ...validPass,
+    checks: validPass.checks.map((c) =>
+      c.checkId === 'bleed' ? { ...c, status: 'FAIL' as const, blocking: true } : c,
+    ),
+  };
+  assert.equal(PrintVisualPreflightReportSchema.safeParse(withFailCheck).success, false);
+
+  // Missing required check
+  assert.equal(
+    PrintVisualPreflightReportSchema.safeParse({
+      ...validPass,
+      checks: validPass.checks.slice(1),
+    }).success,
+    false,
+  );
+});
+
+test('refineOfflineProofBundle rejects mismatched humanReview.proofKind and non-derivative review bindings', () => {
+  const { source, derivative, report } = sampleArtifacts();
+  const preflight = evaluatePrintVisualPreflight({ assertedPrintReady: false });
+
+  // Mismatched proofKind on humanReview
+  assert.throws(
+    () =>
+      buildOfflineProofBundle({
+        bundleId: 'bundle-bad-review-kind',
+        createdAt: NOW_ISO,
+        projectId: 'proj-1',
+        proofKind: 'approximate-structural-idml',
+        rendererId: 'dry-run-structural-validator',
+        rendererKind: 'structural',
+        artifacts: [
+          { role: 'source', path: 'sources/layout.idml', mediaType: 'application/octet-stream', bytes: source },
+          { role: 'derivative', path: 'derivatives/out.zip', mediaType: 'application/zip', bytes: derivative },
+        ],
+        preflight,
+        humanReview: {
+          schemaVersion: '1.0.0',
+          reviewId: 'rev-mismatch',
+          projectId: 'proj-1',
+          artifactId: 'art-1',
+          artifactSha256: sha(derivative),
+          proofKind: 'native-app-verified',
+          decision: 'approved',
+          reviewerId: 'editor-1',
+          reviewedAt: NOW_ISO,
+        },
+      }),
+    /must match bundle proofKind/,
+  );
+
+  // humanReview bound to a source artifact instead of derivative
+  assert.throws(
+    () =>
+      buildOfflineProofBundle({
+        bundleId: 'bundle-source-review',
+        createdAt: NOW_ISO,
+        projectId: 'proj-1',
+        proofKind: 'approximate-structural-idml',
+        rendererId: 'dry-run-structural-validator',
+        rendererKind: 'structural',
+        artifacts: [
+          { role: 'source', path: 'sources/layout.idml', mediaType: 'application/octet-stream', bytes: source },
+          { role: 'derivative', path: 'derivatives/out.zip', mediaType: 'application/zip', bytes: derivative },
+          { role: 'report', path: 'reports/qc.json', mediaType: 'application/json', bytes: report },
+        ],
+        preflight,
+        humanReview: {
+          schemaVersion: '1.0.0',
+          reviewId: 'rev-source',
+          projectId: 'proj-1',
+          artifactId: 'art-source',
+          artifactSha256: sha(source),
+          proofKind: 'approximate-structural-idml',
+          decision: 'approved',
+          reviewerId: 'editor-1',
+          reviewedAt: NOW_ISO,
+        },
+      }),
+    /declared derivative artifact/,
+  );
+});
+
+test('verifyOfflineProofBundle rejects forged nativeLayoutVerified=true without nativeAttestation', async () => {
+  const { source, derivative, report } = sampleArtifacts();
+  const passingPreflight = buildPassingPreflight();
+  const humanReview = HumanEditorialReviewRecordSchema.parse({
+    schemaVersion: '1.0.0',
+    reviewId: 'rev-forged',
+    projectId: 'proj-1',
+    artifactId: 'output-pdf',
+    artifactSha256: sha(derivative),
+    proofKind: 'native-app-verified',
+    decision: 'approved',
+    reviewerId: 'editor-1',
+    reviewedAt: NOW_ISO,
+  });
+
+  // buildOfflineProofBundle refuses to build without nativeAttestation
+  assert.throws(
+    () =>
+      buildOfflineProofBundle({
+        bundleId: 'forged-no-attestation',
+        createdAt: NOW_ISO,
+        projectId: 'proj-1',
+        proofKind: 'native-app-verified',
+        rendererId: 'adobe-indesign-uxp-bridge',
+        rendererKind: 'native-indesign',
+        nativeLayoutVerified: true,
+        artifacts: [
+          { role: 'source', path: 'sources/layout.idml', mediaType: 'application/octet-stream', bytes: source },
+          { role: 'derivative', path: 'derivatives/out.pdf', mediaType: 'application/pdf', bytes: derivative },
+          { role: 'report', path: 'reports/qc.json', mediaType: 'application/json', bytes: report },
+        ],
+        preflight: passingPreflight,
+        humanReview,
+      }),
+    /NativeProofAttestation/,
+  );
+
+  // Hand-forged JSON bundle with valid self-computed SHA-256 digest and nativeLayoutVerified=true but no attestation
+  const forgedCore = {
+    schemaVersion: '1.0.0' as const,
+    bundleId: 'forged-raw-json',
+    createdAt: NOW_ISO,
+    projectId: 'proj-1',
+    proofKind: 'native-app-verified' as const,
+    rendererId: 'adobe-indesign-uxp-bridge',
+    rendererKind: 'native-indesign' as const,
+    nativeLayoutVerified: true,
+    artifacts: [
+      {
+        role: 'derivative' as const,
+        path: 'derivatives/out.pdf',
+        mediaType: 'application/pdf',
+        sizeBytes: derivative.byteLength,
+        sha256: sha(derivative),
+      },
+      {
+        role: 'source' as const,
+        path: 'sources/layout.idml',
+        mediaType: 'application/octet-stream',
+        sizeBytes: source.byteLength,
+        sha256: sha(source),
+      },
+    ],
+    preflight: passingPreflight,
+    humanReview,
+  };
+  const forgedBundle = {
+    ...forgedCore,
+    bundleDigestSha256: computeCanonicalJsonSha256(forgedCore),
+  };
+
+  const result = await verifyOfflineProofBundle(
+    forgedBundle,
+    {
+      'sources/layout.idml': source,
+      'derivatives/out.pdf': derivative,
+    },
+    allTrustCallbacksPassing,
+  );
+  assert.equal(result.valid, false);
+  assert.equal(result.nativeLayoutVerified, false);
+});
+
+test('verifyOfflineProofBundle delegates native verification strictly to evaluateProofAttestation and ProofTrustContext', async () => {
+  const source = Buffer.from('source-idml-native-bytes');
+  const derivativePdf = Buffer.from('%PDF-1.7-synthetic-native-output');
+  const report = Buffer.from(JSON.stringify({ status: 'ok' }));
+  const intermediateInddSha = sha('intermediate-indd-bytes');
+  const passingPreflight = buildPassingPreflight();
+
+  const attestation = buildSyntheticNativeAttestation({
+    projectId: 'proj-native',
+    sourceSha256: sha(source),
+    intermediateDerivativeSha256: intermediateInddSha,
+    outputPdfSha256: sha(derivativePdf),
+  });
+
+  const humanReview = HumanEditorialReviewRecordSchema.parse({
+    schemaVersion: '1.0.0',
+    reviewId: 'rev-native-1',
+    projectId: 'proj-native',
+    artifactId: 'output-pdf-1',
+    artifactSha256: sha(derivativePdf),
+    proofKind: 'native-app-verified',
+    decision: 'approved',
+    reviewerId: 'editor-1',
+    reviewedAt: NOW_ISO,
+  });
+
+  const bundle = buildOfflineProofBundle({
+    bundleId: 'bundle-native-verified',
+    createdAt: NOW_ISO,
+    projectId: 'proj-native',
+    proofKind: 'native-app-verified',
+    rendererId: 'adobe-indesign-uxp-bridge',
+    rendererKind: 'native-indesign',
+    nativeLayoutVerified: true,
+    artifacts: [
+      { role: 'source', path: 'sources/layout.idml', mediaType: 'application/vnd.adobe.indesign-idml-package', bytes: source },
+      { role: 'derivative', path: 'derivatives/proof.pdf', mediaType: 'application/pdf', bytes: derivativePdf },
+      { role: 'report', path: 'reports/qc.json', mediaType: 'application/json', bytes: report },
+    ],
+    preflight: passingPreflight,
+    humanReview,
+    nativeAttestation: attestation,
+  });
+
+  const actualArtifacts = {
+    'sources/layout.idml': source,
+    'derivatives/proof.pdf': derivativePdf,
+    'reports/qc.json': report,
+  };
+
+  // Without ProofTrustContext -> fails closed
+  const noTrust = await verifyOfflineProofBundle(bundle, actualArtifacts);
+  assert.equal(noTrust.valid, false);
+  assert.equal(noTrust.nativeLayoutVerified, false);
+  assert.ok(noTrust.blockers.length >= 3);
+
+  // With all four ProofTrustContext callbacks passing -> nativeLayoutVerified: true
+  const verified = await verifyOfflineProofBundle(bundle, actualArtifacts, allTrustCallbacksPassing);
+  assert.equal(verified.valid, true);
+  assert.equal(verified.nativeLayoutVerified, true);
+  assert.equal(verified.humanReviewApproved, true);
+  assert.equal(verified.preflightStatus, 'PASS');
+
+  // Failing any single ProofTrustContext callback -> fails closed
+  for (const failingKey of [
+    'verifyHostEvidence',
+    'verifyArtifactProvenance',
+    'verifyAuditEvidence',
+    'verifyHumanReview',
+  ] as const) {
+    const partialTrust: ProofTrustContext = {
+      ...allTrustCallbacksPassing,
+      [failingKey]: () => false,
+    };
+    const res = await verifyOfflineProofBundle(bundle, actualArtifacts, partialTrust);
+    assert.equal(res.valid, false, `${failingKey}=false must block bundle`);
+    assert.equal(res.nativeLayoutVerified, false, `${failingKey}=false must keep nativeLayoutVerified=false`);
+  }
+
+  // Throwing ProofTrustContext callback -> fails closed
+  const throwingRes = await verifyOfflineProofBundle(bundle, actualArtifacts, {
+    ...allTrustCallbacksPassing,
+    verifyHostEvidence: () => {
+      throw new Error('host transport unavailable');
+    },
+  });
+  assert.equal(throwingRes.valid, false);
+  assert.equal(throwingRes.nativeLayoutVerified, false);
+
+  // Tampered derivative artifact bytes -> fails closed even when all trust callbacks return true
+  const tamperedRes = await verifyOfflineProofBundle(
+    bundle,
+    {
+      ...actualArtifacts,
+      'derivatives/proof.pdf': Buffer.from('%PDF-1.7-TAMPERED'),
+    },
+    allTrustCallbacksPassing,
+  );
+  assert.equal(tamperedRes.valid, false);
+  assert.equal(tamperedRes.nativeLayoutVerified, false);
+});
+
+test('refineOfflineProofBundle rejects mismatched nativeAttestation projectId or output SHA-256', () => {
+  const source = Buffer.from('source-idml-native-bytes-2');
+  const derivativePdf = Buffer.from('%PDF-1.7-synthetic-native-output-2');
+  const otherPdf = Buffer.from('%PDF-1.7-other-output');
+  const intermediateInddSha = sha('intermediate-indd-bytes-2');
+  const passingPreflight = buildPassingPreflight();
+
+  const humanReview = HumanEditorialReviewRecordSchema.parse({
+    schemaVersion: '1.0.0',
+    reviewId: 'rev-native-2',
+    projectId: 'proj-native',
+    artifactId: 'output-pdf-1',
+    artifactSha256: sha(derivativePdf),
+    proofKind: 'native-app-verified',
+    decision: 'approved',
+    reviewerId: 'editor-1',
+    reviewedAt: NOW_ISO,
+  });
+
+  // Attestation output SHA-256 does not match any declared derivative artifact
+  const mismatchedOutputAttestation = buildSyntheticNativeAttestation({
+    projectId: 'proj-native',
+    sourceSha256: sha(source),
+    intermediateDerivativeSha256: intermediateInddSha,
+    outputPdfSha256: sha(otherPdf),
+  });
+  assert.throws(
+    () =>
+      buildOfflineProofBundle({
+        bundleId: 'bundle-mismatch-output',
+        createdAt: NOW_ISO,
+        projectId: 'proj-native',
+        proofKind: 'native-app-verified',
+        rendererId: 'adobe-indesign-uxp-bridge',
+        rendererKind: 'native-indesign',
+        nativeLayoutVerified: true,
+        artifacts: [
+          { role: 'source', path: 'sources/layout.idml', mediaType: 'application/vnd.adobe.indesign-idml-package', bytes: source },
+          { role: 'derivative', path: 'derivatives/proof.pdf', mediaType: 'application/pdf', bytes: derivativePdf },
+        ],
+        preflight: passingPreflight,
+        humanReview,
+        nativeAttestation: mismatchedOutputAttestation,
+      }),
+    /declared derivative artifact/,
+  );
+
+  // Attestation projectId does not match bundle projectId
+  const mismatchedProjectAttestation = buildSyntheticNativeAttestation({
+    projectId: 'proj-other',
+    sourceSha256: sha(source),
+    intermediateDerivativeSha256: intermediateInddSha,
+    outputPdfSha256: sha(derivativePdf),
+  });
+  assert.throws(
+    () =>
+      buildOfflineProofBundle({
+        bundleId: 'bundle-mismatch-project',
+        createdAt: NOW_ISO,
+        projectId: 'proj-native',
+        proofKind: 'native-app-verified',
+        rendererId: 'adobe-indesign-uxp-bridge',
+        rendererKind: 'native-indesign',
+        nativeLayoutVerified: true,
+        artifacts: [
+          { role: 'source', path: 'sources/layout.idml', mediaType: 'application/vnd.adobe.indesign-idml-package', bytes: source },
+          { role: 'derivative', path: 'derivatives/proof.pdf', mediaType: 'application/pdf', bytes: derivativePdf },
+        ],
+        preflight: passingPreflight,
+        humanReview,
+        nativeAttestation: mismatchedProjectAttestation,
+      }),
+    /projectId must match bundle projectId/,
+  );
 });

@@ -104,7 +104,7 @@ async function seedFixture(t: test.TestContext, withImage = false) {
       requestKey: randomUUID(), layout, source: { projectId, planId, kind: 'existing', expectedVersion },
       nativeWordStructures: true, ...options,
     });
-    const { runRef } = await saveRecipe(root, reader, recipe);
+    const { runRef } = await saveRecipe(root, reader, recipe, { mode: 'explicit-unfenced', reason: 'unit-test' });
     return { projectId, runRef };
   };
   return { root, repo, report, layout, current, previous, start };
@@ -118,7 +118,7 @@ async function applyHistoricalComposition(fixture: Awaited<ReturnType<typeof see
   const action = { ...draft, digest, kind: 'compose_idml' as const };
   const { requestId } = await enqueueProposal(root, {
     version: 1, created: Date.now(), requestKey, before: proposalBaseline(repo, action), action,
-  });
+  }, { mode: 'explicit-unfenced', reason: 'unit-test' });
   await releaseLeasedTestProjectRepository(repo);
   const receipt = await executeStandaloneAutoDraft(root, requestId, auto);
   assert.equal(receipt?.state, 'applied');

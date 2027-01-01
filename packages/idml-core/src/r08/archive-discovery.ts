@@ -17,6 +17,7 @@ import {
   type AddFindingFn,
   type IdmlMarginsPt,
 } from './shared.ts';
+import { decodeXmlEntities, decodeXmlPropertyText } from '../xml-entities.ts';
 
 export interface DiscoveredIdmlArchive {
   readonly entries: Map<string, ValidatedZipEntry>;
@@ -99,7 +100,7 @@ function collectLayerVisibility(layers: unknown, layerVisibility: Map<string, bo
 
 function extractDeclaredSrcRefs(nodes: unknown): string[] {
   return toArray(nodes)
-    .map((n: any) => n?.['@_src'])
+    .map((n: any) => (n?.['@_src'] ? decodeXmlEntities(String(n['@_src'])) : ''))
     .filter(Boolean);
 }
 
@@ -208,12 +209,6 @@ export function parseDocumentMargins(
   return null;
 }
 
-function readXmlPropertyText(prop: any, allowNumber = false): string | null {
-  if (typeof prop === 'string') return prop;
-  if (allowNumber && typeof prop === 'number') return String(prop);
-  return prop?.['#text'] ? String(prop['#text']) : null;
-}
-
 function collectStyleGroup(
   groupNode: any,
   spec: { tagName: string; subGroupTag: string; kind: IdmlStyleRecord['kind'] },
@@ -221,17 +216,17 @@ function collectStyleGroup(
 ): void {
   if (!groupNode) return;
   for (const s of toArray(groupNode[spec.tagName])) {
-    const styleId = String(s['@_Self'] || '');
+    const styleId = decodeXmlEntities(String(s['@_Self'] || ''));
     if (!styleId) continue;
     const pointSize = s['@_PointSize'] ? Number(s['@_PointSize']) : null;
     styles.push({
       styleId,
-      name: String(s['@_Name'] || styleId),
+      name: s['@_Name'] ? decodeXmlEntities(String(s['@_Name'])) : styleId,
       kind: spec.kind,
-      basedOn: readXmlPropertyText(s.Properties?.BasedOn),
-      fontFamily: readXmlPropertyText(s.Properties?.AppliedFont),
+      basedOn: decodeXmlPropertyText(s.Properties?.BasedOn),
+      fontFamily: decodeXmlPropertyText(s.Properties?.AppliedFont),
       pointSize: Number.isFinite(pointSize) ? pointSize : null,
-      leading: readXmlPropertyText(s.Properties?.Leading, true),
+      leading: decodeXmlPropertyText(s.Properties?.Leading, true),
     });
   }
   for (const sub of toArray(groupNode[spec.subGroupTag])) {
@@ -271,7 +266,7 @@ function parseGraphicSwatches(
     const root = graphicDoc['idPkg:Graphic'] || graphicDoc;
     for (const c of toArray(root.Color)) {
       if (c['@_Self'] || c['@_Name']) {
-        swatches.push(String(c['@_Name'] || c['@_Self']));
+        swatches.push(decodeXmlEntities(String(c['@_Name'] || c['@_Self'])));
       }
     }
   } catch {
@@ -292,7 +287,7 @@ function parseFontFamilies(
     const root = fontsDoc['idPkg:Fonts'] || fontsDoc;
     for (const ff of toArray(root.FontFamily)) {
       if (ff['@_Name']) {
-        fonts.push(String(ff['@_Name']));
+        fonts.push(decodeXmlEntities(String(ff['@_Name'])));
       }
     }
   } catch {

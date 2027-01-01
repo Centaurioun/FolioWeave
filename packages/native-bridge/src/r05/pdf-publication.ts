@@ -112,6 +112,12 @@ async function inspectAndEvaluateExportedPdf(
   let coverageResult: PdfTextCoverageResult | undefined;
   let orderedCoveragePassed = false;
   if (request.expectedTextParagraphs !== undefined) {
+    if (request.expectedTextParagraphs.length === 0) {
+      throw new PdfProofExportError(
+        'PDF_TEXT_COVERAGE_FAILED',
+        'Exported PDF ordered text coverage failed: expectedTextParagraphs must be non-empty.',
+      );
+    }
     const editorialPages = separateContentsRows(inspected.pagesText, request.reopenedContents);
     const supplementalStreams = [...(request.expectedTextBoxParagraphGroups ?? [])];
     if (request.expectedEndnoteParagraphs?.length) supplementalStreams.push(request.expectedEndnoteParagraphs);

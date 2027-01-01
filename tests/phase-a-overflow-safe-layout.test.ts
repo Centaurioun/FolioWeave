@@ -2377,6 +2377,384 @@ test('R11-02: frameAssignmentsHash binds storyId, frameId, order, pageIndex, pag
   }
 });
 
+// ---------------------------------------------------------------------------
+// Insight e7361006: Canonical existingLinks ordering & collision-free IDs
+// ---------------------------------------------------------------------------
+test('existingLinks canonical ordering: reverse and scrambled initialFrames follow head-to-tail chain deterministically', () => {
+  const frameA = makeBaseFrame({ frameId: 'frameA', pageIndex: 0, pageId: 'p1', spreadId: 'u101', widthPt: 220, heightPt: 90 });
+  const frameB = makeBaseFrame({ frameId: 'frameB', pageIndex: 0, pageId: 'p1', spreadId: 'u101', widthPt: 220, heightPt: 240 });
+  const blocks = makeTurkishFeatureBlocks().slice(0, 3);
+
+  const reverseInput = {
+    storyId: 'u201',
+    blocks,
+    initialFrames: [frameB, frameA],
+    existingLinks: [
+      { frameId: 'frameB', previousFrameId: 'frameA', nextFrameId: null },
+      { frameId: 'frameA', previousFrameId: null, nextFrameId: 'frameB' },
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy({ allowFrameExpansion: false, allowPageExpansion: false }),
+  };
+
+  const run1 = solveOverflowLayout(reverseInput);
+  const run2 = solveOverflowLayout(reverseInput);
+
+  assert.equal(run1.status, 'fit');
+  assert.equal(run1.threadCheck.status, 'verified-structural-chain');
+  assert.deepEqual(run1.binding.orderedFrameIds, ['frameA', 'frameB']);
+  assert.deepEqual(run1.threadCheck.orderedFrameIds, ['frameA', 'frameB']);
+  assert.equal(run1.frameAssignments[0]!.frameId, 'frameA');
+  assert.equal(run1.frameAssignments[0]!.previousFrameId, null);
+  assert.equal(run1.frameAssignments[0]!.nextFrameId, 'frameB');
+  assert.equal(run1.frameAssignments[1]!.frameId, 'frameB');
+  assert.equal(run1.frameAssignments[1]!.previousFrameId, 'frameA');
+  assert.equal(run1.frameAssignments[1]!.nextFrameId, null);
+  // Text begins in head frameA rather than tail frameB
+  assert.equal(run1.frameAssignments[0]!.segments[0]!.sourceBlockId, blocks[0]!.sourceBlockId);
+  // Byte-identical determinism
+  assert.deepEqual(run2.binding.orderedFrameIds, run1.binding.orderedFrameIds);
+  assert.equal(run2.binding.frameAssignmentsHash, run1.binding.frameAssignmentsHash);
+
+  // 3-frame scrambled XML order [frameC, frameA, frameB] with chain frameA -> frameB -> frameC
+  const frameC = makeBaseFrame({ frameId: 'frameC', pageIndex: 1, pageId: 'p2', spreadId: 'u102', widthPt: 220, heightPt: 240 });
+  const threeFrame = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [frameC, frameA, frameB],
+    existingLinks: [
+      { frameId: 'frameC', previousFrameId: 'frameB', nextFrameId: null },
+      { frameId: 'frameA', previousFrameId: null, nextFrameId: 'frameB' },
+      { frameId: 'frameB', previousFrameId: 'frameA', nextFrameId: 'frameC' },
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy({ allowFrameExpansion: false, allowPageExpansion: false }),
+  });
+  assert.equal(threeFrame.status, 'fit');
+  assert.deepEqual(threeFrame.binding.orderedFrameIds, ['frameA', 'frameB', 'frameC']);
+  assert.equal(threeFrame.frameAssignments[0]!.nextFrameId, 'frameB');
+  assert.equal(threeFrame.frameAssignments[1]!.previousFrameId, 'frameA');
+  assert.equal(threeFrame.frameAssignments[1]!.nextFrameId, 'frameC');
+  assert.equal(threeFrame.frameAssignments[2]!.previousFrameId, 'frameB');
+  assert.equal(threeFrame.frameAssignments[2]!.nextFrameId, null);
+
+  // Incomplete existingLinks omitting an initial frame must fail closed
+  const incomplete = solveOverflowLayout({
+    storyId: 'u201',
+    blocks: blocks.slice(0, 1),
+    initialFrames: [frameA, frameB, frameC],
+    existingLinks: [
+      { frameId: 'frameA', previousFrameId: null, nextFrameId: 'frameB' },
+      { frameId: 'frameB', previousFrameId: 'frameA', nextFrameId: null },
+    ],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: makeBasePolicy(),
+  });
+  assert.equal(incomplete.status, 'overflow-refused');
+  assert.equal(incomplete.threadCheck.status, 'invalid');
+  assert.ok(incomplete.diagnostics.some((d) => d.code === 'CYCLIC_OR_AMBIGUOUS_THREAD'));
+});
+
+test('story-scoped continuation IDs are XML-safe, injective across distinct storyIds, and skip reserved IDs', () => {
+  const blocks = makeTurkishFeatureBlocks();
+  const basePolicy = makeBasePolicy({
+    allowFrameExpansion: false,
+    allowPageExpansion: true,
+    maxContinuationFrames: 0,
+    maxContinuationPages: 4,
+    targetPageBudget: 5,
+    templatePageGeometry: {
+      pageWidthPt: 595,
+      pageHeightPt: 842,
+      frameWidthPt: 220,
+      frameHeightPt: 110,
+      columnCount: 1,
+      columnGutterPt: 12,
+    },
+  });
+
+  const storyIds = ['story/1', 'story_1', 'story:1', 'story-1'];
+  const allGeneratedFrameIds = new Set<string>();
+  const allGeneratedPageIds = new Set<string>();
+  const allGeneratedSpreadIds = new Set<string>();
+
+  for (const storyId of storyIds) {
+    const res = solveOverflowLayout({
+      storyId,
+      blocks,
+      initialFrames: [makeBaseFrame({ frameId: `init-${storyId}`, widthPt: 220, heightPt: 110 })],
+      typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+      policy: basePolicy,
+    });
+    assert.equal(res.status, 'fit');
+    assert.ok(res.generatedFrames.length >= 1);
+    assert.ok(res.generatedPages.length >= 1);
+    for (const f of res.generatedFrames) {
+      assert.match(f.frameId, /^[A-Za-z0-9_-]+$/);
+      assert.equal(allGeneratedFrameIds.has(f.frameId), false, `Duplicate generated frameId ${f.frameId}`);
+      allGeneratedFrameIds.add(f.frameId);
+    }
+    for (const p of res.generatedPages) {
+      assert.match(p.pageId, /^[A-Za-z0-9_-]+$/);
+      assert.match(p.spreadId, /^[A-Za-z0-9_-]+$/);
+      assert.equal(allGeneratedPageIds.has(p.pageId), false, `Duplicate generated pageId ${p.pageId}`);
+      assert.equal(allGeneratedSpreadIds.has(p.spreadId), false, `Duplicate generated spreadId ${p.spreadId}`);
+      allGeneratedPageIds.add(p.pageId);
+      allGeneratedSpreadIds.add(p.spreadId);
+    }
+  }
+
+  // Reserved sets skip colliding continuation IDs deterministically
+  const withReserved = solveOverflowLayout({
+    storyId: 'u201',
+    blocks,
+    initialFrames: [makeBaseFrame({ frameId: 'tf_initial', widthPt: 220, heightPt: 110 })],
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    policy: basePolicy,
+    reservedFrameIds: new Set(['cont-u201-frame-1', 'cont-u201-frame-2']),
+    reservedPageIds: ['cont-u201-page-1'],
+    reservedSpreadIds: ['cont-u201-spread-1'],
+  });
+  assert.equal(withReserved.status, 'fit');
+  assert.equal(withReserved.generatedFrames[0]!.frameId, 'cont-u201-frame-3');
+  assert.equal(withReserved.generatedPages[0]!.pageId, 'cont-u201-page-2');
+  assert.equal(withReserved.generatedPages[0]!.spreadId, 'cont-u201-spread-2');
+});
+
+type InspectedIdmlReport = Awaited<ReturnType<typeof inspectIdmlBuffer>>;
+
+interface ToTestLayoutFrameInput {
+  frame: InspectedIdmlReport['textFrames'][number];
+  pageIndex: number;
+  fallbackPageId: string;
+  pageBoundsPt: NonNullable<InspectedIdmlReport['spreads'][number]['pages'][number]['rawBounds']>;
+}
+
+function toTestLayoutFrame(input: ToTestLayoutFrameInput): LayoutFrameGeometry {
+  const { frame, pageIndex, fallbackPageId, pageBoundsPt } = input;
+  const bounds = frame.bounds;
+  return {
+    frameId: frame.frameId,
+    pageIndex,
+    pageId: frame.pageId ?? fallbackPageId,
+    spreadId: frame.spreadId,
+    widthPt: 220,
+    heightPt: 110,
+    columnCount: 1,
+    columnGutterPt: 12,
+    topPt: bounds ? bounds.top : 56,
+    leftPt: bounds ? bounds.left : 56,
+    pageBoundsPt,
+  };
+}
+
+function isVisibleDocumentStoryFrame(
+  frame: InspectedIdmlReport['textFrames'][number],
+  storyId: string
+): boolean {
+  if (frame.parentStoryId !== storyId) return false;
+  if (!frame.isVisible) return false;
+  return frame.spreadType === 'document-spread';
+}
+
+function extractReversedStoryOverflowInputs(report: InspectedIdmlReport, storyId: string) {
+  const storyFrames = report.textFrames.filter((f) => isVisibleDocumentStoryFrame(f, storyId));
+  assert.ok(storyFrames.length >= 1);
+
+  // Deliberately reverse initialFrames when multiple frames exist to verify canonical ordering
+  const reversedFrames = [...storyFrames].reverse();
+  const firstFrame = storyFrames[0]!;
+  const spread = report.spreads.find((s) => s.spreadId === firstFrame.spreadId);
+  assert.ok(spread);
+  const page = spread.pages.find((p) => p.pageId === firstFrame.pageId);
+  assert.ok(page);
+  assert.ok(page.rawBounds);
+  const pageBoundsPt = page.rawBounds;
+
+  const initialFrames = reversedFrames.map((frame, pageIndex) =>
+    toTestLayoutFrame({ frame, pageIndex, fallbackPageId: firstFrame.pageId!, pageBoundsPt })
+  );
+  const existingLinks = reversedFrames.map((f) => ({
+    frameId: f.frameId,
+    previousFrameId: f.previousFrameId,
+    nextFrameId: f.nextFrameId,
+  }));
+
+  return {
+    initialFrames,
+    existingLinks,
+    pageBoundsPt,
+    pageWidthPt: Number((pageBoundsPt.right - pageBoundsPt.left).toFixed(4)),
+    pageHeightPt: Number((pageBoundsPt.bottom - pageBoundsPt.top).toFixed(4)),
+  };
+}
+
+interface ComposeOverflowStoryInput {
+  archiveBuf: Buffer;
+  storyId: string;
+  blocks: readonly EditorialFlowBlock[];
+  planRevision: number;
+  maxContinuationPages: number;
+}
+
+async function composeOverflowStoryIntoArchive(input: ComposeOverflowStoryInput) {
+  const { archiveBuf, storyId, blocks, planRevision, maxContinuationPages } = input;
+  const report = await inspectIdmlBuffer(archiveBuf, {
+    fileId: `report-${storyId}-${planRevision}`,
+    fileName: `report-${storyId}-${planRevision}.idml`,
+  });
+  const flow = analyzeStoryFlows(report).find((f) => f.storyId === storyId);
+  assert.equal(flow?.status, 'verified-structural-chain');
+
+  const inputs = extractReversedStoryOverflowInputs(report, storyId);
+  const layout = solveOverflowLayout({
+    storyId,
+    blocks: [...blocks],
+    initialFrames: inputs.initialFrames,
+    existingLinks: inputs.existingLinks,
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    existingTotalPageCount: report.counts.pages,
+    pageBoundsPt: inputs.pageBoundsPt,
+    reservedFrameIds: report.textFrames.map((f) => f.frameId),
+    reservedPageIds: report.spreads.flatMap((s) => s.pages.map((p) => p.pageId)),
+    reservedSpreadIds: report.spreads.map((s) => s.spreadId),
+    planRevision,
+    sourceDocumentSha256: report.sha256,
+    policy: makeBasePolicy({
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages,
+      targetPageBudget: report.counts.pages + maxContinuationPages + 2,
+      templatePageGeometry: {
+        pageWidthPt: inputs.pageWidthPt,
+        pageHeightPt: inputs.pageHeightPt,
+        frameWidthPt: 220,
+        frameHeightPt: 110,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    }),
+  });
+  assert.equal(layout.status, 'fit');
+  assert.equal(layout.hasOverset, false);
+  assert.ok(layout.generatedFrames.length >= 1, `Expected overflow continuation frames for ${storyId}`);
+
+  const paragraphStyle = report.styles.find((s) => s.kind === 'paragraph');
+  const composed = await composeMultiFrameIdmlFromOverflowLayout(archiveBuf, layout, {
+    paragraphStyleId: paragraphStyle ? paragraphStyle.styleId : 'ParagraphStyle/$ID/NormalParagraphStyle',
+    expectedStoryId: storyId,
+    expectedSourceDocumentSha256: report.sha256,
+    expectedPlanRevision: planRevision,
+    expectedFrameAssignmentsHash: layout.binding.frameAssignmentsHash,
+  });
+  return { report, layout, composed };
+}
+
+function assertGeneratedIdsDisjointFromReport(
+  report: InspectedIdmlReport,
+  layout: ReturnType<typeof solveOverflowLayout>
+): void {
+  const existingFrameSet = new Set(report.textFrames.map((f) => f.frameId));
+  const existingPageSet = new Set(report.spreads.flatMap((s) => s.pages.map((p) => p.pageId)));
+  const existingSpreadSet = new Set(report.spreads.map((s) => s.spreadId));
+  for (const gf of layout.generatedFrames) {
+    assert.equal(existingFrameSet.has(gf.frameId), false);
+  }
+  for (const gp of layout.generatedPages) {
+    assert.equal(existingPageSet.has(gp.pageId), false);
+    assert.equal(existingSpreadSet.has(gp.spreadId), false);
+  }
+}
+
+test('sequential multi-story overflow composition and derivative re-composition produce zero ID collisions', async () => {
+  const baseIdml = await buildSyntheticIdmlBuffer('three-active-stories');
+  const baseReport = await inspectIdmlBuffer(baseIdml, {
+    fileId: 'multi-story-base',
+    fileName: 'multi-story-base.idml',
+  });
+  const activeStories = baseReport.stories.filter(
+    (s) => s.isActive && s.storyContext === 'document-active' && s.editSafety === 'safe-editable'
+  );
+  assert.ok(activeStories.length >= 2, 'Expected at least 2 active stories in three-active-stories fixture');
+
+  const story1Id = activeStories[0]!.storyId;
+  const story2Id = activeStories[1]!.storyId;
+  const blocks = makeTurkishFeatureBlocks();
+
+  // Step 1: Compose overflowing Story 1 into base IDML
+  const step1 = await composeOverflowStoryIntoArchive({ archiveBuf: baseIdml, storyId: story1Id, blocks, planRevision: 1, maxContinuationPages: 6 });
+  // Step 2: Compose overflowing Story 2 into the derivative IDML from Step 1
+  const step2 = await composeOverflowStoryIntoArchive({ archiveBuf: step1.composed.buffer, storyId: story2Id, blocks, planRevision: 2, maxContinuationPages: 6 });
+
+  const afterStep2Report = await inspectIdmlBuffer(step2.composed.buffer, {
+    fileId: 'after-step-2',
+    fileName: 'after-step-2.idml',
+  });
+  const flowsAfterStep2 = analyzeStoryFlows(afterStep2Report);
+  const flow1 = flowsAfterStep2.find((f) => f.storyId === story1Id);
+  const flow2 = flowsAfterStep2.find((f) => f.storyId === story2Id);
+  assert.equal(flow1?.status, 'verified-structural-chain');
+  assert.equal(flow2?.status, 'verified-structural-chain');
+  assert.deepEqual(flow1!.orderedFrameIds, step1.layout.binding.orderedFrameIds);
+  assert.deepEqual(flow2!.orderedFrameIds, step2.layout.binding.orderedFrameIds);
+
+  // Step 3: Re-compose Story 1 with even longer text on top of the derivative archive
+  const longerBlocks: EditorialFlowBlock[] = [
+    ...blocks,
+    ...blocks.map((b, i) => ({
+      ...b,
+      sourceBlockId: `extra-block-${i + 1}`,
+      orderIndex: blocks.length + i,
+    })),
+  ];
+  const step3 = await composeOverflowStoryIntoArchive({ archiveBuf: step2.composed.buffer, storyId: story1Id, blocks: longerBlocks, planRevision: 3, maxContinuationPages: 8 });
+  // Original head-to-tail order of Story 1 preserved as prefix before newly allocated continuation frames
+  assert.deepEqual(
+    step3.layout.binding.orderedFrameIds.slice(0, flow1!.orderedFrameIds.length),
+    flow1!.orderedFrameIds
+  );
+  // Newly allocated continuation IDs must not collide with any pre-existing archive IDs
+  assertGeneratedIdsDisjointFromReport(step3.report, step3.layout);
+
+  const afterStep3Report = await inspectIdmlBuffer(step3.composed.buffer, {
+    fileId: 'after-step-3',
+    fileName: 'after-step-3.idml',
+  });
+  const finalFlows = analyzeStoryFlows(afterStep3Report);
+  assert.deepEqual(
+    finalFlows.find((f) => f.storyId === story1Id)?.orderedFrameIds,
+    step3.layout.binding.orderedFrameIds
+  );
+  assert.deepEqual(
+    finalFlows.find((f) => f.storyId === story2Id)?.orderedFrameIds,
+    step2.layout.binding.orderedFrameIds
+  );
+});
+
+test('continuation Self IDs remain distinct across frame, page and spread types after IDML composition', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const path = 'Spreads/Spread_u101.xml';
+  const xml = await zip.file(path)!.async('string');
+  const renamed = xml
+    .replace('Self="p12"', 'Self="cont-u201-frame-1"')
+    .replace('Self="p13"', 'Self="cont-u201-spread-1"')
+    .replace('Self="tf_headline_12"', 'Self="cont-u201-page-1"');
+  zip.file(path, renamed, { date: FIXED_ZIP_DATE, createFolders: false });
+  const { composed } = await composeOverflowStoryIntoArchive({
+    archiveBuf: await zip.generateAsync({ type: 'nodebuffer' }),
+    storyId: 'u201', blocks: makeTurkishFeatureBlocks(), planRevision: 1, maxContinuationPages: 6,
+  });
+  const report = await inspectIdmlBuffer(composed.buffer, {
+    fileId: 'distinct-ids', fileName: 'distinct-ids.idml',
+  });
+  const ids = [
+    ...report.textFrames.map((frame) => frame.frameId),
+    ...report.spreads.flatMap((spread) => [spread.spreadId, ...spread.pages.map((page) => page.pageId)]),
+  ];
+  assert.equal(new Set(ids).size, ids.length);
+});
+
 test('composeMultiFrameIdmlFromOverflowLayout preserves existing frame ItemTransform, GeometricBounds, and centered PathGeometry', async () => {
   const baseIdml = await buildSyntheticIdmlBuffer('minimal-valid');
   const zip = await JSZip.loadAsync(baseIdml);

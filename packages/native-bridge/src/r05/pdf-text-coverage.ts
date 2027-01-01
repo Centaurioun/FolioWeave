@@ -262,6 +262,45 @@ function findTextMatch(
   return undefined;
 }
 
+function hasTokenBoundaries(text: string, start: number, end: number): boolean {
+  const validLeft = start === 0 || text[start - 1] === ' ';
+  const validRight = end === text.length || text[end] === ' ';
+  return validLeft && validRight;
+}
+
+function findPlainTokenBoundaryMatch(
+  text: string, expected: string, from: number, effectiveLimit: number,
+): TextSpan | undefined {
+  let searchFrom = Math.max(0, from);
+  const maxStart = effectiveLimit - expected.length;
+  while (searchFrom <= maxStart) {
+    const start = text.indexOf(expected, searchFrom);
+    if (start === -1 || start > maxStart) return undefined;
+    const end = start + expected.length;
+    if (hasTokenBoundaries(text, start, end)) return { start, end };
+    searchFrom = start + 1;
+  }
+  return undefined;
+}
+
+function findTokenBoundaryMatch(
+  stream: SearchableText, expected: string, from: number, limit = stream.combinedText.length,
+): TextSpan | undefined {
+  if (!expected) return undefined;
+  const text = stream.combinedText;
+  const effectiveLimit = Math.min(limit, text.length);
+  if (!stream.hyphenBoundaries.size) {
+    return findPlainTokenBoundaryMatch(text, expected, from, effectiveLimit);
+  }
+  let start = text.indexOf(expected[0]!, Math.max(0, from));
+  while (start >= 0 && start + expected.length <= effectiveLimit) {
+    const end = matchTextAt(stream, expected, start, effectiveLimit);
+    if (end !== undefined && hasTokenBoundaries(text, start, end)) return { start, end };
+    start = text.indexOf(expected[0]!, start + 1);
+  }
+  return undefined;
+}
+
 function collectUncoveredRanges(
   combinedText: string,
   matchedSpans: readonly MatchedParagraphSpan[],
@@ -291,7 +330,7 @@ function hasOccurrenceInUncoveredRanges(
 ): boolean {
   for (const range of uncoveredRanges) {
     if (range.end - range.start < text.length) continue;
-    if (findTextMatch(stream, text, range.start, range.end)) {
+    if (findTokenBoundaryMatch(stream, text, range.start, range.end)) {
       return true;
     }
   }
@@ -395,7 +434,7 @@ function hasAmbiguousInteriorGapAlignment(
 ): boolean {
   return (
     hasNonWhitespaceInRange(stream.combinedText, cursor, matchStart) &&
-    findTextMatch(stream, expectedPara, matchStart + 1) !== undefined
+    findTokenBoundaryMatch(stream, expectedPara, matchStart + 1) !== undefined
   );
 }
 
@@ -411,9 +450,9 @@ function matchExpectedParagraphs(stream: SearchableText, normalizedExpected: rea
       ambiguousMatches.push({ paragraphIndex, reason: 'empty-expected-paragraph' });
       continue;
     }
-    const match = findTextMatch(stream, expected, cursor);
+    const match = findTokenBoundaryMatch(stream, expected, cursor);
     if (!match) {
-      const reordered = cursor > 0 && findTextMatch(stream, expected, 0);
+      const reordered = cursor > 0 && findTokenBoundaryMatch(stream, expected, 0);
       const indices = reordered ? reorderedParagraphIndices : missingParagraphIndices;
       indices.push(paragraphIndex);
       continue;
@@ -480,7 +519,7 @@ function matchSupplementalStreams(
     claimed.push(...result.matchedSpans);
     available = { ...available, combinedText: maskClaimedSpans(available.combinedText, result.matchedSpans) };
   }
-  if (streams.flat().map(normalizePdfExtractionText).some(paragraph => findTextMatch(available, paragraph, 0))) {
+  if (streams.flat().map(normalizePdfExtractionText).some(paragraph => findTokenBoundaryMatch(available, paragraph, 0))) {
     throw new PdfProofExportError('PDF_TEXT_COVERAGE_FAILED', 'The rendered PDF contains an extra occurrence of supplemental Word text.');
   }
   return claimed;
@@ -490,6 +529,13 @@ export function verifyOrderedPdfTextCoverage(
   input: VerifyOrderedPdfTextCoverageInput,
   supplementalStreams: readonly (readonly string[])[] = [],
 ): PdfTextCoverageResult {
+  if (input.expectedTextParagraphs.length === 0) {
+    throw new PdfProofExportError(
+      'PDF_TEXT_COVERAGE_FAILED',
+      'Exported PDF ordered text coverage failed: expectedTextParagraphs must be non-empty.',
+    );
+  }
+
   const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
   const stream = buildNormalizedPageStreams(input.pagesText);
   const { pageStreams, combinedText, hyphenBoundaries } = stream;

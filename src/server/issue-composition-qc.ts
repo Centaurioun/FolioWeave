@@ -4,12 +4,13 @@ import {
   type ValidatedArchiveSession,
 } from '../../packages/idml-core/src/index.ts';
 import {
+  issueCompositionQcParser,
   verifySingleStoryXml,
   type ExpectedStoryParagraph,
   type ExpectedStoryReplacement,
 } from './production/qc-story-verification.ts';
 
-export type { ExpectedStoryParagraph, ExpectedStoryReplacement };
+export { issueCompositionQcParser, type ExpectedStoryParagraph, type ExpectedStoryReplacement };
 
 export interface IssueCompositionQcReport {
   status: 'passed';

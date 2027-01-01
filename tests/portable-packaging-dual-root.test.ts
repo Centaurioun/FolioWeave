@@ -149,7 +149,7 @@ async function buildSignedRunPackage(params: {
     },
   } as unknown as NativePublishingEngineReceipt;
 
-  await recordNativeDelivery(root, key, receipt);
+  await recordNativeDelivery(root, key, receipt, { mode: 'explicit-unfenced', reason: 'unit-test' });
   const packed = await readNativeDelivery(root, key, runId, jobId, composed, 'package');
   assert.ok('file' in packed && packed.file);
   return { dir, runId, jobId, composed, packed };

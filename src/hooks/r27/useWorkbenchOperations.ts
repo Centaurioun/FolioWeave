@@ -24,6 +24,10 @@ import type {
   WorkspaceSnapshot,
 } from '../../lib/api.ts';
 import {
+  buildAISuggestionErrorBanner,
+  buildAISuggestionSuccessBanner,
+} from '../aiSuggestionBanners.ts';
+import {
   DIRTY_PLAN_ISSUE_SWITCH_BLOCKED_MESSAGE,
   evaluateIssuePlanSwitch,
   reconcileActiveIssuePlanSelection,
@@ -591,20 +595,10 @@ export function useWorkbenchOperations({
         ...prev,
         [articleId]: res.proposal,
       }));
-      setStatusBanner({
-        type: 'success',
-        text: `Gemini (${health?.aiProvider.configuredModel}) makale için mizanpaj arketipi önerisini üretti.`,
-      });
+      setStatusBanner(buildAISuggestionSuccessBanner(res.proposal, health?.aiProvider.configuredModel));
     } catch (err) {
       if (!op.isCurrent()) return;
-      const message = (err as Error).message;
-      setStatusBanner({
-        type: 'info',
-        text:
-          message === 'AI_CONSENT_CANCELLED'
-            ? 'Gemini isteği iptal edildi; hiçbir makale verisi gönderilmedi.'
-            : message,
-      });
+      setStatusBanner(buildAISuggestionErrorBanner(err));
     } finally {
       op.finish();
     }

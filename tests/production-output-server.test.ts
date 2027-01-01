@@ -77,7 +77,7 @@ test('production API creates and serves a persistent source-preserving package a
   assert.match(body.artifacts[0]?.sha256 ?? '', /^[a-f0-9]{64}$/);
 
   const downloaded = await fetch(`${target.baseUrl}/api/artifacts/${encodeURIComponent(body.artifacts[0]!.fileId)}/download`, {
-    headers: { 'X-FolioWeave-Local-Token': localToken },
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin', 'X-FolioWeave-Local-Token': localToken },
   });
   assert.equal(downloaded.status, 200);
   assert.equal(downloaded.headers.get('x-artifact-sha256'), body.artifacts[0]?.sha256);
@@ -102,7 +102,7 @@ test('production API creates and serves a persistent source-preserving package a
   assert.equal(render.status, 201);
   const reportBody = await render.json() as { artifacts: Array<{ fileId: string }> };
   const reportDownload = await fetch(`${target.baseUrl}/api/artifacts/${encodeURIComponent(reportBody.artifacts[0]!.fileId)}/download`, {
-    headers: { 'X-FolioWeave-Local-Token': localToken },
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin', 'X-FolioWeave-Local-Token': localToken },
   });
   assert.equal(reportDownload.headers.get('content-type'), 'application/json; charset=utf-8');
   assert.match(reportDownload.headers.get('content-disposition') ?? '', /\.json/);

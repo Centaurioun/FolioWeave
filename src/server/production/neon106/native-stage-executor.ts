@@ -28,7 +28,7 @@ import { compileArticleForComposition } from '../../compiled-manuscript-composit
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import { ProjectRepository } from '../../repository.ts';
-import { assertWriterFenceToken, getLeaseWriterFenceToken, tryAcquireProjectWriterLease } from '../../writer-authority.ts';
+import { assertWriterFenceToken, getLeaseWriterFenceToken, tryAcquireProjectWriterLease, type WriterFencePolicy } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { projectNativeWordStructures } from '../native-word-structures.ts';
@@ -926,6 +926,7 @@ export async function advanceNativeStage(
   const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
   if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
   try {
+    const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease.lease) };
     // The caller's read snapshot can predate acquisition of the writer lease.
     if (!options.runner) {
       repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
@@ -950,7 +951,7 @@ export async function advanceNativeStage(
     if (reason !== null && !skipRevision) throw new IssueError('STEP_CHANGED_RESUME_FIRST');
     const runDir = await ensurePrivateRunDir(root, selection.runRef);
     const { runner, hostIdentity } = await openStageRunner(root, options, ledger, nextStage);
-    const fence = getLeaseWriterFenceToken(lease.lease);
+    const fence = fencePolicy.token;
     const fencedRunner: AppleEventScriptRunner = async request => {
       assertWriterFenceToken(fence);
       const result = await runner(request);
@@ -960,7 +961,7 @@ export async function advanceNativeStage(
     assertWriterFenceToken(fence);
     const saved = await runWithNativeHostLock(
       { root, repo, selection, plan, composition, ledger, runDir, runner: fencedRunner, options },
-      { stage: nextStage, digest: currentDigest, hostIdentity }, STAGE_HANDLERS[nextStage],
+      { stage: nextStage, digest: currentDigest, hostIdentity, fencePolicy }, STAGE_HANDLERS[nextStage],
     );
     return {
       ...saved,
