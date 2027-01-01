@@ -1,3 +1,4 @@
+import {printImageType,validPrintSignature} from './print-images.ts';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
@@ -6,8 +7,8 @@ import { fingerprint } from './agent-proposal-store.ts';
 
 const MAX_INBOX_FILE_BYTES = 26214400n;
 const MAX_LINK_BYTES = 128n * 1024n * 1024n;
-const LINK_EXTENSION_PATTERN = /\.(pdf|png|jpe?g|ai|psd|tiff?)$/i;
-const ALLOWED_EXTENSION_PATTERN = /\.(docx|idml|pdf|png|jpe?g)$/i;
+const LINK_EXTENSION_PATTERN = /\.(pdf|png|jpe?g|ai|eps|psd|tiff?)$/i;
+const ALLOWED_EXTENSION_PATTERN = /\.(docx|idml|pdf|png|jpe?g|tiff?|psd|ai|eps)$/i;
 
 interface InboxSelectionRequest {
   readonly root: string;
@@ -219,6 +220,8 @@ export async function readInboxSelection(
   const bytes = await withInboxFile(ALLOWED_EXTENSION_PATTERN, MAX_INBOX_FILE_BYTES, readAllBytes, {
     root, workspace, name, reference, folders,
   });
+  const printMime=printImageType(name);
+  if(printMime && !validPrintSignature(printMime,bytes)) throw Error('INVALID_PRINT_IMAGE_SIGNATURE');
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
 }
 
@@ -263,4 +266,8 @@ export function fingerprintInboxLayout(
   return withInboxFile(/\.(indd|idml)$/i, MAX_LINK_BYTES, hashLink, {
     root, workspace, name, reference, folders,
   });
+}
+
+export function readInboxLayout(target: InboxFileTarget) {
+  return withInboxFile(/\.(indd|idml)$/i, MAX_LINK_BYTES, readAllBytes, target);
 }

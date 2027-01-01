@@ -9,7 +9,7 @@ import {
   scanArchiveXmlEntries,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import { parseDocxDocumentBody } from './document-body.ts';
 import { hasParagraphContent } from './paragraph-projection.ts';
 import {
   getChildren,
@@ -226,8 +226,6 @@ export async function parseDocxBuffer(
     }
   }
 
-  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
-
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
   const relEntries = parseRelationships(entries, 'word/document.xml');
 
@@ -235,7 +233,7 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap(entries, 'word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap(entries, 'word/endnotes.xml', 'endnote');
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
+  const docTree = parseDocxDocumentBody(decodedXmlEntries);
   const bodyChildren = extractDocumentBodyChildren(docTree);
 
   const state = createDocxAccountingState(relEntries, footnoteDataById, endnoteDataById);
@@ -281,12 +279,13 @@ export async function parseDocxBuffer(
 
   emitTrailingNotes(state);
 
-  const headlineSeg = state.segments.find((s) => s.role === 'headline') ?? state.segments[0];
+  const headlineSeg = state.segments.find((s) => s.role === 'headline' && s.charCount > 0 && s.text.trim());
   const subtitleSeg = state.segments.find((s) => s.role === 'subtitle') ?? null;
   const bylineSeg = state.segments.find((s) => s.role === 'byline') ?? null;
 
-  const title =
-    headlineSeg?.text?.trim()?.slice(0, 180) || options.fileName.replace(/\.docx$/i, '');
+  // Only the fallback excerpt is bounded. An authored title can be longer.
+  const excerpt = state.segments[0]?.text.trim().slice(0, 180).replace(/[\uD800-\uDBFF]$/u, '');
+  const title = headlineSeg?.text.trim() || excerpt || options.fileName.replace(/\.docx$/i, '');
   const editorialType = inferEditorialType(state.segments);
   const lossAccounting = buildLossAccounting(state, embeddedMediaCount);
 
