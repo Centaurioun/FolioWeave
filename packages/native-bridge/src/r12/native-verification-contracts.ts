@@ -108,6 +108,7 @@ export const NativeComposedInspectionReportSchema = z.object({
   operation: z.literal('inspect-composed-document'),
   recomposed: z.boolean().optional(),
   graphicMeasurements: z.array(z.object({
+    mediaKind: z.enum(['raster','placed-artwork','unknown']).optional(),
     pageId: NullableNativeIdSchema,
     bounds: BoundsTupleSchema.nullable(),
     effectivePpi: z.tuple([z.number().finite().positive(), z.number().finite().positive()]).nullable(),

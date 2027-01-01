@@ -32,7 +32,6 @@ export interface RoleSlotObservationSummary {
   observationCount: number;
   slotIds: string[];
 }
-
 export interface SignatureBylineDuplicationReport {
   detected: boolean;
   bylineSlotIds: string[];
@@ -74,6 +73,14 @@ const positiveOrUndefined = (value: number | null): number | undefined =>
 const clampedRatioOrUndefined = (value: number | null): number | undefined =>
   value === null ? undefined : Math.max(0, Math.min(1, value));
 
+function resolveThreadWordCapacity(
+  thread: ExtractedSpreadFeatures['threads'][number],
+): number | null {
+  return thread.spreadWordCapacity !== undefined
+    ? thread.spreadWordCapacity
+    : thread.estimatedWordCapacity;
+}
+
 function isMultiSignalInterview(
   spread: ExtractedSpreadFeatures,
   isSpread: boolean,
@@ -81,7 +88,10 @@ function isMultiSignalInterview(
 ): boolean {
   if (!isSpread || !spread.occupancy.hasHeroImage) return false;
   if (!observedRoles.has('pullquote')) return false;
-  const substantialThreads = spread.threads.filter((t) => t.estimatedWordCapacity >= 150);
+  const substantialThreads = spread.threads.filter((t) => {
+    const cap = resolveThreadWordCapacity(t);
+    return cap !== null && cap >= 150;
+  });
   return substantialThreads.length >= 2;
 }
 
@@ -102,17 +112,36 @@ function classifySpreadContentRole(
   if (styleRoleHint === 'poetry') return 'poetry';
   if (styleRoleHint === 'review') return 'review';
   if (!isSpread) return 'column';
-  if (capacity > 1500 || (hasTableEvidence && capacity >= 600)) return 'dossier';
+  const hasLargeThread = spread.threads.some(
+    (t) => t.estimatedWordCapacity !== null && t.estimatedWordCapacity > 1500,
+  );
+  if (hasLargeThread || capacity > 1500) return 'dossier';
+  if (hasTableEvidence && capacity >= 600) return 'dossier';
   return 'essay';
 }
 
-function collectSpreadFrameIds(spread: ExtractedSpreadFeatures): string[] {
-  const frameIds = [
-    spread.titleZone.titleFrameId,
-    ...spread.threads.flatMap((t) => t.frameIdsOrdered),
-    ...spread.occupancy.frames.map((f) => f.frameId),
-  ].filter((id): id is string => Boolean(id));
-  return [...new Set(frameIds)].sort();
+interface PrimaryTextFrame {
+  storyId: string;
+  frameId: string;
+  pageId?: string;
+}
+
+function collectSpreadFrames(spread: ExtractedSpreadFeatures) {
+  const ids = new Set(spread.occupancy.frames.map((frame) => frame.frameId));
+  if (spread.titleZone.titleFrameId) ids.add(spread.titleZone.titleFrameId);
+  let primaryFrame: PrimaryTextFrame | undefined;
+  for (const thread of spread.threads) {
+    // Older features can establish local frame membership only for single-spread stories.
+    const frames = thread.spreadFrames ?? (thread.continuationType === 'cross-spread'
+      ? []
+      : thread.frameIdsOrdered.map((frameId) => ({ frameId, pageId: spread.pages[0]?.pageId })));
+    for (const frame of frames) {
+      ids.add(frame.frameId);
+      primaryFrame ??= { ...frame, storyId: thread.storyId };
+    }
+  }
+  const pageId = spread.titleZone.pageId ?? (primaryFrame ? primaryFrame.pageId : spread.pages[0]?.pageId);
+  return { frameIds: [...ids].sort(), primaryFrame, pageId };
 }
 
 function toNormalizedImageSlot(
@@ -163,10 +192,17 @@ function buildImageSlots(
   return slots;
 }
 
+interface SpreadSlotContext {
+  observedRoles: ReadonlySet<string>;
+  hasFootnoteEvidence: boolean;
+  hasTableEvidence: boolean;
+  primaryFrame?: PrimaryTextFrame;
+  pageId?: string;
+}
+
 function buildHeadlineSlot(
   spread: ExtractedSpreadFeatures,
-  primaryPageId: string,
-  observedRoles: ReadonlySet<string>,
+  context: SpreadSlotContext,
 ): ArchetypeSlot | null {
   if (spread.titleZone.availability === 'observed' && spread.titleZone.normalizedBounds) {
     return {
@@ -180,13 +216,13 @@ function buildHeadlineSlot(
       pageId: spread.titleZone.pageId ?? undefined,
     };
   }
-  if (!observedRoles.has('headline')) return null;
+  if (!context.observedRoles.has('headline')) return null;
   return {
     slotId: `slot-headline-${spread.spreadId}`,
     role: 'headline',
     isRequired: true,
     relativeBounds: null,
-    pageId: primaryPageId,
+    ...(context.pageId ? { pageId: context.pageId } : {}),
   };
 }
 
@@ -200,11 +236,10 @@ function resolveDetectedTextSlotRole(role: string, styleName: string): Archetype
 
 function buildObservedTextRoleSlots(
   spread: ExtractedSpreadFeatures,
-  primaryPageId: string,
   emittedRoles: Set<ArchetypeSlot['role']>,
+  primaryFrame?: PrimaryTextFrame,
 ): ArchetypeSlot[] {
   const slots: ArchetypeSlot[] = [];
-  const primaryStoryFrame = spread.threads[0]?.frameIdsOrdered[0];
 
   for (const detected of spread.typography.detectedRoles) {
     const slotRole = resolveDetectedTextSlotRole(detected.role, detected.styleName);
@@ -218,8 +253,8 @@ function buildObservedTextRoleSlots(
       ...(slotRole === 'body-flow' && spread.grid.columnCount !== null
         ? { columnSpan: spread.grid.columnCount }
         : {}),
-      ...(primaryStoryFrame ? { targetFrameId: primaryStoryFrame } : {}),
-      pageId: primaryPageId,
+      ...(primaryFrame ? { targetFrameId: primaryFrame.frameId } : {}),
+      ...(primaryFrame?.pageId ? { pageId: primaryFrame.pageId } : {}),
     });
   }
   return slots;
@@ -227,13 +262,11 @@ function buildObservedTextRoleSlots(
 
 function buildSupplementarySlots(
   spread: ExtractedSpreadFeatures,
-  primaryPageId: string,
-  hasFootnoteEvidence: boolean,
-  hasTableEvidence: boolean,
+  context: SpreadSlotContext,
   emittedRoles: Set<ArchetypeSlot['role']>,
 ): ArchetypeSlot[] {
   const slots: ArchetypeSlot[] = [];
-  const primaryStoryFrame = spread.threads[0]?.frameIdsOrdered[0];
+  const { primaryFrame, hasFootnoteEvidence, hasTableEvidence, pageId } = context;
 
   if (spread.threads.length > 0 && !emittedRoles.has('body-flow')) {
     emittedRoles.add('body-flow');
@@ -243,8 +276,8 @@ function buildSupplementarySlots(
       isRequired: true,
       relativeBounds: null,
       columnSpan: spread.grid.columnCount ?? undefined,
-      targetFrameId: primaryStoryFrame,
-      pageId: primaryPageId,
+      ...(primaryFrame ? { targetFrameId: primaryFrame.frameId } : {}),
+      ...(primaryFrame?.pageId ? { pageId: primaryFrame.pageId } : {}),
     });
   }
 
@@ -260,7 +293,7 @@ function buildSupplementarySlots(
       role: zone.role,
       isRequired: false,
       relativeBounds: null,
-      pageId: primaryPageId,
+      ...(pageId ? { pageId } : {}),
     });
   }
   return slots;
@@ -268,15 +301,12 @@ function buildSupplementarySlots(
 
 function buildSpreadSlots(
   spread: ExtractedSpreadFeatures,
-  primaryPageId: string,
-  observedRoles: ReadonlySet<string>,
-  hasFootnoteEvidence: boolean,
-  hasTableEvidence: boolean,
+  context: SpreadSlotContext,
 ): ArchetypeSlot[] {
   const slots: ArchetypeSlot[] = [];
   const emittedRoles = new Set<ArchetypeSlot['role']>();
 
-  const headlineSlot = buildHeadlineSlot(spread, primaryPageId, observedRoles);
+  const headlineSlot = buildHeadlineSlot(spread, context);
   if (headlineSlot) {
     slots.push(headlineSlot);
     emittedRoles.add(headlineSlot.role);
@@ -284,10 +314,8 @@ function buildSpreadSlots(
 
   const boundedPages = spread.pages.filter((page) => page.pageBounds !== null);
   slots.push(...buildImageSlots(spread, boundedPages));
-  slots.push(...buildObservedTextRoleSlots(spread, primaryPageId, emittedRoles));
-  slots.push(
-    ...buildSupplementarySlots(spread, primaryPageId, hasFootnoteEvidence, hasTableEvidence, emittedRoles),
-  );
+  slots.push(...buildObservedTextRoleSlots(spread, emittedRoles, context.primaryFrame));
+  slots.push(...buildSupplementarySlots(spread, context, emittedRoles));
   return slots;
 }
 
@@ -408,8 +436,8 @@ export function deriveArchetypeFromSpread(
   if (spread.pages.length === 0 || spread.pages.length > 2) return null;
   const primary = spread.pages[0]!;
   const isSpread = spread.pages.length >= 2;
-  const uniqueFrameIds = collectSpreadFrameIds(spread);
-  if (!primary.pageBounds || uniqueFrameIds.length === 0) return null;
+  const { frameIds, primaryFrame, pageId } = collectSpreadFrames(spread);
+  if (!primary.pageBounds || frameIds.length === 0) return null;
 
   const observedRoles = new Set(spread.typography.detectedRoles.map((r) => r.role));
   const hasTableEvidence =
@@ -419,8 +447,11 @@ export function deriveArchetypeFromSpread(
   const hasStoryEvidence =
     spread.threads.length > 0 || spread.typography.detectedRoles.length > 0;
 
-  const capacity = spread.threads.reduce((sum, t) => sum + t.estimatedWordCapacity, 0);
-  const wordCapacityEstimate = capacity > 0 ? capacity : null;
+  const measuredCapacities = spread.threads
+    .map(resolveThreadWordCapacity)
+    .filter((value): value is number => value !== null && value > 0);
+  const capacity = measuredCapacities.reduce((sum, value) => sum + value, 0);
+  const wordCapacityEstimate = measuredCapacities.length > 0 && capacity > 0 ? capacity : null;
   const contentRole = classifySpreadContentRole(
     spread,
     isSpread,
@@ -428,22 +459,21 @@ export function deriveArchetypeFromSpread(
     hasTableEvidence,
     capacity,
   );
-  const slots = buildSpreadSlots(
-    spread,
-    primary.pageId,
+  const slots = buildSpreadSlots(spread, {
     observedRoles,
     hasFootnoteEvidence,
     hasTableEvidence,
-  );
-
+    primaryFrame,
+    pageId,
+  });
   const provenance: LayoutProvenance = {
     issueId,
     issueFileName: fileName,
     sourceSha256: sha256,
     spreadId: spread.spreadId,
-    pageId: spread.titleZone.pageId ?? primary.pageId,
-    storyId: spread.threads[0]?.storyId,
-    frameIds: uniqueFrameIds,
+    pageId,
+    storyId: primaryFrame?.storyId,
+    frameIds,
     extractedAt: options.extractedAt ?? DETERMINISTIC_EXTRACTION_TIMESTAMP,
     reviewLifecycleStatus: 'inferred',
   };

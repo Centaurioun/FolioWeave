@@ -203,14 +203,14 @@ test('multi-style probe spread produces non-null typography, 2-column body grid,
   assert.equal(emptyGrid.columnWidthPt, null);
 });
 
-test('threading uses usableFrameBounds, scales density by typography, and reports 0 capacity on null bounds', () => {
+test('threading uses usableFrameBounds, scales density by typography, and reports null capacity on null bounds', () => {
   const story = makeStory({ storyId: 'st-1', wordCount: 300, appliedParagraphStyles: ['Body'] });
   const nullFrame = makeFrame({ frameId: 'tf-null', parentStoryId: 'st-1', bounds: null });
   const [nullThread] = extractStoryThreading([story], [nullFrame]);
-  assert.equal(nullThread.estimatedWordCapacity, 0);
-  assert.equal(nullThread.estimatedCharacterCapacity, 0);
+  assert.equal(nullThread.estimatedWordCapacity, null);
+  assert.equal(nullThread.estimatedCharacterCapacity, null);
 
-  // Rotated raw-object polygon must be rejected by usableFrameBounds -> 0 capacity
+  // Rotated raw-object polygon must be rejected by usableFrameBounds -> null capacity
   const rotatedFrame = makeFrame({
     frameId: 'tf-rot',
     parentStoryId: 'st-1',
@@ -229,7 +229,7 @@ test('threading uses usableFrameBounds, scales density by typography, and report
     },
   });
   const [rotatedThread] = extractStoryThreading([story], [rotatedFrame]);
-  assert.equal(rotatedThread.estimatedWordCapacity, 0);
+  assert.equal(rotatedThread.estimatedWordCapacity, null);
 
   // Density scales inversely with point size and leading
   const measuredFrame = makeFrame({ frameId: 'tf-ok', parentStoryId: 'st-1', bounds: { top: 0, left: 0, bottom: 500, right: 400 } });
@@ -241,7 +241,11 @@ test('threading uses usableFrameBounds, scales density by typography, and report
     primaryBodyPointSizePt: 12,
     primaryBodyLeadingPt: 18,
   });
-  assert.ok(smallType.estimatedWordCapacity > largeType.estimatedWordCapacity);
+  assert.ok(
+    smallType.estimatedWordCapacity !== null &&
+      largeType.estimatedWordCapacity !== null &&
+      smallType.estimatedWordCapacity > largeType.estimatedWordCapacity,
+  );
 });
 
 test('deriveArchetypeFromSpread emits structural slots, truthful table/footnote flags, and passes retrieval scoring & filters', () => {
@@ -445,10 +449,15 @@ test('deriveArchetypeFromSpread emits structural slots, truthful table/footnote 
   const scored = scoreCandidateArchetype(approvedCandidate, request);
   assert.equal(scored.factorBreakdown.structuralFit.score, 1.0);
 
-  // Zero-capacity spread reports wordCapacity: 'unknown'
+  // Zero/null-capacity spread reports wordCapacity: 'unknown'
   const zeroSpread = {
     ...features.spreads[0],
-    threads: features.spreads[0].threads.map((t) => ({ ...t, estimatedWordCapacity: 0, estimatedCharacterCapacity: 0 })),
+    threads: features.spreads[0].threads.map((t) => ({
+      ...t,
+      estimatedWordCapacity: null,
+      estimatedCharacterCapacity: null,
+      spreadWordCapacity: null,
+    })),
   };
   const zeroArch = deriveArchetypeFromSpread(zeroSpread, 'issue-0', 'zero.idml', 'b'.repeat(64), 'era-2026', 0)!;
   assert.equal(zeroArch.measurementAvailability?.wordCapacity, 'unknown');
