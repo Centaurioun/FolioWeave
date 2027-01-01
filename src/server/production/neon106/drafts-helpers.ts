@@ -26,8 +26,9 @@ export interface ImageFitChoice {
   frameRef: string;
   page: number;
   replacesLink: boolean;
-  ppi: number;
-  empty: number;
+  ppi: number | null;
+  empty: number | null;
+  requiresNativeFit?: true;
 }
 
 export interface ImageCandidate {
@@ -144,6 +145,16 @@ function scoreEligibleFits(ctx: {
     .sort((a, b) => a.empty - b.empty || b.ppi - a.ppi || a.frameRef.localeCompare(b.frameRef));
 }
 
+// A vector has no reliable raster PPI. Only accept an explicitly selected
+// frame and no empty-area constraint. Never rank it by fabricated dimensions.
+function pinnedVector(ctx:Parameters<typeof scoreEligibleFits>[0]):ImageFitChoice[] {
+  if(!ctx.row.frameRef || ctx.maximumEmptyPercent!==100) return [];
+  const entry=ctx.frames.find(frame=>frame.frameRef===ctx.row.frameRef);
+  if(!entry || !isFrameEligibleForRow({...ctx,entry})) return [];
+  return [{frameRef:entry.frameRef,page:entry.page,replacesLink:Boolean(entry.frame.linkedResourceUri),
+    ppi:null,empty:null,requiresNativeFit:true}];
+}
+
 export function buildImageCandidates(ctx: {
   repo: ProjectRepository;
   plan: IssuePlan;
@@ -166,7 +177,10 @@ export function buildImageCandidates(ctx: {
 
       const estimate = assets.get(row.sourceSha256)!;
       const pages = collectArticlePages(report, item.targetStoryId!);
-      const fits = scoreEligibleFits({ row, frames, pool, selected, pages, estimate, minimumPpi, maximumEmptyPercent });
+      const fitInput={row,frames,pool,selected,pages,estimate,minimumPpi,maximumEmptyPercent};
+      const mime=repo.getFile(row.fileId)?.mimeType;
+      const vector=mime==='application/illustrator' || mime==='image/x-eps';
+      const fits=vector?pinnedVector(fitInput):scoreEligibleFits(fitInput);
       return { row, fits };
     })
     .sort(

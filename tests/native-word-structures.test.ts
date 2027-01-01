@@ -1,3 +1,4 @@
+import { proofParagraphs } from '../src/server/production/word-proof.ts';
 import { normalizeRenderedFootnoteLabels, verifyOrderedPdfTextCoverage } from '../packages/native-bridge/src/r05/pdf-text-coverage.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -160,4 +161,125 @@ test('native template excludes only verified Word PAGE caches and holds authored
   assert.deepEqual((await projectSource(body, extras)).map(block => block.text), ['Asıl metin']);
   await assert.rejects(projectSource(body, extras, false), /REQUIRES_REVIEW/);
   await assert.rejects(projectSource(body, { ...extras, 'word/footer1.xml': footer.replace('5', 'Künye') }), /REQUIRES_REVIEW/);
+});
+
+test('Word repeating header rows retain their cell order and require a body',async()=>{
+  const head='<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>'+paragraph('Başlık')+'</w:tc></w:tr>';
+  const row='<w:tr><w:tc>'+paragraph('Metin')+'</w:tc></w:tr>';
+  const [table]=await projectSource('<w:tbl>'+head+row+'</w:tbl>');
+  assert.equal(table.headerRows,1);
+  assert.deepEqual(table.rows,[['Başlık'],['Metin']]);
+  await assert.rejects(projectSource('<w:tbl>'+row+head+'</w:tbl>'),/REQUIRES_REVIEW/);
+});
+
+test('endnote identity includes its kind and preserves paragraph breaks at a UTF-16 anchor', async () => {
+  const body = paragraph('Ö🙂</w:t><w:endnoteReference w:id="2"/><w:t>sonra');
+  const notes = '<w:endnotes xmlns:w="' + namespace + '"><w:endnote w:id="2">' +
+    '<w:p><w:r><w:endnoteRef/><w:t>Veri</w:t></w:r></w:p>' + paragraph('Devam') + '</w:endnote></w:endnotes>';
+  const [block] = await projectSource(body, { 'word/endnotes.xml': notes });
+  const displaced = notes.replace('<w:endnoteRef/><w:t>Veri</w:t>', '<w:t>Veri</w:t><w:endnoteRef/>');
+  await assert.rejects(projectSource(body, { 'word/endnotes.xml': displaced }), /REQUIRES_REVIEW/);
+  const custom = body.replace('w:id="2"', 'w:id="2" w:customMarkFollows="1"');
+  await assert.rejects(projectSource(custom, { 'word/endnotes.xml': notes }), /REQUIRES_REVIEW/);
+  assert.deepEqual(block.footnotes, [{ kind: 'endnote', text: 'Veri\nDevam', anchorUtf16: 3 }]);
+  await assert.rejects(projectSource(body, { 'word/endnotes.xml': notes.replace('w:id="2"', 'w:id="9"') }), /REQUIRES_REVIEW/);
+});
+
+test('nested tables preserve interleaved text and siblings in the PDF expectation', async () => {
+  const table = (inner: string) => '<w:tbl><w:tr><w:tc>' + inner + '</w:tc></w:tr></w:tbl>';
+  const [block] = await projectSource(table(paragraph('A') + table(paragraph('B')) +
+    paragraph('C') + table(paragraph('D') + table(paragraph('E')) + paragraph('F')) + paragraph('G')));
+  assert.deepEqual(block.nested?.map(child => child.anchorUtf16), [2, 5]);
+  assert.deepEqual(proofParagraphs(block), ['A\nB\nC\nD\nE\nF\nG']);
+});
+
+test('spans preserve physical grid coordinates and reject text in a continuation', async () => {
+  const span = (property: string, text: string) =>
+    '<w:tc><w:tcPr>' + property + '</w:tcPr>' + paragraph(text) + '</w:tc>';
+  const row = (cells: string) => '<w:tr>' + cells + '</w:tr>';
+  const table = (tail: string) => '<w:tbl>' + row(span('<w:gridSpan w:val="2"/>','Başlık')) +
+    row(span('<w:vMerge w:val="restart"/>','A') + span('','B')) +
+    row(span('<w:vMerge/>',tail) + span('','C')) + '</w:tbl>';
+  const [block] = await projectSource(table(''));
+  assert.deepEqual(block.rows, [['Başlık',''],['A','B'],['','C']]);
+  assert.deepEqual(block.merges, [{row:0,column:0,width:2,height:1},{row:1,column:0,width:1,height:2}]);
+  await assert.rejects(projectSource(table('Sakla')), /REQUIRES_REVIEW/);
+});
+
+test('web references preserve the original target and displayed text without fetching the URL', async () => {
+  const body = '<w:p><w:hyperlink r:id="rId1"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr>' +
+    '<w:t>İstanbul</w:t></w:r></w:hyperlink></w:p>';
+  const rels = (target:string) => ({'word/_rels/document.xml.rels':
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" ' +
+    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' +
+    target + '" TargetMode="External"/></Relationships>'});
+  const url = 'https://example.org/issue';
+  const [block] = await projectSource(body,rels(url));
+  assert.equal(block.text,'İstanbul');
+  assert.deepEqual(block.emphasis,[{startUtf16:0,endUtf16:8,underline:true,hyperlink:url}]);
+  await assert.rejects(projectSource(body,rels('file:///local')), /REQUIRES_REVIEW/);
+  await assert.rejects(projectSource(body), /REQUIRES_REVIEW/);
+});
+
+test('literal inline math remains in order and structured math stays under review', async () => {
+  const math = (value:string) => '<w:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:r><w:t>A</w:t></w:r><m:oMath>' +
+    value + '</m:oMath><w:r><w:t>B</w:t></w:r></w:p>';
+  const run = '<m:r><m:t>x+y</m:t></m:r>';
+  assert.equal((await projectSource(math(run)))[0].text,'Ax+yB');
+  await assert.rejects(projectSource(math('<m:f><m:num>'+run+'</m:num><m:den>'+run+'</m:den></m:f>')),/REQUIRES_REVIEW/);
+});
+
+test('static note fields retain their destination without evaluating dynamic instructions', async () => {
+  const note = async (instr:string) => {
+    const {bytes,compiled} = await fixture('<w:t>A</w:t></w:r><w:fldSimple w:instr="'+instr+'"><w:r><w:t>Web</w:t></w:r></w:fldSimple><w:r><w:t>B</w:t>');
+    return (await projectNativeWordStructures(bytes,compiled))[0].footnotes?.[0];
+  };
+  const value = await note(' HYPERLINK &quot;https://example.org/&quot; ');
+  assert.equal(value?.text,'AWebB');
+  assert.deepEqual(value?.emphasis,[{startUtf16:1,endUtf16:4,hyperlink:'https://example.org/'}]);
+  await assert.rejects(note('DATE'),/REQUIRES_REVIEW/);
+});
+
+test('source note numbering cannot be silently replaced by template defaults', async () => {
+  const body = '<w:p><w:r><w:t>A</w:t><w:endnoteReference w:id="1"/></w:r></w:p>';
+  const part = '<w:endnotes xmlns:w="'+namespace+'"><w:endnote w:id="1"><w:p><w:r><w:endnoteRef/><w:t>A</w:t></w:r></w:p></w:endnote></w:endnotes>';
+  const settings = '<w:settings xmlns:w="'+namespace+'"><w:endnotePr><w:numStart w:val="9"/></w:endnotePr></w:settings>';
+  const parts = {'word/endnotes.xml':part};
+  assert.equal((await projectSource(body,parts))[0].footnotes?.[0].text,'A');
+  assert.equal((await projectSource(body,{...parts,'word/settings.xml':settings}))[0].footnotes?.[0].startAt,9);
+  await assert.rejects(projectSource(body,{...parts,'word/settings.xml':settings.replace('9','0')}),/REQUIRES_REVIEW/);
+});
+
+test('native equation ranges preserve UTF-16 source positions and both script directions', async () => {
+  const run = (v:string)=>'<m:r><m:t>'+v+'</m:t></m:r>';
+  const power = '<m:sSup><m:e>'+run('x')+'</m:e><m:sup>'+run('2')+'</m:sup></m:sSup>';
+  const lower = '<m:sSub><m:e>'+run('y')+'</m:e><m:sub>'+run('12')+'</m:sub></m:sSub>';
+  const body = '<w:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:r><w:t>🪶</w:t></w:r><m:oMath>'+
+    power+run('+')+lower+'</m:oMath></w:p>';
+  const [block] = await projectSource(body);
+  assert.equal(block.text,'🪶x2+y12');
+  assert.deepEqual(block.emphasis,[
+    {startUtf16:3,endUtf16:4,position:'superscript'},
+    {startUtf16:6,endUtf16:8,position:'subscript'},
+  ]);
+});
+
+test('multi-run field links preserve formatting and stop at the exact cached boundary', async () => {
+  const url='https://example.org/';
+  const body='<w:p><w:fldSimple w:instr="HYPERLINK &quot;'+url+'&quot;"><w:r><w:t>İ</w:t></w:r>'+
+    '<w:r><w:rPr><w:i/></w:rPr><w:t>ki</w:t></w:r></w:fldSimple><w:r><w:t>!</w:t></w:r></w:p>';
+  const [block]=await projectSource(body);
+  assert.equal(block.text,'İki!');
+  assert.deepEqual(block.emphasis,[
+    {startUtf16:0,endUtf16:1,hyperlink:url},
+    {startUtf16:1,endUtf16:3,hyperlink:url,italic:true},
+  ]);
+});
+
+test('only author-locked metadata is materialized from its exact cache', async () => {
+  const body='<w:p><w:fldSimple w:instr="DATE" w:fldLock="true"><w:r><w:t>Ocak</w:t></w:r></w:fldSimple></w:p>';
+  assert.equal((await projectSource(body))[0].text,'Ocak');
+  for (const invalid of [body.replace('true','false'),body.replace('DATE','PAGE'),body.replace('DATE','INCLUDETEXT'),body.replace('Ocak','')]) {
+    await assert.rejects(projectSource(invalid),/REQUIRES_REVIEW/);
+  }
 });

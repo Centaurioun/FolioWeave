@@ -236,7 +236,7 @@ test('planned raster QC requires normal links and measured PPI, while vector gra
       linkSummary: {total: normal, normal, embedded: 0, modified: 0, missing: 0, unknown: 0},
       graphicMeasurements: [
         {pageId: '12', bounds: null, effectivePpi: ppi === null ? null : [ppi, ppi]},
-        {pageId: '12', bounds: null, effectivePpi: null},
+        {pageId: '12', bounds: null, mediaKind:'placed-artwork', effectivePpi: null},
       ],
     };
     const runner: AppleEventScriptRunner = async () => ({ parsedResult, stdout: '', resultJson: JSON.stringify(parsedResult),
@@ -248,7 +248,10 @@ test('planned raster QC requires normal links and measured PPI, while vector gra
   assert.equal((await check(2, null)).errorCode, 'NATIVE_IMAGE_QC_FAILED');
   assert.equal((await check(2, 299)).errorCode, 'NATIVE_IMAGE_QC_FAILED');
   assert.equal((await check(2, 300, false)).errorCode, 'NATIVE_FONT_VERIFICATION_FAILED');
-  assert.equal((await check(2, 300)).status, 'completed');
+  const passed = await check(2, 300);
+  assert.equal(passed.status, 'completed');
+  assert.ok(passed.imageQc.warnings.some(w => w.startsWith('ARTWORK_INTERNAL_PPI_UNVERIFIED:page=')));
+  assert.ok(passed.imageQc.warnings.some(w => w.startsWith('FONT_STATUS:')));
 });
 
 test('only identical legacy staging rows deduplicate, conflicting rows and duplicate dispatches fail before any write', async t => {

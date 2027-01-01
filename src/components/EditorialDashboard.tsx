@@ -39,7 +39,7 @@ export function EditorialDashboard({
         <div className="flex flex-wrap items-center gap-3 shrink-0">
           <FileUploadButton
             label="Gerçek Dosya Yükle (.idml, .docx, .pdf)"
-            accept=".idml,.docx,.pdf,.png,.jpg,.indd,.zip"
+            accept=".idml,.docx,.pdf,.png,.jpg,.jpeg,.tif,.tiff,.psd,.ai,.eps,.indd,.zip"
             disabled={isBusy}
             statusId={statusBanner ? 'global-status-banner' : undefined}
             onSelectFile={handleUploadFile}
