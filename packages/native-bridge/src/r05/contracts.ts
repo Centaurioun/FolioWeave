@@ -90,6 +90,12 @@ export interface NativePdfProofRequest {
   readonly timeoutMs?: number;
   readonly minPageCount?: number;
   readonly expectedTextParagraphs?: readonly string[];
+  readonly expectedFootnoteParagraphs?: readonly string[];
+  readonly expectedTextBoxParagraphGroups?: readonly (readonly string[])[];
+  readonly inlineFootnoteAnchors?: readonly {
+    readonly text: string;
+    readonly anchorsUtf16: readonly number[];
+  }[];
   readonly pdfInspector?: PdfFileInspector;
   readonly popplerSearchDirs?: readonly string[];
   readonly prohibitCustomInspector?: boolean;

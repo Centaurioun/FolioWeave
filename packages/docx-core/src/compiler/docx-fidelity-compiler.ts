@@ -7,7 +7,7 @@ import {
 } from '../../../idml-core/src/index.ts';
 import { buildDocxContentLedgerFromEntries, type ContentLedgerBlock, type DocxContentLedger } from '../content-ledger.ts';
 import type { OrderedXmlNode } from '../ooxml-traversal.ts';
-import { parseSafeDocxXml } from '../safe-xml-parser.ts';
+import { parseDocxDocumentBody } from '../document-body.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
@@ -349,7 +349,7 @@ export async function compileDocxFidelity(
     throw new Error('GECERSIZ_DOCX_YAPISI: Arşivde "word/document.xml" bulunamadı.');
   }
   const decodedXmlEntries = scanArchiveXmlEntries(entries);
-  const parsedDoc = parseSafeDocxXml<XmlNode[]>(decodedXmlEntries.get('word/document.xml')!, 'word/document.xml');
+  const parsedDoc = parseDocxDocumentBody(decodedXmlEntries);
 
   const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
     { entries, sourceBytesSha256: initialHash, byteLength: docxBuffer.length, parsedDocumentXml: parsedDoc },
