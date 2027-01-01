@@ -122,7 +122,7 @@ export async function startCliInMemoryMcpServer(
     inbox: Boolean(inbox),
   };
   registerIssueWorkflow(server, read, workflowSettings);
-  registerProduction(server, read, workflowSettings, submit);
+  registerProduction(server, read, workflowSettings, submit, env);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
   if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
