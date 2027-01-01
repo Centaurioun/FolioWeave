@@ -109,6 +109,8 @@ export interface ExtractedStoryThreading {
   estimatedWordCapacity: number | null;
   estimatedCharacterCapacity: number | null;
   spreadWordCapacity?: number | null;
+  /** Visible frames on this spread in story order. frameIdsOrdered spans the full story. */
+  spreadFrames?: Array<{ frameId: string; pageId?: string }>;
 }
 
 export interface ExtractedSpreadFeatures {

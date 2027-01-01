@@ -1,5 +1,6 @@
 import { IdmlInspectionReport } from '../../../contracts/src/index.ts';
 import { extractPageGeometries } from './geometry.ts';
+import { resolveFramePage } from './geometry-evidence.ts';
 import { extractGridStructure } from './grids.ts';
 import { extractWhitespaceMetrics } from './whitespace.ts';
 import { extractTypographyHierarchy } from './typography.ts';
@@ -19,6 +20,32 @@ export { extractTypographyHierarchy } from './typography.ts';
 export { extractImageOccupancy } from './occupancy.ts';
 export { extractTitlePlacementZones } from './zones.ts';
 export { extractStoryThreading, computeWordsPerPt2 } from './threading.ts';
+
+function projectThreadsToSpread(
+  threads: ExtractedSpreadFeatures['threads'],
+  textFrames: IdmlInspectionReport['textFrames'],
+  pages: ExtractedSpreadFeatures['pages'],
+  typography: ExtractedSpreadFeatures['typography'],
+): ExtractedSpreadFeatures['threads'] {
+  const byId = new Map(textFrames.map((frame) => [frame.frameId, frame]));
+  return threads.flatMap((thread) => {
+    const frames = thread.frameIdsOrdered.flatMap((id) => {
+      const frame = byId.get(id);
+      return frame?.parentStoryId === thread.storyId ? [frame] : [];
+    });
+    if (!frames.length) return [];
+    return [{
+      ...thread,
+      spreadFrames: frames.filter((frame) => frame.isVisible).map((frame) => ({
+        frameId: frame.frameId,
+        pageId: resolveFramePage(frame, pages)?.pageId,
+      })),
+      spreadWordCapacity: thread.continuationType === 'cross-spread'
+        ? estimateFrameCapacity(frames, typography).wordCapacity
+        : thread.estimatedWordCapacity,
+    }];
+  });
+}
 
 export function extractPublicationLayoutFeatures(
   report: IdmlInspectionReport
@@ -42,7 +69,6 @@ export function extractPublicationLayoutFeatures(
     const spread = docSpreads[spreadIdx];
     const textFrames = report.textFrames.filter((f) => f.spreadId === spread.spreadId);
     const imageFrames = report.imageFrames.filter((f) => f.spreadId === spread.spreadId);
-    const spreadFrameIds = new Set(textFrames.map((f) => f.frameId));
 
     const pages = extractPageGeometries(spread, textFrames, imageFrames);
     const grid = extractGridStructure(textFrames, report.styles, pages);
@@ -50,23 +76,7 @@ export function extractPublicationLayoutFeatures(
     const typography = extractTypographyHierarchy(report.stories, report.styles, textFrames);
     const occupancy = extractImageOccupancy(imageFrames, pages);
     const titleZone = extractTitlePlacementZones(textFrames, pages);
-    const threads = publicationThreads
-      .filter((thread) => thread.frameIdsOrdered.some((frameId) => spreadFrameIds.has(frameId)))
-      .map((thread) => {
-        if (thread.continuationType !== 'cross-spread') {
-          return {
-            ...thread,
-            spreadWordCapacity: thread.estimatedWordCapacity,
-          };
-        }
-        const threadFrameIds = new Set(thread.frameIdsOrdered);
-        const spreadThreadFrames = textFrames.filter((f) => threadFrameIds.has(f.frameId));
-        const spreadCapacity = estimateFrameCapacity(spreadThreadFrames, typography);
-        return {
-          ...thread,
-          spreadWordCapacity: spreadCapacity.wordCapacity,
-        };
-      });
+    const threads = projectThreadsToSpread(publicationThreads, textFrames, pages, typography);
 
     spreadFeaturesPush: spreadsFeatures.push({
       spreadId: spread.spreadId,

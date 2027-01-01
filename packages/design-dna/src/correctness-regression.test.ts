@@ -185,8 +185,8 @@ test('ambiguous or missing image page ownership does not fall back to a differen
   assert.equal(extractImageOccupancy([image],pages).imageOccupancyRatio,null);
 });
 
-test('two-spread threaded story preserves cross-spread continuation without double-counting spread capacity', () => {
-  const report = {
+function crossSpreadReport(withBodyStyle = false) {
+  return {
     fileId: 'issue-cross-spread',
     fileName: 'cross-spread.idml',
     sha256: 'c'.repeat(64),
@@ -224,7 +224,7 @@ test('two-spread threaded story preserves cross-spread continuation without doub
         wordCount: 250,
         paragraphCount: 5,
         sampleExcerpt: 'Feature lead',
-        appliedParagraphStyles: [],
+        appliedParagraphStyles: withBodyStyle ? ['p-body'] : [],
         appliedCharacterStyles: [],
         referencedByFrameIds: ['tf-1', 'tf-2', 'tf-3'],
         referencedOnSpreadIds: ['spread-1', 'spread-2'],
@@ -275,10 +275,14 @@ test('two-spread threaded story preserves cross-spread continuation without doub
       },
     ],
     imageFrames: [],
-    styles: [],
+    styles: withBodyStyle ? [
+      { styleId: 'p-body', name: 'Body', kind: 'paragraph', basedOn: null, fontFamily: 'Serif', pointSize: 10, leading: '14pt' },
+    ] : [],
   };
+}
 
-  const features = extractPublicationLayoutFeatures(report as never);
+test('two-spread threaded story preserves cross-spread continuation without double-counting spread capacity', () => {
+  const features = extractPublicationLayoutFeatures(crossSpreadReport() as never);
   assert.equal(features.spreads.length, 2);
 
   const [spread1, spread2] = features.spreads;
@@ -307,6 +311,40 @@ test('two-spread threaded story preserves cross-spread continuation without doub
   assert.equal(arch2.metrics.wordCapacityEstimate, 420);
   assert.equal(arch1.measurementAvailability?.wordCapacity, 'estimated');
   assert.equal(arch2.measurementAvailability?.wordCapacity, 'estimated');
+});
+
+test('cross-spread text slots and provenance use only visible local frames in story order', () => {
+  const report = crossSpreadReport(true);
+  // A continuation may start on the right page of the next spread.
+  const continuation = report.spreads[1];
+  continuation.pageCount = 2;
+  continuation.pages.unshift({
+    pageId: 'blank', name: 'blank', appliedMaster: null, geometricBounds: { top: 0, left: -600, bottom: 800, right: 0 },
+  });
+  report.textFrames.reverse();
+  const [spread1, spread2] = extractPublicationLayoutFeatures(report as never).spreads;
+  const arch1 = deriveArchetypeFromSpread(spread1, report.fileId, report.fileName, report.sha256, 'era-1', 0)!;
+  const arch2 = deriveArchetypeFromSpread(spread2, report.fileId, report.fileName, report.sha256, 'era-1', 1)!;
+  const body1 = arch1.slots.find((slot) => slot.role === 'body-flow');
+  const body2 = arch2.slots.find((slot) => slot.role === 'body-flow');
+  assert.deepEqual([body1?.targetFrameId, body1?.pageId], ['tf-1', 'p1']);
+  assert.deepEqual([body2?.targetFrameId, body2?.pageId], ['tf-3', 'p3']);
+  assert.deepEqual(arch1.provenance.frameIds, ['tf-1', 'tf-2']);
+  assert.deepEqual(arch2.provenance.frameIds, ['tf-3']);
+  assert.equal(arch2.provenance.pageId, 'p3');
+});
+
+test('a hidden thread head and an unresolved page do not supply text slot targets', () => {
+  const report = crossSpreadReport(true);
+  report.textFrames[0].isVisible = false;
+  report.textFrames[1].pageId = 'not-on-this-spread';
+  const [spread] = extractPublicationLayoutFeatures(report as never).spreads;
+  const arch = deriveArchetypeFromSpread(spread, report.fileId, report.fileName, report.sha256, 'era-1', 0)!;
+  const body = arch.slots.find((slot) => slot.role === 'body-flow');
+  assert.equal(body?.targetFrameId, 'tf-2');
+  assert.equal(body?.pageId, undefined);
+  assert.deepEqual(arch.provenance.frameIds, ['tf-2']);
+  assert.equal(arch.provenance.pageId, undefined);
 });
 
 test('missing frame bounds return null thread capacity, unknown archetype word capacity, and honest retrieval diagnostic', () => {
