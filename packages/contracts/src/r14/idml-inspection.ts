@@ -204,6 +204,7 @@ export const IdmlValidationFindingSchema = z.object({
     'UNDECLARED_SPREAD_ENTRY',
     'UNLINKED_IMAGE_ASSET',
     'ARCHIVE_SECURITY_NOTICE',
+    'UNDECLARED_SPREAD_ENTRY',
   ]),
   message: z.string().min(1),
   targetId: z.string().optional(),

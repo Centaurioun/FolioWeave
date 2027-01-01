@@ -245,3 +245,18 @@ export function getRenderStatusPresentation(
     notice: null,
   };
 }
+
+export interface ExportRenderStatusPresentation {
+  toneClassName: string;
+  fallbackJobState: string;
+  nativeVerificationNote: string | null;
+}
+
+export function describeExportRenderStatus(status: string): ExportRenderStatusPresentation {
+  const presentation = getRenderStatusPresentation(status);
+  return {
+    toneClassName: presentation.statusClassName,
+    fallbackJobState: presentation.panelState,
+    nativeVerificationNote: presentation.notice,
+  };
+}
