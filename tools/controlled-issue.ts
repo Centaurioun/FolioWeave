@@ -1,10 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { z } from 'zod';
-import { isNativeRunStep, RUN_STEPS, type RunStep } from '../src/server/production/neon106/run-storage.ts';
+import { NativeRunControls, nativeRecoveryTool } from '../src/server/mcp/neon106/native-stage-input.ts';
+import { isNativeRunStep, NATIVE_RUN_STEPS, RUN_STEPS, type RunStep } from '../src/server/production/neon106/run-storage.ts';
 import { RunSelection } from '../src/server/production/run.ts';
 
 const stages = z.enum(RUN_STEPS);
+const nativeStages = z.enum(NATIVE_RUN_STEPS);
+const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const controlled = RunSelection.extend({
   allowedStages: z
     .array(stages)
@@ -13,10 +16,9 @@ const controlled = RunSelection.extend({
     .default([...stages.options]),
   waitSeconds: z.number().int().min(0).max(900).default(0),
   maxProposals: z.number().int().min(1).max(RUN_STEPS.length).default(RUN_STEPS.length),
-  nativeDocumentId: z.union([z.number().int().positive(), z.string().trim().min(1).max(160)]).optional(),
-  nativeDocumentPath: z.string().trim().min(1).max(1024).nullable().optional(),
+  expectedFirstDigest: hash.optional(),
+  ...NativeRunControls.shape,
 });
-const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const state = RunSelection.extend({
   readyToPropose: z.boolean(),
   publicationApproved: z.literal(false),
@@ -44,18 +46,62 @@ const ProposalReplySchema = z.object({
     .passthrough(),
 });
 
-const NativeReplySchema = z.object({
+const NativeProposalReplySchema = z.object({
   projectId: z.string(),
   runRef: z.string(),
-  stage: stages,
+  stage: nativeStages,
   requestId: hash,
   state: z.string(),
   requiresOperatorApproval: z.literal(true).optional(),
   publicationApproved: z.literal(false),
 });
 
+const NativeRecordReplySchema = z.object({
+  projectId: z.string(),
+  runRef: z.string(),
+  stage: nativeStages,
+  record: z.object({ stage: nativeStages, status: z.string() }).passthrough(),
+  nextStage: nativeStages.nullable(),
+  publicationApproved: z.literal(false),
+});
+
+const NativeReplySchema = z.union([NativeProposalReplySchema, NativeRecordReplySchema]);
+
+// Save, reopen, export and verification together can exceed the SDK's minute.
+const NATIVE_STAGE_TIMEOUT_MS = 300_000;
+
+function nativeTimeout(name: string, args: Record<string, unknown>) {
+  if (name === 'advance_native_stage') return NATIVE_STAGE_TIMEOUT_MS;
+  if (name !== 'run_controlled_issue' || !Array.isArray(args.allowedStages)) return;
+  const allowed = new Set(args.allowedStages);
+  const count = NATIVE_RUN_STEPS.filter(stage => allowed.has(stage)).length;
+  if (!count) return;
+  // The MCP loop defaults to one submission and can also wait up to 40s for
+  // the editor. Only distinct allowed native steps can consume a stage budget.
+  const limit = typeof args.maxProposals === 'number' && Number.isSafeInteger(args.maxProposals)
+    && args.maxProposals > 0 ? args.maxProposals : 1;
+  return 60_000 + NATIVE_STAGE_TIMEOUT_MS * Math.min(count, limit);
+}
+
+export class NativeOutcomeUnknown extends Error {
+  constructor(readonly resume: z.infer<typeof RunSelection> | undefined) {
+    super('NATIVE_STAGE_OUTCOME_UNKNOWN');
+  }
+}
+
+export async function callCliTool(client: Pick<Client, 'callTool'>, name: string, args: Record<string, unknown>) {
+  const timeout = nativeTimeout(name, args);
+  try {
+    return await client.callTool({ name, arguments: args }, undefined, timeout ? { timeout } : undefined);
+  } catch (error) {
+    if (!timeout) throw error;
+    // A transport failure does not establish whether the host completed a write.
+    throw new NativeOutcomeUnknown(RunSelection.strip().safeParse(args).data);
+  }
+}
+
 async function invoke(client: Client, name: string, args: Record<string, unknown>) {
-  const reply = await client.callTool({ name, arguments: args });
+  const reply = await callCliTool(client, name, args);
   const content = reply.content;
   if (!Array.isArray(content) || content.length !== 1 || content[0].type !== 'text') {
     throw new Error('INVALID_RUN_REPLY');
@@ -76,8 +122,8 @@ type StepSnapshot = {
 
 export type ControlledIssueResult =
   | StepSnapshot
-  | (StepSnapshot & { stop: 'stage-not-permitted' })
-  | (StepSnapshot & { stage: RunStep | undefined; error: string; next: 'get_native_bridge_status' })
+  | (StepSnapshot & { stop: 'stage-not-permitted' | 'step-changed'; next: 'resume_issue_run' })
+  | (StepSnapshot & { stage: RunStep | undefined; error: string; next: ReturnType<typeof nativeRecoveryTool> })
   | (Omit<StepSnapshot, 'view'> & { view: Record<string, unknown>; next: 'resume_issue_run' })
   | {
       projectId: string;
@@ -87,7 +133,7 @@ export type ControlledIssueResult =
       nextStage: RunStep | null;
       proposed: number;
       publicationApproved: false;
-      next: 'resume_issue_run';
+      next: 'resume_issue_run' | 'inspect_native_stages';
       resume: { projectId: string; runRef: string };
       allowedStages: RunStep[];
       remainingProposals: number;
@@ -159,10 +205,36 @@ async function executeNativeStageStep(
       ...selection,
       expectedDigest: view.expectedDigest,
       stage: view.stage,
-      ...(config.nativeDocumentId !== undefined ? { nativeDocumentId: config.nativeDocumentId } : {}),
-      ...(config.nativeDocumentPath !== undefined ? { nativeDocumentPath: config.nativeDocumentPath } : {}),
+      ...NativeRunControls.parse(config),
     });
     const reply = NativeReplySchema.parse(raw);
+    if (reply.projectId !== selection.projectId || reply.runRef !== selection.runRef) {
+      throw new Error('RUN_SELECTION_CHANGED');
+    }
+    if (reply.stage !== view.stage) throw new Error('RUN_STAGE_CHANGED');
+    if ('record' in reply) {
+      if (reply.record.stage !== view.stage) throw new Error('RUN_STAGE_CHANGED');
+      sent.add(reply.stage);
+      const failed = reply.record.status !== 'completed' && reply.record.status !== 'skipped';
+      if (!failed && sent.size < config.maxProposals && reply.nextStage) {
+        return { continueLoop: true };
+      }
+      return {
+        continueLoop: false,
+        output: {
+          ...selection,
+          stage: reply.stage,
+          nativeRecord: reply.record,
+          nextStage: reply.nextStage,
+          proposed: sent.size,
+          publicationApproved: false,
+          next: failed ? 'inspect_native_stages' : 'resume_issue_run',
+          resume: selection,
+          allowedStages: config.allowedStages,
+          remainingProposals: config.maxProposals - sent.size,
+        },
+      };
+    }
     sent.add(reply.stage);
     return {
       continueLoop: false,
@@ -183,14 +255,16 @@ async function executeNativeStageStep(
       },
     };
   } catch (error) {
-    const code = error instanceof Error ? error.message : 'NATIVE_STAGE_UNAVAILABLE';
+    const code = error instanceof Error && /^[A-Z_]{3,80}$/.test(error.message)
+      ? error.message : 'NATIVE_STAGE_OUTCOME_UNKNOWN';
     return {
       continueLoop: false,
       output: {
         ...snapshot,
+        view: { ...view, readyToPropose: false, readyForNativeStage: false },
         stage: view.stage,
         error: code,
-        next: 'get_native_bridge_status',
+        next: nativeRecoveryTool(code),
       },
     };
   }
@@ -261,7 +335,13 @@ async function processSingleControlledIteration(params: {
     throw new Error('RUN_SELECTION_CHANGED');
   }
   const snapshot = buildStepSnapshot(config, view, sent.size);
-  if (!view.readyToPropose) {
+  // Native readiness is independent of proposal readiness. Manual views may
+  // offer native review, but only the automatic writer may dispatch here.
+  const native = view.stage && isNativeRunStep(view.stage);
+  const ready = native
+    ? view.readyForNativeStage && view.automaticLocal === true && view.requiresPairedEditor !== true
+    : view.readyToPropose;
+  if (!ready) {
     if (!canAutoWaitForEditor(view, until)) return { continueLoop: false, output: snapshot };
     stateRef.lastRequest = logWaitingRequest(view, stateRef.lastRequest);
     await delay(Math.min(stateRef.interval, Math.max(0, until - Date.now())));
@@ -269,14 +349,17 @@ async function processSingleControlledIteration(params: {
     return { continueLoop: true };
   }
   if (!isValidProposableStep(view)) throw new Error('REVIEW_STEP_REQUIRED');
+  if (!sent.size && config.expectedFirstDigest && config.expectedFirstDigest !== view.expectedDigest) {
+    return { continueLoop: false, output: { ...snapshot, stop: 'step-changed', next: 'resume_issue_run' } };
+  }
   if (!config.allowedStages.includes(view.stage!)) {
-    return { continueLoop: false, output: { ...snapshot, stop: 'stage-not-permitted' } };
+    return { continueLoop: false, output: { ...snapshot, stop: 'stage-not-permitted', next: 'resume_issue_run' } };
   }
   if (isStageSubmissionBlocked(view.stage!, sent, config, until)) {
     return { continueLoop: false, output: snapshot };
   }
   stateRef.interval = 1500;
-  return view.readyForNativeStage && isNativeRunStep(view.stage!)
+  return native
     ? executeNativeStageStep(client, config, view, sent)
     : executeProposalStep(client, config, view, sent);
 }
@@ -297,8 +380,8 @@ export async function controlledIssue(client: Client, input: unknown): Promise<C
 }
 
 export async function produceIssue(client: Client, name: string, input: unknown) {
-  const { recipe, waitSeconds, maxProposals, allowedStages } = controlled
-    .pick({ waitSeconds: true, maxProposals: true, allowedStages: true })
+  const { recipe, ...controls } = controlled
+    .omit({ projectId: true, runRef: true })
     .extend({ recipe: z.record(z.string(), z.unknown()) })
     .strict()
     .parse(input);
@@ -310,5 +393,5 @@ export async function produceIssue(client: Client, name: string, input: unknown)
       : z.object({ projectId: z.string() }).parse(recipe.source).projectId;
   if (selection.projectId !== expected) throw new Error('RUN_SELECTION_CHANGED');
   process.stderr.write(JSON.stringify({ ...selection, resume: 'issue auto' }) + '\n');
-  return controlledIssue(client, { ...selection, waitSeconds, maxProposals, allowedStages });
+  return controlledIssue(client, { ...selection, ...controls });
 }

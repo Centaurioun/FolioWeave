@@ -234,6 +234,7 @@ async function applySingleChangeToStory(ctx: {
   localReview: boolean;
   edits: RetouchEditRecord[];
   preserved: RetouchPreservedRecord[];
+  expectedByPosition?: Map<number, string[]>;
   reviewBytes: number;
 }): Promise<number> {
   const { repo, plan, base, session, eligible, flows, patched, change, localReview, edits, preserved } = ctx;
@@ -271,6 +272,7 @@ async function applySingleChangeToStory(ctx: {
     : patchStoryParagraphs({ xml, beforeBlocks, afterBlocks, current, spans, position, localReview, edits, preserved, reviewBytes: ctx.reviewBytes });
   const { expectedMeta, expectedTexts } = resolveExpectedParagraphArrays(result, current);
   verifyPatchedParagraphs(result.xml, expectedMeta, expectedTexts, position);
+  ctx.expectedByPosition?.set(position, expectedTexts);
   patched.set(filePath, Buffer.from(result.xml));
   return result.reviewBytes;
 }
@@ -282,6 +284,7 @@ async function applyAllIdmlChanges(params: {
   session: IdmlSession;
   changes: NonNullable<IssuePlan['derivedFrom']>['changes'];
   localReview: boolean;
+  expectedByPosition?: Map<number, string[]>;
 }) {
   const { repo, plan, base, session, changes, localReview } = params;
   const eligible = eligibleStories(session.report);
@@ -303,6 +306,7 @@ async function applyAllIdmlChanges(params: {
       localReview,
       edits,
       preserved,
+      expectedByPosition: params.expectedByPosition,
       reviewBytes,
     });
   }
@@ -326,6 +330,18 @@ async function loadValidatedRetouchSession(repo: ProjectRepository, input: z.inf
     throw new IssueError('RETURNED_IDML_UNREADABLE');
   }
   return { plan, base, file, session, changes: origin.changes };
+}
+
+// Private execution input only. The public preview must never return the
+// merged manuscript or accept the live document as the reference text.
+export async function nativeRevisionInput(repo: ProjectRepository, input: z.infer<typeof RetouchSelection>) {
+  const source = await loadValidatedRetouchSession(repo, input);
+  const expectedByPosition = new Map<number, string[]>();
+  const { edits, preserved } = await applyAllIdmlChanges({
+    repo, ...source, localReview: true, expectedByPosition,
+  });
+  if (!edits.length) throw new IssueError('NO_TEXT_EDITS');
+  return { edits, preserved, expectedByPosition };
 }
 
 export async function retouchedLayout(

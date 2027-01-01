@@ -35,7 +35,7 @@ import {
   proposalBaseline,
   type ArchiveSource,
 } from './agent-proposal-actions.ts';
-import { prepareNativeStageProposal } from './production/neon106/native-run-stages.ts';
+import { prepareNativeStageProposal } from './production/neon106/native-run-resolution.ts';
 import type { ProjectRepository } from './repository.ts';
 
 type ProposalActor = (req: Request) => string | undefined;

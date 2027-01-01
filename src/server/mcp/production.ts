@@ -71,11 +71,11 @@ const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
   page: z.number().int().positive().max(10000),
 });
 
-async function handleProductionDoctor(read: RepoReader, settings: Settings) {
+async function handleProductionDoctor(read: RepoReader, settings: Settings, env: NodeJS.ProcessEnv) {
   const repo = await read().catch(() => null);
   const authorityStorage = inspectAuthorityStorage(join(settings.root, 'execution-authority-v1'));
   const automaticLocal =
-    (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode(process.env);
+    (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode(env);
   const approvalKeyConfigured = Boolean(await loadNativeApprovalKey({ dataRoot: settings.root }));
   const hostInventory = await inspectLocalInDesignHost(createMacOSHostInventorySource()).catch(() => null);
   const authorizationVerified = authorityStorage === 'present' && approvalKeyConfigured;
@@ -217,7 +217,8 @@ async function handleGetPagePreview(
 function registerDoctorAndBriefTools(
   server: McpServer,
   read: RepoReader,
-  settings: Settings
+  settings: Settings,
+  env: NodeJS.ProcessEnv,
 ): void {
   server.registerTool(
     'production_doctor',
@@ -227,7 +228,7 @@ function registerDoctorAndBriefTools(
       annotations: readHints,
       inputSchema: z.object({}).strict(),
     },
-    async () => handleProductionDoctor(read, settings)
+    async () => handleProductionDoctor(read, settings, env)
   );
 
   for (const name of ['prepare_issue', 'get_issue_progress', 'inspect_production_readiness']) {
@@ -656,12 +657,13 @@ export function registerProduction(
   server: McpServer,
   read: RepoReader,
   settings: Settings,
-  submit?: ProposalSubmitter
+  submit?: ProposalSubmitter,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   registerProductionGuide(server, settings);
   registerProductionDrafts(server, read, submit);
-  if (submit) registerProductionRuns(server, read, settings.root, submit);
-  registerDoctorAndBriefTools(server, read, settings);
+  if (submit) registerProductionRuns(server, read, settings.root, submit, env);
+  registerDoctorAndBriefTools(server, read, settings, env);
   registerManuscriptAndTailTools(server, read, settings);
   registerMediaAndLedgerTools(server, read, settings);
   registerPendingDecisionsTool(server, read, settings);
@@ -691,6 +693,6 @@ export function registerProduction(
   registerProofComparisonTools(server, read, settings, proof, submit);
   registerProofReviewAndSpreadTools(server, proof);
   registerProofStatusAndPageTools(server, proof);
-  registerNativeStageInspectionTools(server, read, settings);
-  if (submit) registerNativeStageExecutionTools(server, read, settings, submit);
+  registerNativeStageInspectionTools(server, read, settings, env);
+  if (submit) registerNativeStageExecutionTools(server, read, settings, submit, env);
 }

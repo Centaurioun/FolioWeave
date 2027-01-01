@@ -19,6 +19,7 @@ import {
   HostLockConflictError,
   acquireDurableHostLock,
 } from '../packages/native-bridge/src/durable-host-lock.ts';
+import { finishProposal } from '../src/server/agent-proposal-store.ts';
 import { startStdioMcpServer } from '../src/server/mcp/stdio.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
@@ -337,6 +338,11 @@ function createRevisionInspectingRunner(
         parsedResult: {
           ...res.parsedResult,
           stories: buildMockInspectedStories(activeStory, oldParagraphs, storyContents),
+          textFrames: (res.parsedResult.textFrames as Record<string, unknown>[]).map((frame) => ({
+            ...frame,
+            id: activeStory.referencedByFrameIds[0],
+            storyId: activeStory.storyId,
+          })),
         },
       };
     }
@@ -461,6 +467,14 @@ test('MCP advance_issue_run, run_controlled_issue, and advance_native_stage only
   assert.equal(controlledRun.view.publicationApproved, false);
   assert.equal(controlledRun.view.printReady, false);
   assert.ok(controlledRun.view.requestId);
+  await finishProposal(ctx.root, { requestId: controlledRun.view.requestId, state: 'declined' });
+
+  const beforeStageProposal = await inspectNativeStages(ctx.root, ctx.repo, {
+    projectId: ctx.projectId,
+    runRef: ctx.runRef,
+  });
+  assert.equal(beforeStageProposal.nextNativeStage, 'native_compose');
+  assert.ok(beforeStageProposal.expectedDigest);
 
   const submitted = await callMcp<{
     state: string;
@@ -471,6 +485,7 @@ test('MCP advance_issue_run, run_controlled_issue, and advance_native_stage only
   }>(ctx.client, 'advance_native_stage', {
     projectId: ctx.projectId,
     runRef: ctx.runRef,
+    expectedDigest: beforeStageProposal.expectedDigest,
     nativeDocumentPath: 'composed-working.idml',
   });
   assert.equal(submitted.state, 'pending');
@@ -483,7 +498,8 @@ test('MCP advance_issue_run, run_controlled_issue, and advance_native_stage only
     projectId: ctx.projectId,
     runRef: ctx.runRef,
   });
-  assert.equal(inspection.nextNativeStage, 'native_compose');
+  assert.equal(inspection.nextNativeStage, null);
+  assert.equal(inspection.reason, 'await-editor');
   assert.equal(inspection.nativeLayoutVerified, false);
 });
 
@@ -622,7 +638,7 @@ test('runNativeProofRenderStage and executeAllSelectiveRevisions populate canoni
   const oldParagraphs = ['First paragraph old', 'Second paragraph kept'];
   const newParagraphs = ['First paragraph revised', 'Second paragraph kept'];
   const ctx = await setupComposedRun(t, await buildMinimalDocx(oldParagraphs));
-  const popplerSearchDirs = await createPopplerFixture(ctx.root);
+  const popplerSearchDirs = await createPopplerFixture(ctx.root, newParagraphs);
   const { revRunRef, retouchedFile } = await prepareRevisedRunForProtectionTest(ctx, oldParagraphs, newParagraphs);
 
   const roRepo = new ProjectRepository(path.join(ctx.root, 'projects-v1'), undefined, { accessMode: 'read-only' });

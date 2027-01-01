@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
+import { join } from 'node:path';
+import type JSZip from 'jszip';
+import type { PackageEntry } from './restore-delivery.ts';
 
 export function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -70,4 +73,66 @@ export function verifyArtifactDigestAndSize(spec: { bytes: Buffer; sha256: strin
   if (sha256Hex(spec.bytes) !== spec.sha256) {
     throw new Error('NATIVE_ARTIFACT_CHANGED');
   }
+}
+
+export interface DesiredLinkAsset {
+  name: string;
+  sha256: string;
+  size?: number;
+  mtimeMs?: number;
+}
+
+export function isValidLinkMtimeMs(mtimeMs: number | undefined): mtimeMs is number {
+  if (mtimeMs === undefined || !Number.isSafeInteger(mtimeMs)) return false;
+  return mtimeMs >= Date.UTC(1980, 0) && mtimeMs < Date.UTC(2108, 0);
+}
+
+async function readAndCheckPackageEntryBytes(params: {
+  dir: string;
+  entry: DesiredLinkAsset;
+  maxBytes: number;
+}): Promise<{ bytes: Buffer; mtimeMs: number | undefined }> {
+  const { dir, entry, maxBytes } = params;
+  let mtimeMs: number | undefined;
+  const isLink = entry.name.startsWith('Links/');
+  const bytes = await readBounded({
+    captureTime: (ms) => { if (isLink) mtimeMs = ms; },
+    path: join(dir, entry.name),
+    limit: Math.min(maxBytes, entry.size ?? 128 * 1024 * 1024),
+  });
+  verifyArtifactDigestAndSize({ bytes, sha256: entry.sha256, size: entry.size });
+  if (isLink && !isValidLinkMtimeMs(mtimeMs)) throw new Error('INVALID_LINK_DATE');
+  if (entry.mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) throw new Error('LINK_DATE_CHANGED');
+  return { bytes, mtimeMs };
+}
+
+export async function includePackageAsset(params: {
+  dir: string;
+  entry: DesiredLinkAsset;
+  zip: JSZip;
+  expected: PackageEntry[];
+  included: Map<string, number | undefined>;
+  remaining: { bytes: number };
+  defaultDate: Date;
+}): Promise<void> {
+  const { dir, entry, zip, expected, included, remaining, defaultDate } = params;
+  if (included.has(entry.name)) {
+    if (entry.mtimeMs !== undefined && entry.mtimeMs !== included.get(entry.name)) {
+      throw new Error('LINK_DATE_CHANGED');
+    }
+    return;
+  }
+  const { bytes, mtimeMs } = await readAndCheckPackageEntryBytes({
+    dir,
+    entry,
+    maxBytes: remaining.bytes,
+  });
+  remaining.bytes -= bytes.length;
+  included.set(entry.name, mtimeMs);
+  expected.push({ name: entry.name, mtimeMs, sizeBytes: bytes.length, sha256: entry.sha256 });
+  zip.file(entry.name, bytes, {
+    date: mtimeMs === undefined ? defaultDate : new Date(mtimeMs),
+    createFolders: false,
+    compression: 'STORE',
+  });
 }

@@ -25,7 +25,6 @@ import {
   proposalStatus,
 } from './agent-proposal-store.ts';
 import { withProjectWriterOperation } from './writer-authority.ts';
-import { advanceNativeStage } from './production/neon106/native-stage-executor.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -453,6 +452,7 @@ async function applyAdvanceNativeStageAction(
   ctx: ProposalExecutionContext,
   action: Extract<ProposalAction, { kind: 'advance_native_stage' }>,
 ): Promise<ProposalReceipt> {
+  const { advanceNativeStage } = await import('./production/neon106/native-stage-executor.ts');
   const result = await advanceNativeStage(
     ctx.root,
     ctx.repo,

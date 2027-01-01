@@ -7,8 +7,11 @@ import {
 } from '../../../../packages/contracts/src/index.ts';
 import {
   COORDINATED_HOST_LOCK_PATH,
+  HostLockConflictError,
   withDurableHostLock,
+  type DurableHostLockHandle,
 } from '../../../../packages/native-bridge/src/durable-host-lock.ts';
+import { NativeHostLock } from '../../../../packages/native-bridge/src/host-lock.ts';
 import type {
   AdmissionClaimBinding,
   AdmissionClaimVerificationContext,
@@ -54,13 +57,23 @@ export interface NativeStageWorkerScope {
   readonly jobId: string;
 }
 
+export type NativeStageWorkerExecutionResult =
+  | { readonly record: NativeStageRecord }
+  | { readonly refusal: unknown };
+
 export interface ResolvedCoordinatedNativeStageRequest {
   readonly runDir: string;
   readonly stage: NativeRunStep;
+  readonly hostIdentity: string;
   readonly admissionBinding: AdmissionClaimBinding;
   readonly admissionContext: AdmissionClaimVerificationContext;
   readonly assertFresh: () => void;
-  readonly executeStage: (ids: { executionRunId: string; jobId: string }) => Promise<NativeStageRecord>;
+  readonly executeStage: (ids: {
+    executionRunId: string;
+    jobId: string;
+    hostIdentity: string;
+    lock: DurableHostLockHandle;
+  }) => Promise<NativeStageWorkerExecutionResult>;
   readonly binding: {
     readonly runId: string;
     readonly actorId: string;
@@ -81,6 +94,7 @@ export interface CoordinatedNativeStageWorkerOptions {
   ) => Promise<ResolvedCoordinatedNativeStageRequest>;
   readonly hostLockPath?: string;
   readonly onStageCompleted?: (record: NativeStageRecord) => void;
+  readonly onStageRefused?: (error: unknown) => void;
 }
 
 function sha256Hex(value: string): string {
@@ -137,10 +151,11 @@ async function runStageInsideDurableHostLock(params: {
   readonly canonicalWorkspaceRoot: string;
   readonly hostLockPath: string;
   readonly reservedLockId: string;
-}): Promise<NativeStageRecord> {
+}): Promise<{ record: NativeStageRecord } | { refusal: unknown }> {
   const { input, resolved, jobLifecycleHooks, canonicalWorkspaceRoot, hostLockPath, reservedLockId } = params;
-  const { binding, runDir, stage, assertFresh, executeStage } = resolved;
+  const { binding, runDir, stage, hostIdentity, assertFresh, executeStage } = resolved;
   let stageRecord: NativeStageRecord | undefined;
+  let refusalError: { error: unknown } | undefined;
 
   await withDurableHostLock(
     binding.authorityJobId,
@@ -149,14 +164,24 @@ async function runStageInsideDurableHostLock(params: {
       assertFresh();
       await jobLifecycleHooks.onBeforeDispatch({ jobId: binding.jobId, hostLockId, runDir });
       input.commitDispatchIntent({ jobId: binding.authorityJobId, hostLockId, runDir });
-      await lock.transitionState('dispatched', { stage, executionRunId: input.runId });
       try {
-        stageRecord = await executeStage({ executionRunId: input.runId, jobId: binding.jobId });
-        await lock.transitionState('response-received', {
-          stage,
-          status: stageRecord.status,
+        const outcome = await executeStage({
           executionRunId: input.runId,
+          jobId: binding.jobId,
+          hostIdentity,
+          lock,
         });
+        if ('refusal' in outcome) {
+          refusalError = { error: outcome.refusal };
+          const message = outcome.refusal instanceof Error ? outcome.refusal.message : String(outcome.refusal);
+          await jobLifecycleHooks.onFailed({
+            jobId: binding.jobId,
+            stage: 'dispatch-preflight',
+            error: message,
+          });
+          return;
+        }
+        stageRecord = outcome.record;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await jobLifecycleHooks.onUnknownOutcome({ jobId: binding.jobId, stage, error: message });
@@ -164,14 +189,17 @@ async function runStageInsideDurableHostLock(params: {
       }
       await reportStageJobOutcome(jobLifecycleHooks, binding.jobId, hostLockId, runDir, stageRecord);
     },
-    { workspaceRoot: canonicalWorkspaceRoot, lockFilePath: hostLockPath },
+    { workspaceRoot: canonicalWorkspaceRoot, lockFilePath: hostLockPath, hostIdentity, heartbeatIntervalMs: 0 },
     reservedLockId,
   );
 
+  if (refusalError) {
+    return { refusal: refusalError.error };
+  }
   if (!stageRecord) {
     throw new Error('COORDINATED_NATIVE_STAGE_DISPATCH_INCOMPLETE');
   }
-  return stageRecord;
+  return { record: stageRecord };
 }
 
 /**
@@ -199,7 +227,7 @@ export function createCoordinatedNativeStageWorker(
     });
 
     const canonicalWorkspaceRoot = await realpath(options.trustedDataRoot);
-    const stageRecord = await runStageInsideDurableHostLock({
+    const stageOutcome = await runStageInsideDurableHostLock({
       input,
       resolved,
       jobLifecycleHooks: options.jobLifecycleHooks,
@@ -207,9 +235,13 @@ export function createCoordinatedNativeStageWorker(
       hostLockPath,
       reservedLockId,
     });
+    if ('refusal' in stageOutcome) {
+      options.onStageRefused?.(stageOutcome.refusal);
+      return 'failed';
+    }
 
-    options.onStageCompleted?.(stageRecord);
-    return isStageFailureStatus(stageRecord.status) ? 'failed' : 'succeeded';
+    options.onStageCompleted?.(stageOutcome.record);
+    return isStageFailureStatus(stageOutcome.record.status) ? 'failed' : 'succeeded';
   };
 }
 
@@ -228,8 +260,15 @@ export interface CoordinatedNativeStageRunInput {
   readonly idmlSourceSha256: string;
   readonly derivativeArtifactId?: string;
   readonly runDir: string;
+  readonly hostIdentity: string;
   readonly hostLockPath?: string;
-  readonly executeStage: (ids: { executionRunId: string; jobId: string }) => Promise<NativeStageRecord>;
+  readonly fenceToken?: ReturnType<typeof getLeaseWriterFenceToken>;
+  readonly executeStage: (ids: {
+    executionRunId: string;
+    jobId: string;
+    hostIdentity: string;
+    lock: DurableHostLockHandle;
+  }) => Promise<NativeStageWorkerExecutionResult>;
   readonly writeTerminalLedger: (record: NativeStageRecord) => Promise<NativeStageLedger>;
 }
 
@@ -464,6 +503,7 @@ function createStageRunWorker(input: {
   readonly admissionBinding: AdmissionClaimBinding;
   readonly admissionContext: AdmissionClaimVerificationContext;
   readonly onStageCompleted: (record: NativeStageRecord) => void;
+  readonly onStageRefused: (error: unknown) => void;
 }): TrustedExecutionWorker<NativeStageWorkerScope> {
   const { params, stores, canonicalRoot, canonicalRunDir, authorityJobId, jobId } = input;
   const assertFresh = createExecutionDispatchFence(() => ({
@@ -484,11 +524,13 @@ function createStageRunWorker(input: {
     jobLifecycleHooks: createDurableJobLifecycleHooks(stores.jobStore),
     hostLockPath: params.hostLockPath,
     onStageCompleted: input.onStageCompleted,
+    onStageRefused: input.onStageRefused,
     resolveRequest: async (execution) => {
       assertFresh();
       return {
         runDir: canonicalRunDir,
         stage: params.stage,
+        hostIdentity: params.hostIdentity,
         admissionBinding: input.admissionBinding,
         admissionContext: input.admissionContext,
         assertFresh,
@@ -534,6 +576,7 @@ async function executeCoordinatedStageRun(
   });
 
   let completedRecord: NativeStageRecord | undefined;
+  let refusedError: { error: unknown } | undefined;
   const worker = createStageRunWorker({
     params,
     stores,
@@ -546,7 +589,19 @@ async function executeCoordinatedStageRun(
     onStageCompleted: (rec) => {
       completedRecord = rec;
     },
+    onStageRefused: (error) => {
+      refusedError = { error };
+    },
   });
+
+  const hostLockPath = params.hostLockPath ?? COORDINATED_HOST_LOCK_PATH;
+  const existingLock = await new NativeHostLock({ lockFilePath: hostLockPath, heartbeatIntervalMs: 0 }).inspect();
+  if (existingLock.locked && existingLock.payload) {
+    throw new HostLockConflictError(
+      `Host lock is already held by job ${existingLock.payload.jobId}`,
+      existingLock.payload,
+    );
+  }
 
   await new ExecutionCoordinator(createStageAuthorityPort(authority), worker).execute({
     runId: createdRun.runId,
@@ -554,6 +609,9 @@ async function executeCoordinatedStageRun(
     admissionId: authorityAdmission.admissionId,
   });
 
+  if (refusedError) {
+    throw refusedError.error;
+  }
   if (!completedRecord) {
     throw new IssueError('NATIVE_STAGE_EXECUTION_FAILED');
   }
@@ -561,6 +619,7 @@ async function executeCoordinatedStageRun(
     ...completedRecord,
     executionRunId: createdRun.runId,
     jobId: admitted.jobId,
+    hostIdentity: params.hostIdentity,
   };
   const savedLedger = await params.writeTerminalLedger(recordWithIds);
   return {
@@ -585,12 +644,14 @@ export async function runNativeStageInDaemonCoordinator(
   readonly executionRunId: string;
   readonly jobId: string;
 }> {
-  const leaseAttempt = await tryAcquireProjectWriterLease(params.root, { createRoot: false });
-  if (!leaseAttempt.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
+  const leaseAttempt = params.fenceToken
+    ? null
+    : await tryAcquireProjectWriterLease(params.root, { createRoot: false });
+  if (leaseAttempt && !leaseAttempt.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
 
   try {
     const canonicalRoot = await realpath(params.root);
-    const fenceToken = getLeaseWriterFenceToken(leaseAttempt.lease);
+    const fenceToken = params.fenceToken ?? getLeaseWriterFenceToken(leaseAttempt!.lease);
     const actorId = params.actorId ?? 'local-operator';
     const authority = openExecutionAuthority({
       dataRoot: path.join(canonicalRoot, 'execution-authority-v1'),
@@ -604,6 +665,8 @@ export async function runNativeStageInDaemonCoordinator(
       authority.close();
     }
   } finally {
-    await leaseAttempt.lease.release();
+    if (leaseAttempt?.acquired) {
+      await leaseAttempt.lease.release();
+    }
   }
 }

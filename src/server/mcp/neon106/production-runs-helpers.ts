@@ -1,16 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { IssueDraft, ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
+import { IssueDraft, ProposalHash, RelativeNativeArtifactRef } from '../../../../packages/contracts/src/agent-proposals.ts';
 import { sourceForPlan } from '../../agent-layout.ts';
 import { buildIssueDraft } from '../../agent-proposal-actions.ts';
 import { localDraftWriterRunning, fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
 import { IssueError } from '../../production/issue.ts';
-import { prepareNativeStageProposal } from '../../production/neon106/native-run-stages.ts';
+import { prepareNativeStageProposal } from '../../production/neon106/native-run-resolution.ts';
 import { isNativeRunStep, type RunStep } from '../../production/neon106/run-storage.ts';
 import { nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { bounded } from '../production-responses.ts';
 import type { registerAgentProposals } from '../agent-proposals.ts';
+import { type NativeRunControls } from './native-stage-input.ts';
 import { isExplicitAutoLocalMode } from '../standalone-auto-writer.ts';
 
 export const ImportedIssueSchema = IssueDraft.omit({ manuscripts: true }).extend({
@@ -55,6 +56,8 @@ interface ControlledIssueLoopParams {
   submit: ReturnType<typeof registerAgentProposals>;
   selection: z.infer<typeof RunSelection>;
   expectedFirstDigest?: string;
+  env: NodeJS.ProcessEnv;
+  nativeControls: z.infer<typeof NativeRunControls>;
   allowedStages: ReadonlyArray<RunStep>;
   waitSeconds: number;
   maxProposals: number;
@@ -121,14 +124,17 @@ function resolveUniqueImportedFile(
   return matches[0];
 }
 
-async function collectReceiptImportFiles(
-  repo: ProjectRepository,
-  root: string,
-  receiptId: string,
-  projectId: string,
-  files: ReadonlyArray<OverviewFile>,
-  state: { seenAssets: Set<string>; collected: CollectedImportAssets }
-): Promise<void> {
+interface ImportContext {
+  repo: ProjectRepository;
+  root: string;
+  projectId: string;
+  files: ReadonlyArray<OverviewFile>;
+  seenAssets: Set<string>;
+  collected: CollectedImportAssets;
+}
+
+async function collectReceiptImportFiles(state: ImportContext, receiptId: string): Promise<void> {
+  const { repo, root, projectId, files } = state;
   const receipt = await proposalStatus(root, receiptId);
   const { action } = await loadProposal(root, receiptId);
   if (!isAppliedProjectImport(receipt, action, projectId)) {
@@ -159,10 +165,10 @@ async function collectAssetsFromReceipts(
     layouts: [],
     images: [],
   };
-  const state = { seenAssets: new Set<string>(), collected };
+  const state = { repo, root, projectId: input.projectId, files, seenAssets: new Set<string>(), collected };
 
   for (const id of input.importRequests) {
-    await collectReceiptImportFiles(repo, root, id, input.projectId, files, state);
+    await collectReceiptImportFiles(state, id);
   }
   return collected;
 }
@@ -321,18 +327,20 @@ function canWaitForEditor(
   return Boolean(waitSeconds && Date.now() < end);
 }
 
-function isProposalAllowedToSubmit(params: {
-  actionKind: string;
-  proposed: ReadonlySet<string>;
-  maxProposals: number;
-  allowedStages: ReadonlyArray<string>;
-  waitSeconds: number;
-  end: number;
-}): boolean {
-  if (params.proposed.size >= params.maxProposals) return false;
-  if (params.proposed.has(params.actionKind)) return false;
-  if (!params.allowedStages.some((stage) => stage === params.actionKind)) return false;
-  return !hasWaitDeadlineExpired(params.waitSeconds, params.end);
+function submissionStop(
+  params: ControlledIssueLoopParams,
+  step: { stage: string; expectedDigest: string; view: unknown },
+  proposed: ReadonlySet<string>,
+  end: number,
+): LoopStepOutcome | null {
+  const firstDigest = proposed.size === 0 ? params.expectedFirstDigest : undefined;
+  if (firstDigest && firstDigest !== step.expectedDigest) {
+    return { kind: 'finish', view: { reason: 'step-changed', next: 'resume_issue_run' } };
+  }
+  const stop = { kind: 'finish' as const, view: step.view };
+  if (proposed.size >= params.maxProposals || proposed.has(step.stage)) return stop;
+  if (!params.allowedStages.some(stage => stage === step.stage)) return stop;
+  return hasWaitDeadlineExpired(params.waitSeconds, end) ? stop : null;
 }
 
 function isUnchangedProposalStep(
@@ -358,33 +366,44 @@ async function advanceNativeControlledStep(
   proposed: Set<string>,
   end: number,
 ): Promise<LoopStepOutcome> {
-  const stage = typeof view.stage === 'string' && isNativeRunStep(view.stage) ? view.stage : null;
-  const expectedDigest = typeof view.expectedDigest === 'string' ? view.expectedDigest : undefined;
-  if (!stage || !expectedDigest) return { kind: 'finish', view };
-  if (!proposed.size && params.expectedFirstDigest && expectedDigest !== params.expectedFirstDigest) {
-    return { kind: 'finish', view: { reason: 'step-changed', next: 'resume_issue_run' } };
-  }
-  const canSubmit = isProposalAllowedToSubmit({
-    actionKind: stage,
-    proposed,
-    maxProposals: params.maxProposals,
-    allowedStages: params.allowedStages,
-    waitSeconds: params.waitSeconds,
-    end,
-  });
-  if (!canSubmit) return { kind: 'finish', view };
+  const { stage, expectedDigest } = view;
+  if (typeof stage !== 'string' || !isNativeRunStep(stage)) return { kind: 'finish', view };
+  if (typeof expectedDigest !== 'string' || !expectedDigest) return { kind: 'finish', view };
+  const stop = submissionStop(params, { stage, expectedDigest, view }, proposed, end);
+  if (stop) return stop;
   try {
+    if (params.signal.aborted || hasWaitDeadlineExpired(params.waitSeconds, end)) {
+      return { kind: 'finish', view };
+    }
+    const {
+      allowLaunch,
+      nativeDocumentId,
+      nativeDocumentPath,
+      retouchedLayoutFileId,
+      retouchedLayoutSha256,
+    } = params.nativeControls;
     const prepared = await prepareNativeStageProposal(params.root, await params.read(), params.selection, {
       expectedDigest,
       stage,
+      nativeDocumentId,
+      nativeDocumentPath,
+      env: params.env,
     });
+    const validatedDocPath =
+      nativeDocumentPath === undefined || nativeDocumentPath === null
+        ? nativeDocumentPath
+        : RelativeNativeArtifactRef.parse(nativeDocumentPath);
     const response = await params.submit(randomUUID(), {
       kind: 'advance_native_stage',
       projectId: params.selection.projectId,
       runRef: params.selection.runRef,
       stage: prepared.stage,
       expectedDigest: prepared.expectedDigest,
-      allowLaunch: false,
+      allowLaunch,
+      ...(nativeDocumentId !== undefined ? { nativeDocumentId } : {}),
+      ...(validatedDocPath !== undefined ? { nativeDocumentPath: validatedDocPath } : {}),
+      ...(retouchedLayoutFileId !== undefined ? { retouchedLayoutFileId } : {}),
+      ...(retouchedLayoutSha256 !== undefined ? { retouchedLayoutSha256 } : {}),
     });
     if (response.isError) return { kind: 'reply', response };
     const receipt = JSON.parse(response.content[0]!.text) as { requestId?: string; state?: string };
@@ -417,6 +436,11 @@ async function advanceNativeControlledStep(
   }
 }
 
+function canAdvanceNativeStage(view: Record<string, unknown>): boolean {
+  if (view.requiresPairedEditor === true) return false;
+  return view.readyForNativeStage === true && view.automaticLocal === true;
+}
+
 async function advanceAwaitingEditorStep(
   params: ControlledIssueLoopParams,
   step: RunStepResult,
@@ -424,7 +448,7 @@ async function advanceAwaitingEditorStep(
   end: number,
 ): Promise<LoopStepOutcome> {
   const view = step.view as Record<string, unknown>;
-  if (view.readyForNativeStage === true && view.automaticLocal === true) {
+  if (canAdvanceNativeStage(view)) {
     return advanceNativeControlledStep(params, view, proposed, end);
   }
   if (!canWaitForEditor(view, params.waitSeconds, end)) {
@@ -443,7 +467,7 @@ async function advanceAwaitingEditorStep(
   if (receipt.state !== 'applied') {
     return { kind: 'finish', view: { reason: 'reconcile-request', receipt } };
   }
-  const next = await nextRunStep(params.root, await params.read(), params.selection);
+  const next = await nextRunStep(params.root, await params.read(), params.selection, params.env);
   return { kind: 'continue', step: next };
 }
 
@@ -454,20 +478,10 @@ async function advanceProposalStep(
   end: number
 ): Promise<LoopStepOutcome> {
   const { key, action, expectedDigest } = step.proposal;
-  if (!proposed.size && params.expectedFirstDigest && expectedDigest!==params.expectedFirstDigest) {
-    return {kind:'finish',view:{reason:'step-changed',next:'resume_issue_run'}};
-  }
-  const canSubmit = isProposalAllowedToSubmit({
-    actionKind: action.kind,
-    proposed,
-    maxProposals: params.maxProposals,
-    allowedStages: params.allowedStages,
-    waitSeconds: params.waitSeconds,
-    end,
-  });
-  if (!canSubmit) return { kind: 'finish', view: step.view };
+  const stop = submissionStop(params, { stage: action.kind, expectedDigest, view: step.view }, proposed, end);
+  if (stop) return stop;
 
-  const fresh = await nextRunStep(params.root, await params.read(), params.selection);
+  const fresh = await nextRunStep(params.root, await params.read(), params.selection, params.env);
   if (!isUnchangedProposalStep(fresh, expectedDigest, key)) {
     return { kind: 'finish', view: { reason: 'step-changed', next: 'resume_issue_run' } };
   }
@@ -478,13 +492,13 @@ async function advanceProposalStep(
   const response = await params.submit(key, fresh.proposal.action);
   if (response.isError) return { kind: 'reply', response };
   proposed.add(action.kind);
-  if (!params.waitSeconds) {
-    return {
-      kind: 'finish',
-      view: { stage: action.kind, receipt: JSON.parse(response.content[0].text) },
-    };
+  const receipt = JSON.parse(response.content[0].text);
+  const appliedLocally = step.view.automaticLocal === true && receipt.state === 'applied';
+  const continueAutomatically = appliedLocally && proposed.size < params.maxProposals;
+  if (!params.waitSeconds && !continueAutomatically) {
+    return { kind: 'finish', view: { stage: action.kind, receipt } };
   }
-  const next = await nextRunStep(params.root, await params.read(), params.selection);
+  const next = await nextRunStep(params.root, await params.read(), params.selection, params.env);
   return { kind: 'continue', step: next };
 }
 
@@ -492,7 +506,7 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
   const { root, read, selection, waitSeconds, signal } = params;
   const end = Date.now() + waitSeconds * 1000;
   const proposed = new Set<string>();
-  const automaticLocal = (await localDraftWriterRunning(root)) || isExplicitAutoLocalMode(process.env);
+  const automaticLocal = (await localDraftWriterRunning(root)) || isExplicitAutoLocalMode(params.env);
   const finish = (view: unknown) =>
     bounded({
       ...selection,
@@ -508,7 +522,7 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
       publicationApproved: false,
     });
 
-  let step = await nextRunStep(root, await read(), selection);
+  let step = await nextRunStep(root, await read(), selection, params.env);
   while (!signal.aborted) {
     const outcome = step.proposal
       ? await advanceProposalStep(params, { ...step, proposal: step.proposal }, proposed, end)
