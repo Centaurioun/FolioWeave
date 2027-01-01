@@ -38,7 +38,13 @@ const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
 const DEFAULT_STAGE_APPROVAL_TTL_MS = 10 * 60 * 1000;
 
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
-type CompositionRecord = IssueCompositionRecordV2 & { derivativeSha256: string };
+type CompositionRecord = {
+  readonly compositionId: string;
+  readonly idmlSourceFileId: string;
+  readonly idmlSourceSha256: string;
+  readonly derivativeSha256: string;
+  readonly derivativeArtifactId?: string | null;
+};
 
 export interface NativeStageApprovalClaim {
   readonly approvalId: string;

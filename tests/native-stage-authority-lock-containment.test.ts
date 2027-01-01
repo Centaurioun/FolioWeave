@@ -219,7 +219,10 @@ test('AC1 & AC2: advanceNativeStage fails closed without valid HMAC approval cla
     () => advanceNativeStage(ctx.root, ctx.repo, ctx.selection, {
       popplerSearchDirs,
       runner: countingRunner,
-      ...validClaim,
+      approvalId: validClaim.approvalId,
+      claimId: validClaim.claimId,
+      actorId: validClaim.actorId,
+      approvalSignature: validClaim.approvalSignature,
     }),
     /NATIVE_STAGE_APPROVAL_SIGNATURE_INVALID|ERR_DURABLE_CLAIM_STATE_INVALID|NATIVE_STAGE_APPROVAL_DIGEST_MISMATCH/,
   );
@@ -251,7 +254,7 @@ test('AC3: advanceNativeStage acquires COORDINATED_HOST_LOCK_PATH and fails clos
         runner: countingRunner,
         ...claim,
       }),
-      HostLockConflictError,
+      /NATIVE_HOST_BUSY/,
     );
     assert.equal(runnerCalls, 0);
 
@@ -348,12 +351,16 @@ test('AC5: native_proof_render passes non-empty canonical sourceFilesToProtect a
     return res;
   };
   const proofClaim = await issueApprovalForNextNativeStage({ root: ctx.root, repo: ctx.repo, selection: ctx.selection });
-  await withNativeStageTestTurn(() =>
-    assert.rejects(
-      () => advanceNativeStage(ctx.root, ctx.repo, ctx.selection, { popplerSearchDirs, runner: mutatingRunner, ...proofClaim }),
-      /KAYNAK_DEGISTI/,
-    ),
-  );
+  await withNativeStageTestTurn(async () => {
+    try {
+      await assert.rejects(
+        () => advanceNativeStage(ctx.root, ctx.repo, ctx.selection, { popplerSearchDirs, runner: mutatingRunner, ...proofClaim }),
+        /KAYNAK_DEGISTI/,
+      );
+    } finally {
+      await rm(COORDINATED_HOST_LOCK_PATH, { force: true });
+    }
+  });
 });
 
 test('AC6: ensurePrivateRunDir rejects symlinked directories, wrong UID, and permissive modes', async (t) => {
