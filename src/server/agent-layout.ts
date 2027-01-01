@@ -1,5 +1,7 @@
 import { resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 import { templateRemainders } from './template-remainders.ts';
+import { articlePlaceholder } from './template-targets.ts';
+import { isContentsPlaceholder } from './production/native-contents-target.ts';
 import { requireCurrentProfile } from './production/profile-identity.ts';
 import type { WordTransfer } from './word-template-transfer.ts';
 import type { z } from 'zod';
@@ -116,6 +118,7 @@ export function eligibleStories(report: IdmlInspectionReport) {
   const targets = new Map<string, { story: IdmlInspectionReport['stories'][number]; pages: string[] }>();
   for (const story of report.stories) {
     if (!isEligibleDocumentStory(story, counts.get(story.storyId))) continue;
+    if (isContentsPlaceholder(story)) continue;
     const pages = resolveEligibleStoryPages(story, visible);
     if (!pages) continue;
     targets.set(storyRef(report, story.storyId), { story, pages });
@@ -182,6 +185,11 @@ function applySingleArticleBinding(params: {
   assignments.delete(file.fileId);
   const target = targets.get(assignment.storyRef);
   if (!target || assignment.sourceSha256 !== file.sha256) throw new Error('UNSAFE_BINDING');
+  const position = articlePlaceholder(target.story);
+  if (position !== null && (position !== item.position ||
+      report.stories.filter(story => articlePlaceholder(story) === position).length !== 1)) {
+    throw new Error('UNSAFE_BINDING');
+  }
   if (used.has(target.story.storyId)) throw new Error('UNSAFE_BINDING');
   used.add(target.story.storyId);
   appendBoundTargetReview({ review, file, article, target });
