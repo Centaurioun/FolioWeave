@@ -82,6 +82,28 @@ function normalizeSuggestionName(value: string): string {
     .trim();
 }
 
+type EmphasisSuggestionTarget =
+  | { kind: 'direct'; key: BlockDirectEmphasisKey }
+  | { kind: 'character'; key: string };
+
+function addExactStyleSuggestion(
+  suggestion: EmphasisStyleSuggestion,
+  candidates: readonly { styleId: string; name: string; idSuffix: string }[],
+  target: EmphasisSuggestionTarget,
+  aliases: ReadonlySet<string>,
+): void {
+  const nameMatches = candidates.filter((item) => aliases.has(item.name));
+  const matches = nameMatches.length > 0 ? nameMatches : candidates.filter((item) => aliases.has(item.idSuffix));
+  const ids = [...new Set(matches.map((item) => item.styleId))];
+  const requirementKey = `${target.kind}:${target.key}`;
+  if (ids.length > 1) suggestion.ambiguous.push(requirementKey);
+  if (ids.length !== 1) return;
+
+  if (target.kind === 'direct') suggestion.direct[target.key] = ids[0]!;
+  else suggestion.characterStyles[target.key] = ids[0]!;
+  suggestion.basis[requirementKey] = nameMatches.length > 0 ? 'exact-style-name' : 'exact-style-id-suffix';
+}
+
 /** Suggest only unique exact name matches; suggestions never modify the palette themselves. */
 export function suggestEmphasisStyleMappings(input: {
   requirements: Pick<ArticleEmphasisRequirements, 'directEmphasisKeys' | 'characterStyles'> &
@@ -89,47 +111,27 @@ export function suggestEmphasisStyleMappings(input: {
   characterStyles: readonly (Pick<IdmlStyleRecord, 'styleId' | 'name'> & Partial<Pick<IdmlStyleRecord, 'kind'>>)[];
   existing: IssueEmphasisPaletteState;
 }): EmphasisStyleSuggestion {
-  const direct: EmphasisStyleSuggestion['direct'] = {};
-  const characterStyles: Record<string, string> = {};
-  const ambiguous: string[] = [];
-  const basis: EmphasisStyleSuggestion['basis'] = {};
+  const suggestion: EmphasisStyleSuggestion = { direct: {}, characterStyles: {}, ambiguous: [], basis: {} };
   const candidates = input.characterStyles
     .filter((style) => style.kind === undefined || style.kind === 'character')
     .map((style) => ({
-      style,
+      styleId: style.styleId,
       name: normalizeSuggestionName(style.name),
-      id: normalizeSuggestionName(style.styleId.split('/').at(-1) ?? style.styleId),
+      idSuffix: normalizeSuggestionName(style.styleId.split('/').at(-1) ?? style.styleId),
     }));
 
   for (const key of input.requirements.directEmphasisKeys) {
     if (input.existing.direct[key] || input.requirements.combinedRunKeys?.has(`direct:${key}`)) continue;
-    const aliases = EXACT_DIRECT_STYLE_NAMES[key];
-    const nameMatches = candidates.filter((item) => aliases.has(item.name));
-    const matches = nameMatches.length > 0 ? nameMatches : candidates.filter((item) => aliases.has(item.id));
-    const ids = [...new Set(matches.map((item) => item.style.styleId))];
-    if (ids.length === 1) {
-      direct[key] = ids[0]!;
-      basis[`direct:${key}`] = nameMatches.length > 0 ? 'exact-style-name' : 'exact-style-id-suffix';
-    }
-    else if (ids.length > 1) ambiguous.push(`direct:${key}`);
+    addExactStyleSuggestion(suggestion, candidates, { kind: 'direct', key }, EXACT_DIRECT_STYLE_NAMES[key]);
   }
 
   for (const sourceName of input.requirements.characterStyles) {
     if (input.existing.characterStyles[sourceName] || input.requirements.combinedRunKeys?.has(`character:${sourceName}`)) continue;
     const target = normalizeSuggestionName(sourceName);
     if (!target) continue;
-    const nameMatches = candidates.filter((item) => item.name === target);
-    const matches = nameMatches.length > 0 ? nameMatches : candidates.filter((item) => item.id === target);
-    const ids = [...new Set(matches.map((item) => item.style.styleId))];
-    if (ids.length === 1) {
-      characterStyles[sourceName] = ids[0]!;
-      basis[`character:${sourceName}`] = nameMatches.length > 0
-        ? 'exact-style-name'
-        : 'exact-style-id-suffix';
-    }
-    else if (ids.length > 1) ambiguous.push(`character:${sourceName}`);
+    addExactStyleSuggestion(suggestion, candidates, { kind: 'character', key: sourceName }, new Set([target]));
   }
-  return { direct, characterStyles, ambiguous, basis };
+  return suggestion;
 }
 
 /**
