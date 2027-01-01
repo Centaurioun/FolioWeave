@@ -21,6 +21,7 @@ import { readNativeDelivery } from '../../src/server/native-issue-delivery.ts';
 import { sha256Utf8NfcJson } from '../../src/server/approval-claim-journal.ts';
 import { strictJsonPreflightMiddleware } from '../../src/server/strict-json-preflight.ts';
 import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
+import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
 import { DOWNLOAD_CSP_HEADER, getCookie, type ServerRouteContext } from '../server-context.ts';
 import {
   editorNativeSelection,
@@ -527,7 +528,8 @@ async function handleNativeProofAccessRequest(
       input,
     });
     return res.json(access);
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'PROOF_SHARE_UNAVAILABLE' });
   }
 }
@@ -647,7 +649,8 @@ async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express
     const sessionStillValid = () =>
       ctx.localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId === auth.actor.actorId;
     return await dispatchNativeDeliveryResponse({ res, repository: ctx.repository, input, result, sessionStillValid });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'NATIVE_DELIVERY_UNAVAILABLE' });
   }
 }

@@ -24,7 +24,7 @@ import {
   loadProposal,
   proposalStatus,
 } from './agent-proposal-store.ts';
-import { withProjectWriterOperation, type WriterFencePolicy } from './writer-authority.ts';
+import { isProjectWriterAuthorityError, withProjectWriterOperation, type WriterFencePolicy } from './writer-authority.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -420,7 +420,8 @@ async function applyInboxIngestAction(
     try {
       const earlyReceipt = await ingestSingleInboxEntry(ctx, action, entry, progress);
       if (earlyReceipt) return earlyReceipt;
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return buildIngestReceipt(ctx, action, 'uncertain', progress);
     }
   }
@@ -572,7 +573,8 @@ export async function applyAutomaticProposal(
         claimed,
         input.composition,
       );
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       receipt = { requestId: input.requestId, state: 'uncertain' };
     }
     return finishProposal(input.root, receipt, input.fencePolicy);
