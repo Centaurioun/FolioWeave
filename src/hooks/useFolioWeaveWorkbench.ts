@@ -1,7 +1,8 @@
 import { useCallback, useRef, useState } from 'react';
-import type { AIArticleProposal } from '../../packages/contracts/src/index.ts';
+import type { AIArticleProposal, CompositionProfileRef } from '../../packages/contracts/src/index.ts';
 import type { DesignerWorkspaceSelection } from '../components/DesignerContextSummary.tsx';
 import { api, type WorkspaceSnapshot } from '../lib/api.ts';
+import { bindPlanCompositionProfileAction } from './workbenchCompositionActions.ts';
 import {
   evaluateNavigationRequest,
   evaluateProjectSwitch,
@@ -256,6 +257,22 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     ]
   );
 
+  const handleBindPlanCompositionProfile = useCallback(
+    (planId: string, expectedVersion: number, compositionProfileRef: CompositionProfileRef | null) =>
+      bindPlanCompositionProfileAction(
+        {
+          apiClient,
+          beginOperation: () => sessionController.beginOperation({ trackBusy: false }),
+          clearStatusBanner: () => setStatusBanner(null),
+          refreshWorkspace,
+        },
+        planId,
+        expectedVersion,
+        compositionProfileRef
+      ),
+    [apiClient, refreshWorkspace, sessionController]
+  );
+
   const session = sessionController.getCurrentSession();
   return {
     activeNav,
@@ -302,6 +319,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     handleCreateIssuePlan: operations.handleCreateIssuePlan,
     handleLoadIssuePlanTransitions: operations.handleLoadIssuePlanTransitions,
     handleSaveIssuePlan: operations.handleSaveIssuePlan,
+    handleBindPlanCompositionProfile,
     handlePreviewIssuePlanOptimization: operations.handlePreviewIssuePlanOptimization,
     handleComposeIssue: operations.handleComposeIssue,
     handleValidateOperation: operations.handleValidateOperation,

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   type CompiledManuscriptCompositionContract,
+  type CompositionProfileRef,
   type IssueCompositionRequest,
   type UploadedFileRecord,
   type VersionedIssuePlan,
@@ -20,6 +21,8 @@ export interface UseProposalConfirmationParams {
   plan: VersionedIssuePlan;
   sourceIdml: UploadedFileRecord | undefined;
   mode: ComposerMode;
+  producer?: 'existing-story-v1' | 'overflow-safe-v1';
+  profileRef?: CompositionProfileRef;
   articleReadiness: ArticleReadinessWithCompiled[];
   articleMappings: ComposerArticleMappings;
   issueEmphasisPalette: IssueEmphasisPaletteState;
@@ -40,6 +43,8 @@ export function useProposalConfirmation(params: UseProposalConfirmationParams) {
     plan,
     sourceIdml,
     mode,
+    producer,
+    profileRef,
     articleReadiness,
     articleMappings,
     issueEmphasisPalette,
@@ -116,6 +121,9 @@ export function useProposalConfirmation(params: UseProposalConfirmationParams) {
         sourceIdml,
         plan,
         mode,
+        ...(producer === 'overflow-safe-v1' && profileRef
+          ? { producer: 'overflow-safe-v1' as const, profileRef }
+          : {}),
         articleReadiness,
         articleMappings,
         issueEmphasisPalette,

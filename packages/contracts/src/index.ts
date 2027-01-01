@@ -5,6 +5,7 @@ export {
   type EditorialSlotRole,
   type ClassifyEditorialSlotRoleOptions,
 } from './style-normalization.ts';
+export { CompositionProfileCatalogItemSchema, type CompositionProfileCatalogItem } from './composition-profiles.ts';
 
 export { SCHEMA_VERSION } from './r14/schema-version.ts';
 

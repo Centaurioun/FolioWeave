@@ -5,6 +5,7 @@ import {
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
+  CompositionProfileCatalogItem,
   CompositionProfileRef,
   DesignEra,
   DesignProfile,
@@ -407,6 +408,12 @@ export const api = {
     return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
   },
 
+  getCompositionProfiles(signal?: AbortSignal): Promise<{ profiles: CompositionProfileCatalogItem[] }> {
+    return apiFetch('/api/composition-profiles', { cache: 'no-store', signal }).then((r) =>
+      handleJson<{ profiles: CompositionProfileCatalogItem[] }>(r)
+    );
+  },
+
   listProjects(signal?: AbortSignal): Promise<{ projects: ProjectRecord[] }> {
     return apiFetch('/api/projects', { signal }).then((r) => handleJson<{ projects: ProjectRecord[] }>(r));
   },
@@ -588,6 +595,7 @@ export const api = {
       status?: VersionedIssuePlan['status'];
       articles?: IssuePlanArticleItem[];
       sectionConstraints?: IssueSectionConstraint[];
+      compositionProfileRef?: CompositionProfileRef | null;
       reviewedTransition?: ReviewedSectionTransition;
     }
   ): Promise<{ plan: VersionedIssuePlan; warnings: string[]; transitionRecord?: IssuePlanTransitionAuditRecord }> {

@@ -49,6 +49,7 @@ export interface ComposerDraftSourceSectionProps {
   onCloseBlockInspection: () => void;
   onLoadMoreVisibleBlocks: () => void;
   controlsDisabled: boolean;
+  overflowControls?: React.ReactNode;
 }
 
 const DETAIL_SCROLL_KEYS = new Set(['PageDown', 'PageUp', 'Home', 'End', ' ']);
@@ -550,6 +551,7 @@ export function ComposerDraftSourceSection(props: ComposerDraftSourceSectionProp
     onCloseBlockInspection,
     onLoadMoreVisibleBlocks,
     controlsDisabled,
+    overflowControls,
   } = props;
 
   return (
@@ -573,6 +575,8 @@ export function ComposerDraftSourceSection(props: ComposerDraftSourceSectionProp
       />
 
       <ComposerModeFieldset mode={mode} onSelectMode={onSelectMode} controlsDisabled={controlsDisabled} />
+
+      {overflowControls}
 
       <PlannedArticlesFieldset
         plannedNonSampleArticles={plannedNonSampleArticles}

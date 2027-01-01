@@ -313,6 +313,13 @@ function parsePositiveColumnCount(tf: Record<string, any>): number | undefined {
   return Number.isFinite(columnCount) && columnCount > 0 ? columnCount : undefined;
 }
 
+function parseNonNegativeColumnGutterPt(tf: Record<string, any>): number | undefined {
+  const rawGutter = tf.TextFramePreference?.['@_TextColumnGutter'];
+  if (rawGutter === undefined || rawGutter === '') return undefined;
+  const columnGutterPt = Number(rawGutter);
+  return Number.isFinite(columnGutterPt) && columnGutterPt >= 0 ? columnGutterPt : undefined;
+}
+
 function maybeAddNestedTextFrameFinding(
   item: DiscoveredFrameItem,
   frameId: string,
@@ -344,6 +351,7 @@ function buildTextFrameRecord(params: {
   const tf = item.node;
   maybeAddNestedTextFrameFinding(item, frameId, entryPath, addFinding);
   const parentStoryId = normalizeOptionalRef(tf['@_ParentStory']);
+  const columnGutterPt = parseNonNegativeColumnGutterPt(tf);
   const { resolvedGeometry, bounds, worldBounds, pageAssignment, attributedPage } =
     resolveFramePageGeometry(tf, item.transformChain, pages);
   const { layerId, layerVisible } = resolveOptionalLayerVisibility(tf, layerVisibility);
@@ -375,6 +383,7 @@ function buildTextFrameRecord(params: {
     worldBounds,
     geometry: buildFrameGeometryMetadata(resolvedGeometry, worldBounds, pageAssignment),
     columnCount: parsePositiveColumnCount(tf),
+    ...(columnGutterPt !== undefined ? { columnGutterPt } : {}),
     layerId,
   };
 }

@@ -98,6 +98,7 @@ export const IdmlTextFrameRecordSchema = z.object({
   worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
   geometry: IdmlGeometryEvidenceSchema.optional(),
   columnCount: z.number().int().positive().optional(),
+  columnGutterPt: z.number().nonnegative().optional(),
   layerId: z.string().optional(),
 });
 

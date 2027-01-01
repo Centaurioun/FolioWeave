@@ -1,17 +1,24 @@
 import React from 'react';
 import {
+  type CompositionProfileRef,
   type IdmlStoryRecord,
   type IdmlStyleRecord,
+  type IdmlTextFrameRecord,
   type IssueCompositionRequest,
   type StructuredArticle,
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { buildComposerMappingContextKey } from './composerEmphasisPalette.ts';
+import {
+  type ComposerOverflowHandoff,
+  ComposerOverflowProfileSection,
+} from './ComposerOverflowControls.tsx';
+export type { ComposerOverflowHandoff };
 import { ComposerDeliverySection } from './r26/ComposerDeliverySection.tsx';
 import { ComposerDraftMappingSection } from './r26/ComposerDraftMappingSection.tsx';
 import { ComposerDraftSourceSection } from './r26/ComposerDraftSourceSection.tsx';
-import { COMPOSER_PANEL_CLASS } from './r26/composerTypes.ts';
+import { COMPOSER_INPUT_CLASS, COMPOSER_PANEL_CLASS } from './r26/composerTypes.ts';
 import { ComposerValidationSummarySection } from './r26/ComposerValidationSummarySection.tsx';
 import { useIssueComposerDraft } from './r26/useIssueComposerDraft.ts';
 
@@ -24,6 +31,9 @@ export interface EditableIssueComposerPanelProps {
   articles: StructuredArticle[];
   activeStories: IdmlStoryRecord[];
   styles: IdmlStyleRecord[];
+  textFrames?: IdmlTextFrameRecord[];
+  onBindCompositionProfile?: (profileRef: CompositionProfileRef | null) => Promise<void> | void;
+  overflowHandoff?: ComposerOverflowHandoff | null;
   confirmed: boolean;
   onConfirmationChange: (confirmed: boolean) => void;
   onCompose: (payload: IssueCompositionRequest) => Promise<void> | void;
@@ -45,6 +55,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     articles,
     activeStories,
     styles,
+    textFrames = [],
+    onBindCompositionProfile,
+    overflowHandoff = null,
     confirmed,
     onConfirmationChange,
     onCompose,
@@ -64,6 +77,9 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     articles,
     activeStories,
     styles,
+    textFrames,
+    onBindCompositionProfile,
+    overflowHandoff,
     confirmed,
     onConfirmationChange,
     onCompose,
@@ -81,7 +97,7 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
     draft.digestPending;
 
   return (
-    <section className="space-y-4" aria-labelledby="editable-composer-title">
+    <section ref={draft.panelSectionRef} className="space-y-4" aria-labelledby="editable-composer-title">
       <header className="flex flex-col gap-2 border-b border-[#E7E2D8] pb-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="mb-1 text-xs uppercase tracking-widest text-[#625C56]">Düzenlenebilir sayı oluşturucu</p>
@@ -135,6 +151,22 @@ const EditableIssueComposerPanelInner: React.FC<EditableIssueComposerPanelProps>
           onCloseBlockInspection={draft.closeBlockInspection}
           onLoadMoreVisibleBlocks={draft.loadMoreVisibleBlocks}
           controlsDisabled={controlsDisabled}
+          overflowControls={
+            <ComposerOverflowProfileSection
+              inputClass={COMPOSER_INPUT_CLASS}
+              plan={plan}
+              {...draft.overflowProfiles}
+              overflowPreflight={draft.overflowPreflight}
+              busy={draft.busy}
+              disabled={disabled}
+              canBindProfile={Boolean(onBindCompositionProfile)}
+              onSelectProducerOption={(value) => {
+                draft.overflowProfiles.setSelectedProducerOption(value);
+                draft.overflowProfiles.setBindingProfileError(null);
+              }}
+              onBindSelectedProfile={() => void draft.overflowProfiles.handleBindSelectedProfile()}
+            />
+          }
         />
 
         <ComposerDraftMappingSection
