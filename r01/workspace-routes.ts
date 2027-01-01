@@ -10,6 +10,7 @@ import { evaluateLiveNativeBridgeStatus } from '../packages/native-bridge/src/li
 import { getAIProviderStatus } from '../packages/ai-provider/src/index.ts';
 import { sanitizeFilename } from '../src/server/repository.ts';
 import { registerProposalRoutes } from '../src/server/agent-proposal-routes.ts';
+import { DesignDnaActiveEraRequestSchema } from '../src/server/design-dna-routes.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
 import {
@@ -250,6 +251,17 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       schema: DesignDnaExtractRequestSchema,
       notFoundPrefixes: ['PROJE_BULUNAMADI'],
       execute: (data) => repository.extractDesignDna(req.params.projectId, data),
+    }),
+  );
+
+  app.post('/api/projects/:projectId/design-dna/active-era', (req, res) =>
+    handleDesignDnaMutation({
+      server: ctx,
+      req,
+      res,
+      schema: DesignDnaActiveEraRequestSchema,
+      notFoundPrefixes: ['PROJE_BULUNAMADI', 'DESIGN_DNA_ERA_NOT_FOUND'],
+      execute: (data) => repository.setActiveDesignEra(req.params.projectId, data.eraId, data.expectedStateVersion),
     }),
   );
 

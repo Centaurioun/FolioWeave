@@ -126,16 +126,19 @@ async function publishStagedRestore(params: {
   parent: string;
   staged: string;
   target: string;
+  prePublishSeal: () => Promise<void>;
   anchors: readonly SealedRestoreAnchor[];
   maxBytes: number;
   options: RestoreStagingOptions;
 }): Promise<RestoreVerificationReceipt> {
-  const { parent, staged, target, anchors, maxBytes, options } = params;
+  const { parent, staged, target, prePublishSeal, anchors, maxBytes, options } = params;
   await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists');
   await options.fault?.('before-publish-chmod');
   await chmod(staged, 0o700);
   await options.fault?.('before-publish-staged-sync');
   await syncDirectory(staged);
+  await options.sealFault?.('before-pre-publish-seal');
+  await prePublishSeal();
   const expectedRootIdentity = await readStagedRootIdentity(staged);
   await options.fault?.('before-publish-rename');
   await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists before rename');
@@ -247,17 +250,22 @@ async function restoreLocalBackupUnlocked(
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await options.sealFault?.('before-pre-publish-seal');
-    await sealStagedLocalRestore({
-      rootDir: staged,
-      expectedFiles: manifest.files,
-      expectedIdentities,
-      expectedTotalBytes: manifest.totalBytes,
-      maxBytes,
-    });
     const anchors = collectSealedIdentities(manifest.files, verifiedDigests, expectedIdentities, [WORKSPACE]);
     const restoreVerification = await publishStagedRestore({
-      parent, staged, target, anchors, maxBytes, options,
+      parent,
+      staged,
+      target,
+      prePublishSeal: () =>
+        sealStagedLocalRestore({
+          rootDir: staged,
+          expectedFiles: manifest.files,
+          expectedIdentities,
+          expectedTotalBytes: manifest.totalBytes,
+          maxBytes,
+        }),
+      anchors,
+      maxBytes,
+      options,
     });
     return {
       backupId: manifest.backupId,
@@ -341,6 +349,7 @@ async function prepareAndSealStagedApplication(params: {
   options: RestoreStagingOptions;
 }): Promise<{
   anchors: SealedRestoreAnchor[];
+  prePublishSeal: () => Promise<void>;
   projectStoreVerification: LocalBackupResult['projectStoreVerification'];
 }> {
   const { payload, staged, files, authorizationBoundary, totalBytes, maxFiles, maxBytes, options } = params;
@@ -374,18 +383,18 @@ async function prepareAndSealStagedApplication(params: {
   await syncTreeDirectories(staged);
 
   const expectedFiles = [...deltaState.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  await options.sealFault?.('before-pre-publish-seal');
-  await sealStagedApplicationRestore({
-    rootDir: staged,
-    expectedFiles,
-    expectedIdentities: deltaState.identityMap,
-    expectedTotalBytes: deltaState.totalBytes,
-    maxFiles,
-    maxBytes,
-    validatePath: validateApplicationPath,
-    restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
-    label: 'Application restore',
-  });
+  const prePublishSeal = () =>
+    sealStagedApplicationRestore({
+      rootDir: staged,
+      expectedFiles,
+      expectedIdentities: deltaState.identityMap,
+      expectedTotalBytes: deltaState.totalBytes,
+      maxFiles,
+      maxBytes,
+      validatePath: validateApplicationPath,
+      restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
+      label: 'Application restore',
+    });
 
   const anchors: SealedRestoreAnchor[] = [
     { relativePath: APPLICATION_RESTORE_STATE, expected: restoreStateIdentity },
@@ -395,7 +404,7 @@ async function prepareAndSealStagedApplication(params: {
       ...expectedFiles.filter(file => file.path.startsWith(PRODUCTION_RECOVERY + '/')).map(file => file.path),
     ]),
   ];
-  return { anchors, projectStoreVerification: payloadVerification.projectStoreVerification };
+  return { anchors, prePublishSeal, projectStoreVerification: payloadVerification.projectStoreVerification };
 }
 
 /** Verifies a complete application backup, seals `(dev, ino)` parity, and atomically publishes a new data root. */
@@ -425,7 +434,7 @@ export async function restoreApplicationBackup(
     await mkdir(staged, { mode: 0o700 });
     stagedCreated = true;
 
-    const { anchors, projectStoreVerification } = await prepareAndSealStagedApplication({
+    const { anchors, prePublishSeal, projectStoreVerification } = await prepareAndSealStagedApplication({
       payload,
       staged,
       files: manifest.files,
@@ -437,7 +446,7 @@ export async function restoreApplicationBackup(
       options,
     });
     const restoreVerification = await publishStagedRestore({
-      parent, staged, target, anchors, maxBytes, options,
+      parent, staged, target, prePublishSeal, anchors, maxBytes, options,
     });
     return {
       backupId: manifest.backupId,

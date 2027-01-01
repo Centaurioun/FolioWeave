@@ -357,6 +357,15 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+function updateDesignProfile(projectId: string, operation: 'extract' | 'active-era', payload: object) {
+  return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/${operation}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    cache: 'no-store',
+  }).then(handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>);
+}
+
 export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
@@ -676,14 +685,14 @@ export const api = {
     projectId: string,
     payload: { eraId?: string; eraLabel?: string } = {}
   ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
-    return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/design-dna/extract`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      cache: 'no-store',
-    }).then((r) =>
-      handleJson<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }>(r)
-    );
+    return updateDesignProfile(projectId, 'extract', payload);
+  },
+
+  setActiveDesignEra(
+    projectId: string,
+    payload: { eraId: string; expectedStateVersion: number }
+  ): Promise<{ designProfile: DesignProfile; designDna: ProjectDesignDnaSummaryDto }> {
+    return updateDesignProfile(projectId, 'active-era', payload);
   },
 
   reviewDesignDnaRule(

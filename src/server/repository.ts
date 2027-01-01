@@ -34,6 +34,7 @@ import {
   assertDesignDnaStateVersion,
   buildProjectDesignDnaSummary,
 } from './design-dna-state.ts';
+import { transitionActiveDesignEraState } from './design-dna-active-era.ts';
 import { type PersistedWorkspace } from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 import {
@@ -908,6 +909,39 @@ export class ProjectRepository {
         designDna: buildProjectDesignDnaSummary(state),
       };
     });
+  }
+
+  setActiveDesignEra(
+    projectId: string,
+    eraId: string,
+    expectedStateVersion: number,
+  ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
+    this.getDesignStateForMutation(projectId, expectedStateVersion);
+    const project = this.projects.get(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+    if (project.isSampleData) {
+      throw new Error(
+        'ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde aktif tasarım dönemi değiştirilemez.',
+      );
+    }
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId);
+    if (!state || !existingProfile) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    const { nextState, nextProfile, designDna } = transitionActiveDesignEraState({
+      state,
+      existingProfile,
+      eraId,
+      expectedStateVersion,
+    });
+    this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+    });
+    return { designProfile: nextProfile, designDna };
   }
 
   reviewDesignDnaRule(

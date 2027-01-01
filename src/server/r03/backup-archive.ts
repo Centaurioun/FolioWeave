@@ -4,7 +4,6 @@ import { basename, dirname, join } from 'node:path';
 import { assertBackupReady } from './backup-readiness.ts';
 import {
   streamCopyAndHashPrivateFileWithIdentity,
-  streamHashPrivateFileWithIdentity,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
@@ -45,12 +44,12 @@ import {
   requirePrivateDirectory,
   syncDirectory,
   syncTreeDirectories,
-  validateApplicationFilePath,
   validateApplicationPath,
   writePrivateFile,
 } from './backup-fs.ts';
 import {
   prepareLocalBackupSourceInventory,
+  rehashApplicationNormalizationDeltas,
   verifyPersistedApplicationPayloadForPublication,
   verifyPersistedLocalPayloadForPublication,
 } from './backup-inventory.ts';
@@ -157,36 +156,6 @@ async function collectApplicationPayload(ctx: {
     await captureProductionHistory({ source, payload, state, maxBytes, maxFiles, onFileHashed: options.onFileHashed });
   }
 }
-
-async function rehashNormalizedApplicationDelta(
-  payload: string,
-  state: ApplicationTransferState,
-  modifiedPaths: readonly string[],
-  addedPaths: readonly string[],
-  maxBytes: number,
-  maxFiles: number,
-  onFileHashed?: LocalBackupOptions['onFileHashed'],
-): Promise<void> {
-  // Delta re-hash only files modified or newly created during normalization.
-  const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
-  for (const relPath of deltaPaths) {
-    validateApplicationFilePath(relPath);
-    const previous = state.fileMap.get(relPath);
-    const remainingBytes = maxBytes - (state.totalBytes - (previous?.sizeBytes ?? 0));
-    if (!previous && state.fileMap.size + 1 > maxFiles) {
-      throw new Error('Application backup exceeds configured file or byte limit');
-    }
-    const updated = await streamHashPrivateFileWithIdentity(join(payload, ...relPath.split('/')), remainingBytes, relPath);
-    onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
-    state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
-    state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
-    state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
-    if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
-      throw new Error('Application backup exceeds configured file or byte limit');
-    }
-  }
-}
-
 async function transferLocalBackupPayload(
   source: string,
   sourceDir: string,
@@ -434,7 +403,7 @@ export async function createApplicationBackup(
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
-    await rehashNormalizedApplicationDelta(payload, state, modifiedPaths, addedPaths, maxBytes, maxFiles, options.onFileHashed);
+    await rehashApplicationNormalizationDeltas(payload, state, modifiedPaths, addedPaths, maxBytes, maxFiles, options.onFileHashed);
 
     const normalizedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     await syncTreeDirectories(payload);

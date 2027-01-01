@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { chmod, lstat, open, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   streamHashPrivateFileWithIdentity,
   type BackupPayloadFileEntry,
@@ -10,6 +10,7 @@ import {
 } from '../backup-verifier.ts';
 import {
   applicationStoreRoots,
+  RestorePostPublishSyncError,
   SOURCES,
   WORKSPACE,
   type LocalBackupOptions,
@@ -76,19 +77,12 @@ export interface RestoreVerificationReceipt {
   readonly verifiedAt: string;
 }
 
-export class RestorePostPublishVerificationError extends Error {
-  readonly published = true as const;
-  readonly target: string;
+export class RestorePostPublishVerificationError extends RestorePostPublishSyncError {
   readonly detail: string;
 
   constructor(target: string, detail: string, cause?: unknown) {
-    super(
-      `Restore published at ${target}, but post-rename verification failed (${detail}); ` +
-      'the restored destination was left intact for inspection',
-      cause !== undefined ? { cause } : undefined,
-    );
+    super(target, dirname(target), cause ?? detail, 'post-rename-verification');
     this.name = 'RestorePostPublishVerificationError';
-    this.target = target;
     this.detail = detail;
   }
 }
