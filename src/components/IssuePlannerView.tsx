@@ -544,15 +544,14 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>
           <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
-            05. Sayı Planlayıcı ve Şema Doğrulamalı İçindekiler Akışı
+            05. Sayı Planlayıcı
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
             {issueTitle}
           </h1>
           <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
-            Makale sıralaması, mizanpaj arketipi adayları ve sezgisel sayfa aralığı tahminleri (
-            <code className="font-mono text-xs">heuristic-unmeasured</code>). Yetim öykülere (
-            <code className="font-mono text-xs">uc29</code> vb.) yapılan bağlantılar şema doğrulayıcı tarafından reddedilir.
+            Yazıları sıraya koyun ve her yazı için görünür bir metin alanı seçin.
+            Sayfa aralıkları tahminidir. Taşmayı InDesign’da kontrol edin.
           </p>
         </div>
 

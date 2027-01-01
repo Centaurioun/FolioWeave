@@ -1,3 +1,5 @@
+import { wordIntakeStatus } from './production/word-intake-status.ts';
+import {sourceImageType} from './print-images.ts';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -564,7 +566,7 @@ export class ProjectRepository {
     if (lower.endsWith('.pdf')) {
       return this.ingestPdfBuffer(meta, buffer);
     }
-    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    if (sourceImageType(lower)) {
       return this.ingestImageBuffer(meta, buffer, lower);
     }
 
@@ -693,12 +695,13 @@ export class ProjectRepository {
       throw err;
     }
 
+    const status = await wordIntakeStatus(article, buffer);
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'docx',
       mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      status: article.lossAccounting.unsupportedBlocks > 0 ? 'partially-parsed' : 'parsed',
+      status,
       proofKind: 'none',
       statusMessage: `${article.segments.length} kaynak blok ve ${article.lossAccounting.totalWordsExtracted} kelime çıkarıldı.`,
     };
@@ -732,7 +735,7 @@ export class ProjectRepository {
     lower: string,
   ): { file: UploadedFileRecord } {
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const mimeType = sourceImageType(lower)!;
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'image',

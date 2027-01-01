@@ -1,8 +1,17 @@
 import { useState } from 'react';
 import type { WorkspaceSnapshot } from '../lib/api.ts';
 
+const fileStatus: Record<WorkspaceSnapshot['files'][number]['status'], string> = {
+  importing: 'Aktarılıyor',
+  parsed: 'Okundu',
+  'partially-parsed': 'Kısmen okundu. İçeriği inceleyin.',
+  unsupported: 'Bu tür desteklenmiyor. Uyumlu bir kopya seçin.',
+  rejected: 'Aktarılamadı. Ayrıntıları kontrol edin.',
+};
+
 export function SourceFileDiagnostics({ files }: { files: WorkspaceSnapshot['files'] }) {
   const [expanded, setExpanded] = useState(false);
+  if (!files.length) return null;
   return (
     <section aria-label="Kaynak dosyalar" className="rounded-md border border-[#E7E2D8]">
       <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -27,16 +36,17 @@ export function SourceFileDiagnostics({ files }: { files: WorkspaceSnapshot['fil
             {files.map((f) => (
               <tr key={f.fileId} className="hover:bg-[#FBF9F5]">
                 <td className="py-2.5 px-3 font-semibold text-[#1C1917]">
-                  {f.originalName}
+                  <bdi className="break-all">{f.originalName}</bdi>
                   {f.isSampleData && (
                     <span className="ml-2 font-mono text-[11px] text-[#9A3412]">
                       [ÖRNEK VERİ]
                     </span>
                   )}
                 </td>
-                <td className="py-2.5 px-3 font-mono uppercase text-[#57534E]">{f.kind}</td>
+                <td className="py-2.5 px-3 font-mono uppercase text-[#57534E]">{f.kind === 'image' ? 'Görsel' : f.kind}</td>
                 <td className="py-2.5 px-3 text-[#44403C]">
-                  <strong>{f.status}</strong> — {f.statusMessage}
+                  <strong>{fileStatus[f.status]}</strong>
+                  {expanded && <p className="mt-1 [overflow-wrap:anywhere]">{f.status} · {f.statusMessage}</p>}
                 </td>
                 {expanded && <td className="py-2.5 px-3 font-mono text-[#57534E]">{f.proofKind}</td>}
                 {expanded && <td className="py-2.5 px-3 font-mono tabular-nums text-right text-[#57534E] whitespace-nowrap">

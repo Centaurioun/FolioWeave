@@ -13,9 +13,10 @@ import { extractPublicationLayoutFeatures } from '../../packages/design-dna/src/
 import { rankArchetypesForContent } from '../../packages/design-dna/src/retrieval/engine.ts';
 import { extractManuscriptMetrics } from '../../packages/issue-planner/src/article-classification.ts';
 import { validateIssuePlanProposal } from '../../packages/issue-planner/src/index.ts';
-import { analyzeStoryFlows } from '../../packages/story-flow/src/graph.ts';
+import { manuscriptRequirements, storyCompatibility } from './template-alignment.ts';
+import { templateStorySlots, type TemplateStorySlot } from './template-story-slots.ts';
 import { rankIssueTemplates } from './issue-template-ranking.ts';
-import { eligibleStories, sourceForPlan, storyRef } from './agent-layout.ts';
+import { sourceForPlan, storyRef } from './agent-layout.ts';
 import { fingerprint } from './agent-proposal-store.ts';
 import type { ProjectRepository } from './repository.ts';
 
@@ -175,6 +176,7 @@ function rankArticlesForTemplate(
         item,
         protectedItem,
         source: file.sha256,
+        requirements: manuscriptRequirements(article, item.position),
         roleReview: article.classificationReviewRequired,
         candidates: result && result.status !== 'no-match' ? result.candidates : [],
       };
@@ -190,6 +192,7 @@ function hasExactOriginFrame(
     (f) =>
       f.parentStoryId === storyId &&
       f.spreadId === origin.spreadId &&
+      f.spreadType === 'document-spread' &&
       f.isVisible &&
       f.parentStoryResolved &&
       f.resolutionConfidence === 'exact' &&
@@ -201,19 +204,19 @@ type TemplateMatchContext = {
   row: RankedTemplateRow;
   report: IdmlInspectionReport;
   approved: readonly ApprovedArchetype[];
-  targets: ReturnType<typeof eligibleStories>;
-  flows: ReadonlySet<string>;
+  targets: ReadonlyMap<string, TemplateStorySlot>;
   taken: Set<string>;
 };
 
 function isAvailableFlowStory(storyId: string | null | undefined, ctx: TemplateMatchContext): storyId is string {
   if (!storyId) return false;
   if (ctx.taken.has(storyId)) return false;
-  return ctx.flows.has(storyId);
+  return true;
 }
 
 function matchCandidateStory(
   candidate: ReturnType<typeof rankArticlesForTemplate>[number]['candidates'][number],
+  requirements: ReturnType<typeof manuscriptRequirements>,
   ctx: TemplateMatchContext,
 ) {
   const archetype = ctx.approved.find((a) => a.archetypeId === candidate.archetypeId);
@@ -224,7 +227,7 @@ function matchCandidateStory(
   if (!isAvailableFlowStory(id, ctx)) return null;
   const ref = storyRef(ctx.report, id);
   const target = ctx.targets.get(ref);
-  if (!target) return null;
+  if (!target || storyCompatibility(requirements, target)) return null;
   if (!hasExactOriginFrame(ctx.report, id, origin)) return null;
   return {
     storyId: id,
@@ -248,7 +251,7 @@ function selectArticleStoryMatch(
     protectedItem: articleEntry.protectedItem,
   };
   const options = articleEntry.candidates.flatMap(candidate => {
-    const match = matchCandidateStory(candidate, ctx);
+    const match = matchCandidateStory(candidate, articleEntry.requirements, ctx);
     return match ? [match] : [];
   });
   return { ...base, options };
@@ -313,24 +316,25 @@ function evaluateTemplateCandidate(
   );
   const hard = checks.filter((c) => c.enforcement === 'hard' && c.matches !== true).length;
   const soft = checks.filter((c) => c.enforcement === 'soft' && c.matches === false).length;
-  const targets = eligibleStories(report);
-  const flows = new Set(
-    analyzeStoryFlows(report)
-      .filter((f) => f.status === 'verified-structural-chain')
-      .map((f) => f.storyId),
-  );
+  const targets = new Map(templateStorySlots(report).map(slot => [slot.ref, slot]));
   const taken = collectTakenStoryIds(ctx.plan, row.fileId);
   const pinnedElsewhere = ctx.articles.some(
     (a) => a.item.targetIssueFileId && a.item.targetIssueFileId !== row.fileId,
   );
   const rows = ctx.articles.map((entry) =>
-    selectArticleStoryMatch(entry, { row, report, approved: ctx.approved, targets, flows, taken }),
+    selectArticleStoryMatch(entry, { row, report, approved: ctx.approved, targets, taken }),
   );
   const choices = resolveTemplateChoices(rows).map((choice,index) => ({...choice,source:rows[index].source}));
-  const remainders = templateRemainders(report, taken).summary;
+  const confirmed = ctx.plan.articles.flatMap(item =>
+    item.bindingStatus === 'confirmed' && item.targetIssueFileId === row.fileId && item.targetStoryId
+      ? [item.targetStoryId] : []);
+  const remainders = templateRemainders(report, confirmed).summary;
+  const projected = [...confirmed, ...choices.flatMap(choice => choice.match ? [choice.match.storyId] : [])];
+  const remaining = templateRemainders(report, projected).summary;
   return {
     ...row,
     remainders,
+    remaining,
     choices,
     matched: choices.filter((c) => c.match).length,
     checks,
@@ -350,6 +354,8 @@ function compareTemplateCandidates(
     a.hard - b.hard ||
     b.matched - a.matched ||
     a.soft - b.soft ||
+    a.remaining.reviewCount - b.remaining.reviewCount ||
+    a.remaining.unexplainedImageLeftovers - b.remaining.unexplainedImageLeftovers ||
     a.unpaired - b.unpaired ||
     b.sharedSignals - a.sharedSignals ||
     a.pageDistance - b.pageDistance ||
@@ -510,6 +516,10 @@ export function profileSummary(repo: ProjectRepository, input: SelectionInput) {
         pages: c.pages,
         matched: c.matched,
         remaindersBeforeDraft: c.remainders,
+        projectedRemainders: c.remaining,
+        matchHolds: c.matchHolds,
+        decisions: c.choices.filter(choice => !choice.protectedItem && !choice.match)
+          .slice(0, 8).map(({ position, reason, alternativeCount }) => ({ position, reason, alternativeCount })),
         decisionCount: c.choices.filter(choice => !choice.protectedItem && !choice.match).length,
         conflicts: c.conflicts,
         exceedsBudget: c.exceedsBudget,
