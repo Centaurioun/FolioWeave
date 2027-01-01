@@ -327,7 +327,15 @@ test('createAppServer enforces strict restore quarantine on read-write startup a
   const roPort = (roServer.address() as AddressInfo).port;
   t.after(() => new Promise<void>((resolve) => roServer.close(() => resolve())));
 
-  const healthRes = await fetch(`http://127.0.0.1:${roPort}/api/health`);
+  const livenessRes = await fetch(`http://127.0.0.1:${roPort}/api/health`);
+  assert.equal(livenessRes.status, 200);
+  const liveness = await livenessRes.json() as Record<string, unknown>;
+  assert.equal(liveness.restoreQuarantine, true);
+  assert.equal('nativeBridge' in liveness, false);
+
+  const healthRes = await fetch(`http://127.0.0.1:${roPort}/api/health`, {
+    headers: { 'X-FolioWeave-Local-Token': roToken },
+  });
   assert.equal(healthRes.status, 200);
   const health = await healthRes.json() as Record<string, unknown>;
   assert.equal(health.restoreQuarantine, true);
@@ -364,7 +372,9 @@ test('createAppServer enforces strict restore quarantine on read-write startup a
   const postPort = (postServer.address() as AddressInfo).port;
   t.after(() => new Promise<void>((resolve) => postServer.close(() => resolve())));
 
-  const postHealthRes = await fetch(`http://127.0.0.1:${postPort}/api/health`);
+  const postHealthRes = await fetch(`http://127.0.0.1:${postPort}/api/health`, {
+    headers: { 'X-FolioWeave-Local-Token': String(postApp.locals.localApiToken) },
+  });
   assert.equal(postHealthRes.status, 200);
   const postHealth = await postHealthRes.json() as Record<string, unknown>;
   assert.equal(postHealth.restoreQuarantine, false);

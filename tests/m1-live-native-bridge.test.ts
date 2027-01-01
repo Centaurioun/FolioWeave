@@ -209,7 +209,8 @@ test('M1: live bridge status stays unprobed on fast poll and reflects live execu
   const baseUrl = `http://127.0.0.1:${(httpServer.address() as AddressInfo).port}`;
 
   try {
-    const initialRes = await fetch(`${baseUrl}/api/health`);
+    const tokenHeaders = { 'X-FolioWeave-Local-Token': String(app.locals.localApiToken) };
+    const initialRes = await fetch(`${baseUrl}/api/health`, { headers: tokenHeaders });
     assert.equal(initialRes.status, 200);
     const initial = await initialRes.json() as {
       nativeMutationEnabled: boolean;
@@ -227,7 +228,7 @@ test('M1: live bridge status stays unprobed on fast poll and reflects live execu
       hostVersion: '22.0.1.10',
     });
 
-    const cachedRes = await fetch(`${baseUrl}/api/health`);
+    const cachedRes = await fetch(`${baseUrl}/api/health`, { headers: tokenHeaders });
     const cached = await cachedRes.json() as {
       nativeMutationEnabled: boolean;
       renderers: Array<{ connected: boolean }>;

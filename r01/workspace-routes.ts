@@ -86,17 +86,25 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
 
   // 1. GET /api/health
   app.get('/api/health', async (req, res) => {
+    const automaticLocal = Boolean(app.locals.automaticLocal);
+    const restoreQuarantine = ctx.restoreQuarantine;
+    if (res.locals.validLocalApiToken !== true) {
+      return res.json({
+        status: 'ok',
+        deploymentScope: 'loopback-single-user-dev-only',
+        restoreQuarantine,
+        localMode: automaticLocal ? 'auto' : 'manual',
+      });
+    }
+
     const aiStatus = getAIProviderStatus();
     const dryCaps = await dryRunAdapter.capabilities();
     const indesignCaps = await indesignAdapter.capabilities();
-    const automaticLocal = Boolean(app.locals.automaticLocal);
-    const restoreQuarantine = ctx.restoreQuarantine;
     const executionAuthorityProvisioned = restoreQuarantine
       ? false
       : inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present';
     const approvalKeyConfigured = Boolean(ctx.approvalHmacKey);
     const sessionAuthenticated = Boolean(localPairing.authenticate(getCookie(req, 'folio_local_session')));
-    const probeRequested = req.query.probeNative === '1';
     const liveBridge = await evaluateLiveNativeBridgeStatus(
       app,
       {
@@ -106,7 +114,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
         executionAuthorityProvisioned,
         approvalKeyConfigured,
       },
-      { probe: probeRequested },
+      { probe: false },
     );
 
     const securityNotice = restoreQuarantine

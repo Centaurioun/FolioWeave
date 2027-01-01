@@ -68,8 +68,21 @@ test('auto mode serves /api/health without capability token, auto-provisions aut
   const app = await createAppServer({ dataRoot, projectRepository: repository });
   const srv = await serveApp(t, app);
 
-  // /api/health works on loopback without X-FolioWeave-Local-Token
-  const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+  // /api/health works on loopback without X-FolioWeave-Local-Token (minimal liveness only)
+  const livenessRes = await fetch(`${srv.baseUrl}/api/health`);
+  assert.equal(livenessRes.status, 200);
+  const liveness = await livenessRes.json() as Record<string, unknown>;
+  assert.deepEqual(liveness, {
+    status: 'ok',
+    deploymentScope: 'loopback-single-user-dev-only',
+    restoreQuarantine: false,
+    localMode: 'auto',
+  });
+
+  // Authenticated /api/health with X-FolioWeave-Local-Token returns full diagnostics
+  const healthRes = await fetch(`${srv.baseUrl}/api/health`, {
+    headers: { [LOCAL_API_TOKEN_HEADER]: srv.token },
+  });
   assert.equal(healthRes.status, 200);
   const health = await healthRes.json() as Record<string, unknown>;
   assert.equal(health.status, 'ok');
@@ -122,7 +135,9 @@ test('manual mode preserves pairing gate and does not auto-provision authority',
   const app = await createAppServer({ dataRoot, projectRepository: repository });
   const srv = await serveApp(t, app);
 
-  const health = await (await fetch(`${srv.baseUrl}/api/health`)).json() as Record<string, unknown>;
+  const health = await (await fetch(`${srv.baseUrl}/api/health`, {
+    headers: { [LOCAL_API_TOKEN_HEADER]: srv.token },
+  })).json() as Record<string, unknown>;
   assert.equal(health.localMode, 'manual');
   assert.equal(health.automaticLocal, false);
   assert.equal(health.executionAuthorityProvisioned, false);
