@@ -739,12 +739,15 @@
     for (var i = 0; i < spans.length; i++) visitWordSpan(ctx, spans[i]);
   }
 
-  function wordTableEmphasis(table, block, apply) {
+  function wordTableEmphasis(table, block, apply, templateFont) {
     var cells = block.cellEmphasis || [];
     for (var i = 0; i < cells.length; i++) {
       var cell = cells[i];
       var nativeText = table.rows.item(cell.row).cells.item(cell.column).texts.item(0);
-      wordEmphasis(nativeText, block.rows[cell.row][cell.column], cell.emphasis, { apply: apply });
+      if (apply && templateFont) nativeText.appliedFont = templateFont;
+      wordEmphasis(nativeText, block.rows[cell.row][cell.column], cell.emphasis, {
+        apply: apply, anchors: tableAnchors(block, cell.row, cell.column)
+      });
     }
   }
 
@@ -757,15 +760,35 @@
     }
   }
 
+  function tableAnchors(block, row, column) {
+    var anchors = [], list = block.nested || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].row === row && list[i].column === column) anchors.push({value:list[i]});
+    }
+    return anchors;
+  }
+
   function insertTableIntoStory(story, block, addLeadingBreak) {
     if (addLeadingBreak) story.insertionPoints.item(-1).contents = "\r";
+    insertAtPoint(story.insertionPoints.item(-1), block, story.characters.length ? story.characters.item(0).appliedFont : null);
+  }
+
+  function insertAtPoint(point, block, templateFont) {
     var rows = block.rows;
-    var tbl = story.insertionPoints.item(-1).tables.add({ bodyRowCount: rows.length - (block.headerRows || 0), headerRowCount: block.headerRows || 0, columnCount: rows[0].length });
+    var tbl = point.tables.add({ bodyRowCount: rows.length - (block.headerRows || 0), headerRowCount: block.headerRows || 0, columnCount: rows[0].length });
     for (var row = 0; row < rows.length; row++) populateTableRow(tbl, row, rows[row]);
     if (block.headerRows) {
       if (tbl.headerRowCount !== block.headerRows || tbl.rows.length !== rows.length) throw new Error("native-table-header-mismatch");
     }
-    wordTableEmphasis(tbl, block, true);
+    var children = block.nested || [];
+    for (var n = children.length - 1; n >= 0; n--) {
+      var child = children[n];
+      var cell = tbl.rows.item(child.row).cells.item(child.column);
+      var text = cell.texts.item(0);
+      var offset = nativeCharacterIndex(text.contents, text.characters.length)(child.anchorUtf16);
+      insertAtPoint(cell.insertionPoints.item(offset), child.table, templateFont);
+    }
+    wordTableEmphasis(tbl, block, true, templateFont);
   }
 
   function verifyNoteAnchorPrefix(story, start, offset, expectedPrefix) {
@@ -776,14 +799,32 @@
     }
   }
 
+  function insertWordEndnote(story, index, point) {
+    var before = story.characters.length;
+    var note = point.createEndnote();
+    // InDesign may insert one extra space after the new reference.
+    if (story.characters.length === before + 2 && story.characters.item(index + 1).contents === " ") {
+      story.characters.item(index + 1).remove();
+    }
+    if (story.characters.length !== before + 1 || note.storyOffset.index !== index) throw new Error("native-endnote-anchor-mismatch");
+    return note;
+  }
+
   function placeAnchoredFootnote(story, index, note) {
-    var item = story.insertionPoints.item(index).footnotes.add();
+    var point = story.insertionPoints.item(index);
+    var item = note.kind === "endnote" ? insertWordEndnote(story, index, point) : point.footnotes.add();
     var noteText = nativeMultilineText(note.text);
     var initial = item.texts.item(0).contents;
     if (typeof initial !== "string" || initial.charCodeAt(0) !== 4) throw new Error("native-footnote-marker-unavailable");
     item.texts.item(0).insertionPoints.item(-1).contents = noteText;
     if (item.storyOffset.index !== index || item.texts.item(0).contents !== initial + noteText) {
       throw new Error("native-footnote-text-readback-mismatch");
+    }
+    // The default endnote style can point to an uninstalled Adobe font.
+    // Inherit the template family only when it cannot supply an installed face.
+    if (note.kind === "endnote") {
+      var body = item.texts.item(0);
+      if (note.emphasis && note.emphasis.length) body.appliedFont = story.characters.item(0).appliedFont;
     }
     wordEmphasis(item.texts.item(0), note.text, note.emphasis, { apply: true, prefix: initial.length });
   }
@@ -873,7 +914,7 @@
     wordEmphasis(frame.parentStory, textBoxBody(box), box.emphasis, { apply: true });
   }
 
-  function appendParagraphBlock(story, block, addLeadingBreak) {
+  function appendParagraphBlock(story, block, addLeadingBreak, pending) {
     var text = typeof block.text === "string" ? block.text : "";
     var body = nativeParagraphText(text);
     var start = story.insertionPoints.item(-1).index + (addLeadingBreak ? 1 : 0);
@@ -881,6 +922,12 @@
     var anchors = orderedParagraphAnchors(block);
     if (!anchors.length) return;
     var toIndex = nativeCharacterIndex(body, story.insertionPoints.item(-1).index - start);
+    pending.push({ anchors: anchors, start: start, toIndex: toIndex, text: text });
+  }
+
+  function placeParagraphAnchors(story, paragraph) {
+    var anchors = paragraph.anchors, start = paragraph.start;
+    var toIndex = paragraph.toIndex, text = paragraph.text;
     for (var i = anchors.length - 1; i >= 0; i--) {
       var item = anchors[i], prefix = nativeParagraphText(text.slice(0, item.value.anchorUtf16));
       var offset = toIndex(prefix.length);
@@ -949,11 +996,15 @@
   }
 
   function insertComposeBlocks(story, blocks) {
+    var pending = [];
     for (var bi = 0; bi < blocks.length; bi++) {
       var block = blocks[bi];
       if (isTableBlockReady(block)) insertTableIntoStory(story, block, bi > 0);
-      else appendParagraphBlock(story, block, bi > 0);
+      else appendParagraphBlock(story, block, bi > 0, pending);
     }
+    // Insert markers last so a terminal superscript cannot style the next
+    // paragraph. Descending offsets remain valid after each insertion.
+    for (var i = pending.length - 1; i >= 0; i--) placeParagraphAnchors(story, pending[i]);
   }
 
   function resolveArticleContinuation(opts, story) {
@@ -1057,6 +1108,7 @@
       if (!isWordBoundary(block.text, note.anchorUtf16)) {
         throw new Error("native-footnote-anchor-invalid:" + index + ":" + j);
       }
+      if (typeof note.kind !== "undefined" && note.kind !== "endnote") throw new Error("native-note-kind-invalid");
       assertWordEmphasis(note.text, note.emphasis);
     }
   }
@@ -1116,11 +1168,28 @@
     for (var bi = 0; bi < art.blocks.length; bi++) assertComposeBlock(art.blocks[bi], bi);
   }
 
-  function assertComposeBlock(block, index) {
+  function assertNestedTables(block, depth) {
+    if (typeof block.nested === "undefined") return;
+    if (depth >= 8 || !boundedArray(block.nested, 1, 4096)) throw new Error("native-nested-table-limit");
+    var previous = {};
+    for (var i = 0; i < block.nested.length; i++) {
+      var part = block.nested[i];
+      if (!part || !rt.isSafeInt(part.row) || !rt.isSafeInt(part.column)) throw new Error("native-nested-cell");
+      var row = block.rows[part.row], text = row && row[part.column];
+      var key = part.row + ":" + part.column;
+      if (typeof text !== "string" || !isWordBoundary(text, part.anchorUtf16) ||
+          part.anchorUtf16 <= previous[key] || !part.table || part.table.kind !== "table") throw new Error("native-nested-anchor");
+      previous[key] = part.anchorUtf16;
+      assertComposeBlock(part.table, i, depth + 1);
+    }
+  }
+
+  function assertComposeBlock(block, index, depth) {
     if (!block || typeof block !== "object") throw new Error("compose-block-invalid:" + index);
     if (block.kind === "table") {
       assertTableBlockShape(block, index);
       assertTableEmphasis(block, index);
+      assertNestedTables(block, depth || 0);
       return;
     }
     if (typeof block.cellEmphasis !== "undefined") throw new Error("native-word-table-emphasis-invalid:" + index);
@@ -1466,10 +1535,21 @@
     };
   }
 
-  function verifyReopenedTableRow(row, values, ordinal) {
+  function verifyReopenedTableRow(row, block, ordinal) {
+    var values = block.rows[ordinal];
     for (var c = 0; c < values.length; c++) {
       var text = nativeMultilineText(values[c]);
-      if (row.cells.item(c).texts.item(0).contents !== text) throw new Error("native-reopened-table-cell-mismatch:" + ordinal + ":" + c);
+      var cell = row.cells.item(c);
+      var anchors = tableAnchors(block, ordinal, c);
+      var actual = cell.texts.item(0);
+      if ((cell.tables ? cell.tables.length : 0) !== anchors.length) throw new Error("native-nested-count-mismatch");
+      for (var n = 0; n < anchors.length; n++) {
+        var child = anchors[n].value, index = child.anchorUtf16 + n;
+        text = text.slice(0,index) + "\u0016" + text.slice(index);
+        var offset = nativeCharacterIndex(actual.contents, actual.characters.length)(index);
+        verifyReopenedTable(cell.tables.item(n), child.table, offset);
+      }
+      if (actual.contents !== text || cell.overflows === true) throw new Error("native-reopened-table-cell-mismatch:" + ordinal + ":" + c);
     }
   }
 
@@ -1478,19 +1558,24 @@
     if (!table || table.storyOffset.index !== anchor) throw new Error("native-reopened-table-shape-mismatch");
     if (table.headerRowCount !== (block.headerRows || 0)) throw new Error("native-reopened-header-mismatch");
     if (table.rows.length !== rows.length || table.columns.length !== rows[0].length) throw new Error("native-reopened-table-shape-mismatch");
-    for (var r = 0; r < rows.length; r++) verifyReopenedTableRow(table.rows.item(r), rows[r], r);
+    for (var r = 0; r < rows.length; r++) verifyReopenedTableRow(table.rows.item(r), block, r);
     wordTableEmphasis(table, block, false);
   }
 
   function appendExpectedFootnote(state, note, prefix, anchor) {
-    var nativeNote = state.story.footnotes.item(state.notes);
+    var end = note.kind === "endnote";
+    var nativeNote = end ? state.story.endnotes.item(state.ends) : state.story.footnotes.item(state.notes);
+    if (end) prefix = "\u0004" + String(state.doc.endnoteOptions.endnoteSeparatorText);
     var text = nativeMultilineText(note.text);
     if (!nativeNote || !nativeNote.isValid) throw new Error("native-reopened-footnote-mismatch:" + state.notes);
     if (nativeNote.storyOffset.index !== anchor || nativeNote.texts.item(0).contents !== prefix + text) {
       throw new Error("native-reopened-footnote-mismatch:" + state.notes);
     }
     wordEmphasis(nativeNote.texts.item(0), note.text, note.emphasis, { apply: false, prefix: prefix.length });
-    state.notes++;
+    if (end) {
+      if (nativeNote.texts.item(0).parentStory.overflows !== false) throw new Error("native-endnote-overflow");
+      state.ends++;
+    } else state.notes++;
   }
 
   function findReopenedInlineTextBoxes(story) {
@@ -1592,6 +1677,7 @@
     if (state.tables !== state.story.tables.length || state.notes !== state.story.footnotes.length) {
       throw new Error("native-reopened-structured-count-mismatch");
     }
+    if (state.ends !== (state.story.endnotes ? state.story.endnotes.length : 0)) throw new Error("native-endnote-count-mismatch");
     if (!state.boxes) return;
     for (var key in state.boxes) {
       if (Object.prototype.hasOwnProperty.call(state.boxes, key)) throw new Error("native-reopened-text-box-count-mismatch");
@@ -1600,7 +1686,7 @@
 
   function expectedStructuredStory(doc, entry) {
     var state = {
-      story: entry.story, expected: "", notes: 0, tables: 0, notePrefix: "\u0004" + String(doc.footnoteOptions.separatorText),
+      doc: doc, story: entry.story, expected: "", ends: 0, notes: 0, tables: 0, notePrefix: "\u0004" + String(doc.footnoteOptions.separatorText),
       index: nativeCharacterIndex(entry.story.contents, entry.story.characters.length)
     };
     for (var i = 0; i < entry.article.blocks.length; i++) {

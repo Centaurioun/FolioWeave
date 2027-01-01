@@ -125,6 +125,12 @@ export interface NativeWordEmphasis {
 export interface ComposeMultiArticleBlockInput {
   readonly emphasis?: readonly NativeWordEmphasis[];
   readonly headerRows?: number;
+  readonly nested?: ReadonlyArray<{
+    readonly row: number;
+    readonly column: number;
+    readonly anchorUtf16: number;
+    readonly table: ComposeMultiArticleBlockInput;
+  }>;
   readonly cellEmphasis?: ReadonlyArray<{
     readonly row: number;
     readonly column: number;
@@ -159,6 +165,7 @@ export interface ComposeMultiArticleBlockInput {
     };
   }>;
   readonly footnotes?: ReadonlyArray<{
+    readonly kind?: 'endnote';
     readonly emphasis?: readonly NativeWordEmphasis[];
     readonly text: string;
     readonly anchorUtf16: number;
