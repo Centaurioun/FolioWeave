@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { chmod, lstat, mkdir, readdir, rename, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { LocalArtifactManifestSchema } from '../artifact-store.ts';
 import { observeLocalArtifactRoot } from '../local-artifact-observation.ts';
@@ -8,9 +8,14 @@ import {
   streamCopyAndHashPrivateFileWithIdentity,
   streamHashPrivateFileWithIdentity,
 } from '../backup-verifier.ts';
-import { DEFAULT_MAX_BYTES, MAX_MANIFEST_BYTES } from './backup-contracts.ts';
+import {
+  APPLICATION_RESTORE_STATE,
+  DEFAULT_MAX_BYTES,
+  MAX_MANIFEST_BYTES,
+} from './backup-contracts.ts';
 import {
   checkedLimit,
+  digest,
   exists,
   isWithin,
   ownedByCurrentUser,
@@ -24,6 +29,8 @@ import {
 import { acquireLocalDataLease } from './local-data-lease.ts';
 
 const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
+const ARTIFACT_MANIFEST_NAME = 'artifact-manifest-v1.json';
+const QUARANTINE_MANIFEST_NAME = 'quarantine-manifest-v1.json';
 const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
 const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
 
@@ -47,12 +54,35 @@ export interface QuarantineOrphanArtifactsResult {
   readonly entries: readonly QuarantinedArtifactEntry[];
 }
 
+export type QuarantineFaultEvent =
+  | {
+      readonly point: 'before-copy-blob';
+      readonly candidateIndex: number;
+      readonly artifactId: string;
+      readonly destPath: string;
+      readonly stagingRoot: string;
+    }
+  | {
+      readonly point: 'after-copy-before-verify';
+      readonly artifactId: string;
+      readonly sourcePath: string;
+      readonly destPath: string;
+    }
+  | {
+      readonly point: 'before-commit';
+      readonly stagingRoot: string;
+      readonly targetRoot: string;
+      readonly manifestPath: string;
+    };
+
 export interface QuarantineOrphanArtifactsOptions {
   readonly maxBytes?: number;
   readonly now?: () => Date;
+  readonly fault?: (event: QuarantineFaultEvent) => void | Promise<void>;
+  readonly copyBlobFile?: typeof streamCopyAndHashPrivateFileWithIdentity;
 }
 
-interface CandidateOrphanBlob {
+export interface CandidateOrphanBlob {
   readonly artifactId: string;
   readonly kind: ArtifactKind;
   readonly sourcePath: string;
@@ -63,8 +93,17 @@ interface CandidateOrphanBlob {
   readonly ino: number;
 }
 
+interface PinnedArtifactManifest {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+}
+
 function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
-  return kind === 'source' || kind === 'derivative' || kind === 'report';
+  if (kind === 'source' || kind === 'derivative') return true;
+  return kind === 'report';
 }
 
 function isPrivateSingleLinkFile(stat: Stats): boolean {
@@ -79,11 +118,19 @@ function assertSafePrivateOrphanStat(stat: Stats, label: string): void {
   }
 }
 
+async function assertNoPendingRestoreState(source: string): Promise<void> {
+  if (await exists(join(source, APPLICATION_RESTORE_STATE))) {
+    throw new Error(
+      `Cannot quarantine orphan artifacts while ${APPLICATION_RESTORE_STATE} is present; complete restore reprovisioning first`,
+    );
+  }
+}
+
 async function resolveQuarantineEndpoints(
   dataRoot: string,
   quarantineDestination: string,
   options: QuarantineOrphanArtifactsOptions,
-): Promise<{ source: string; target: string; maxBytes: number }> {
+): Promise<{ source: string; targetParent: string; target: string; maxBytes: number }> {
   const maxBytes = checkedLimit(options.maxBytes ?? DEFAULT_MAX_BYTES, DEFAULT_MAX_BYTES, 'maxBytes');
   const source = await requirePrivateDirectory(dataRoot, 'application data root');
   const targetInput = requireAbsolute(quarantineDestination, 'quarantine destination');
@@ -95,7 +142,7 @@ async function resolveQuarantineEndpoints(
   if (await exists(target)) {
     throw new Error('Quarantine destination already exists');
   }
-  return { source, target, maxBytes };
+  return { source, targetParent, target, maxBytes };
 }
 
 function parseManifestKnownArtifacts(manifestBytes: Buffer): {
@@ -120,6 +167,45 @@ function parseManifestKnownArtifacts(manifestBytes: Buffer): {
     knownByKind.get(item.kind)!.add(item.artifactId);
   }
   return { knownIds, knownByKind };
+}
+
+async function readAndPinArtifactManifest(artifactsRoot: string): Promise<{
+  manifestBytes: Buffer;
+  pinnedManifest: PinnedArtifactManifest;
+}> {
+  const manifestPath = join(artifactsRoot, ARTIFACT_MANIFEST_NAME);
+  const before = await lstat(manifestPath);
+  const manifestBytes = await readPrivateFile(manifestPath, MAX_MANIFEST_BYTES, 'artifact manifest');
+  const after = await lstat(manifestPath);
+  if (!isPrivateSingleLinkFile(after)) {
+    throw new Error('Artifact manifest changed while being read');
+  }
+  if (before.dev !== after.dev || before.ino !== after.ino) {
+    throw new Error('Artifact manifest changed while being read');
+  }
+  if (after.size !== manifestBytes.length) {
+    throw new Error('Artifact manifest changed while being read');
+  }
+  return {
+    manifestBytes,
+    pinnedManifest: {
+      path: manifestPath,
+      dev: after.dev,
+      ino: after.ino,
+      sizeBytes: manifestBytes.length,
+      sha256: digest(manifestBytes),
+    },
+  };
+}
+
+async function verifyPinnedArtifactManifest(pin: PinnedArtifactManifest): Promise<void> {
+  const current = await streamHashPrivateFileWithIdentity(pin.path, MAX_MANIFEST_BYTES, 'artifact manifest');
+  if (current.dev !== pin.dev || current.ino !== pin.ino) {
+    throw new Error('Artifact manifest changed during orphan quarantine');
+  }
+  if (current.sizeBytes !== pin.sizeBytes || current.sha256 !== pin.sha256) {
+    throw new Error('Artifact manifest changed during orphan quarantine');
+  }
 }
 
 async function buildOrphanCandidate(params: {
@@ -180,59 +266,55 @@ async function scanOrphanCandidatesForKind(params: {
 }
 
 function matchesCandidateIdentity(stat: Stats, candidate: CandidateOrphanBlob): boolean {
-  return stat.dev === candidate.dev && stat.ino === candidate.ino && stat.size === candidate.sizeBytes;
+  if (stat.dev !== candidate.dev || stat.ino !== candidate.ino) return false;
+  return stat.size === candidate.sizeBytes;
 }
 
-async function copyAcrossDevicesAndUnlink(
-  candidate: CandidateOrphanBlob,
-  destPath: string,
-  maxBytes: number,
-): Promise<void> {
-  const copied = await streamCopyAndHashPrivateFileWithIdentity(
-    candidate.sourcePath,
-    destPath,
-    maxBytes,
-    candidate.relativePath,
-  );
-  if (copied.sizeBytes !== candidate.sizeBytes || copied.sha256 !== candidate.sha256) {
-    throw new Error(`Quarantine copy integrity check failed: ${candidate.artifactId}`);
-  }
-  await syncDirectory(dirname(destPath));
-  const afterCopy = await lstat(candidate.sourcePath);
-  if (afterCopy.dev !== candidate.dev || afterCopy.ino !== candidate.ino) {
-    throw new Error(`Orphan artifact changed during quarantine copy: ${candidate.artifactId}`);
-  }
-  await unlink(candidate.sourcePath);
-}
-
-async function moveOrphanBlobToQuarantine(
-  candidate: CandidateOrphanBlob,
-  destPath: string,
-  maxBytes: number,
-): Promise<void> {
+export async function copyOrphanBlobToStaging(params: {
+  candidate: CandidateOrphanBlob;
+  destPath: string;
+  maxBytes: number;
+  copyBlobFile?: typeof streamCopyAndHashPrivateFileWithIdentity;
+  fault?: QuarantineOrphanArtifactsOptions['fault'];
+}): Promise<void> {
+  const { candidate, destPath, maxBytes, fault } = params;
+  const copyBlob = params.copyBlobFile ?? streamCopyAndHashPrivateFileWithIdentity;
   const current = await lstat(candidate.sourcePath);
   assertSafePrivateOrphanStat(current, candidate.relativePath);
   if (!matchesCandidateIdentity(current, candidate)) {
     throw new Error(`Orphan artifact changed before quarantine: ${candidate.artifactId}`);
   }
   try {
-    await rename(candidate.sourcePath, destPath);
-    await chmod(destPath, 0o600);
+    const copied = await copyBlob(candidate.sourcePath, destPath, maxBytes, candidate.relativePath);
+    await fault?.({
+      point: 'after-copy-before-verify',
+      artifactId: candidate.artifactId,
+      sourcePath: candidate.sourcePath,
+      destPath,
+    });
+    if (copied.sizeBytes !== candidate.sizeBytes || copied.sha256 !== candidate.sha256) {
+      throw new Error(`Quarantine copy integrity check failed: ${candidate.artifactId}`);
+    }
+    const afterCopy = await lstat(candidate.sourcePath);
+    assertSafePrivateOrphanStat(afterCopy, candidate.relativePath);
+    if (!matchesCandidateIdentity(afterCopy, candidate)) {
+      throw new Error(`Orphan artifact changed during quarantine copy: ${candidate.artifactId}`);
+    }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
-    await copyAcrossDevicesAndUnlink(candidate, destPath, maxBytes);
+    await unlink(destPath).catch(() => undefined);
+    throw error;
   }
 }
 
 async function collectAllOrphanCandidates(
   artifactsRoot: string,
   maxBytes: number,
-): Promise<{ candidates: CandidateOrphanBlob[]; totalBytes: number }> {
-  const manifestBytes = await readPrivateFile(
-    join(artifactsRoot, 'artifact-manifest-v1.json'),
-    MAX_MANIFEST_BYTES,
-    'artifact manifest',
-  );
+): Promise<{
+  candidates: CandidateOrphanBlob[];
+  totalBytes: number;
+  pinnedManifest: PinnedArtifactManifest;
+}> {
+  const { manifestBytes, pinnedManifest } = await readAndPinArtifactManifest(artifactsRoot);
   const { knownIds, knownByKind } = parseManifestKnownArtifacts(manifestBytes);
   const objectsRoot = await requirePrivateDirectory(join(artifactsRoot, 'objects'), 'artifact objects directory');
 
@@ -250,86 +332,206 @@ async function collectAllOrphanCandidates(
     candidates.push(...scanned.candidates);
     totalBytes = scanned.nextTotalBytes;
   }
-  return { candidates, totalBytes };
+  return { candidates, totalBytes, pinnedManifest };
 }
 
-async function initializeQuarantineTree(target: string): Promise<void> {
-  await mkdir(target, { mode: 0o700 });
-  await chmod(target, 0o700);
-  await mkdir(join(target, 'objects'), { mode: 0o700 });
+async function createPrivateDir(dirPath: string): Promise<void> {
+  await mkdir(dirPath, { mode: 0o700 });
+  await chmod(dirPath, 0o700);
+}
+
+async function initializeQuarantineTree(root: string): Promise<void> {
+  await createPrivateDir(root);
+  await createPrivateDir(join(root, 'objects'));
   for (const kind of ARTIFACT_KINDS) {
-    await mkdir(join(target, 'objects', kind), { mode: 0o700 });
+    await createPrivateDir(join(root, 'objects', kind));
   }
 }
 
-async function syncQuarantineDirectories(artifactsRoot: string, target: string): Promise<void> {
+async function syncObjectDirectories(root: string): Promise<void> {
   for (const kind of ARTIFACT_KINDS) {
-    await syncDirectory(join(artifactsRoot, 'objects', kind));
-    await syncDirectory(join(target, 'objects', kind));
+    await syncDirectory(join(root, 'objects', kind));
   }
-  await syncDirectory(join(target, 'objects'));
+  await syncDirectory(join(root, 'objects'));
+}
+
+async function stageOrphanBlobs(params: {
+  candidates: readonly CandidateOrphanBlob[];
+  stagingRoot: string;
+  maxBytes: number;
+  options: QuarantineOrphanArtifactsOptions;
+}): Promise<QuarantinedArtifactEntry[]> {
+  const { candidates, stagingRoot, maxBytes, options } = params;
+  const entries: QuarantinedArtifactEntry[] = [];
+  for (let index = 0; index < candidates.length; index++) {
+    const candidate = candidates[index]!;
+    const destPath = join(stagingRoot, 'objects', candidate.kind, `${candidate.artifactId}.blob`);
+    await options.fault?.({
+      point: 'before-copy-blob',
+      candidateIndex: index,
+      artifactId: candidate.artifactId,
+      destPath,
+      stagingRoot,
+    });
+    await copyOrphanBlobToStaging({
+      candidate,
+      destPath,
+      maxBytes,
+      copyBlobFile: options.copyBlobFile,
+      fault: options.fault,
+    });
+    entries.push({
+      artifactId: candidate.artifactId,
+      kind: candidate.kind,
+      relativePath: candidate.relativePath,
+      sizeBytes: candidate.sizeBytes,
+      sha256: candidate.sha256,
+    });
+  }
+  return entries;
+}
+
+async function writeStagedQuarantineManifest(params: {
+  stagingRoot: string;
+  quarantineId: string;
+  source: string;
+  totalBytes: number;
+  entries: readonly QuarantinedArtifactEntry[];
+  now?: () => Date;
+}): Promise<void> {
+  const { stagingRoot, quarantineId, source, totalBytes, entries, now } = params;
+  const manifestPayload = {
+    schemaVersion: 1,
+    format: 'folioweave-orphan-quarantine-v1',
+    quarantineId,
+    createdAt: (now ?? (() => new Date()))().toISOString(),
+    dataRoot: source,
+    quarantinedCount: entries.length,
+    totalBytes,
+    entries,
+  };
+  await writePrivateFile(
+    join(stagingRoot, QUARANTINE_MANIFEST_NAME),
+    Buffer.from(JSON.stringify(manifestPayload, null, 2)),
+  );
+  await syncDirectory(stagingRoot);
+}
+
+async function unlinkCommittedSourceBlobs(candidates: readonly CandidateOrphanBlob[]): Promise<void> {
+  for (const candidate of candidates) {
+    const current = await lstat(candidate.sourcePath);
+    assertSafePrivateOrphanStat(current, candidate.relativePath);
+    if (!matchesCandidateIdentity(current, candidate)) {
+      throw new Error(`Orphan artifact changed before source unlink: ${candidate.artifactId}`);
+    }
+    await unlink(candidate.sourcePath);
+  }
+}
+
+async function cleanupStagingDirectory(staging: string | null, targetParent: string): Promise<void> {
+  if (!staging) return;
+  await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+  await syncDirectory(targetParent).catch(() => undefined);
+}
+
+async function commitStagedQuarantine(params: {
+  source: string;
+  artifactsRoot: string;
+  stagingRoot: string;
+  target: string;
+  targetParent: string;
+  pinnedManifest: PinnedArtifactManifest;
+  fault?: QuarantineOrphanArtifactsOptions['fault'];
+}): Promise<void> {
+  const { source, artifactsRoot, stagingRoot, target, targetParent, pinnedManifest, fault } = params;
+  await fault?.({
+    point: 'before-commit',
+    stagingRoot,
+    targetRoot: target,
+    manifestPath: join(artifactsRoot, ARTIFACT_MANIFEST_NAME),
+  });
+  await assertNoPendingRestoreState(source);
+  await verifyPinnedArtifactManifest(pinnedManifest);
+  if (await exists(target)) throw new Error('Quarantine destination already exists');
+  await rename(stagingRoot, target);
+  await syncDirectory(targetParent);
+}
+
+async function finalizeQuarantinedSources(
+  artifactsRoot: string,
+  candidates: readonly CandidateOrphanBlob[],
+): Promise<void> {
+  await unlinkCommittedSourceBlobs(candidates);
+  await syncObjectDirectories(artifactsRoot);
+  const postCheck = await observeLocalArtifactRoot(artifactsRoot);
+  if (postCheck.orphanFileIds.length > 0) {
+    throw new Error('Orphan artifact quarantine verification failed: orphan blobs remain');
+  }
 }
 
 /**
- * Moves unreferenced orphan artifact blobs out of an offline `dataRoot/artifacts-v1` store into
- * a fresh private quarantine directory under the exclusive local-data lease, preserving bytes
- * and writing a quarantine manifest without destructive deletion.
+ * Stages verified copies of unreferenced orphan artifact blobs out of an offline
+ * `dataRoot/artifacts-v1` store into a private sibling staging tree under the
+ * exclusive local-data lease, pins `artifact-manifest-v1.json`, commits the
+ * quarantine tree and manifest atomically, and only then unlinks source blobs.
  */
 export async function quarantineOrphanArtifacts(
   dataRoot: string,
   quarantineDestination: string,
   options: QuarantineOrphanArtifactsOptions = {},
 ): Promise<QuarantineOrphanArtifactsResult> {
-  const { source, target, maxBytes } = await resolveQuarantineEndpoints(dataRoot, quarantineDestination, options);
+  const { source, targetParent, target, maxBytes } = await resolveQuarantineEndpoints(
+    dataRoot,
+    quarantineDestination,
+    options,
+  );
   const lease = await acquireLocalDataLease(source, { adjustRootPermissions: false });
+  let staging: string | null = null;
+  let committed = false;
   try {
+    await assertNoPendingRestoreState(source);
     const artifactsRoot = await requirePrivateDirectory(join(source, 'artifacts-v1'), 'artifact store');
-    const { candidates, totalBytes } = await collectAllOrphanCandidates(artifactsRoot, maxBytes);
-    await initializeQuarantineTree(target);
+    const { candidates, totalBytes, pinnedManifest } = await collectAllOrphanCandidates(artifactsRoot, maxBytes);
 
-    const entries: QuarantinedArtifactEntry[] = [];
-    for (const candidate of candidates) {
-      const destPath = join(target, 'objects', candidate.kind, `${candidate.artifactId}.blob`);
-      await moveOrphanBlobToQuarantine(candidate, destPath, maxBytes);
-      entries.push({
-        artifactId: candidate.artifactId,
-        kind: candidate.kind,
-        relativePath: candidate.relativePath,
-        sizeBytes: candidate.sizeBytes,
-        sha256: candidate.sha256,
-      });
-    }
-    await syncQuarantineDirectories(artifactsRoot, target);
+    staging = join(targetParent, `.quarantine-staging-${randomUUID()}`);
+    await initializeQuarantineTree(staging);
+    const entries = await stageOrphanBlobs({ candidates, stagingRoot: staging, maxBytes, options });
+    await syncObjectDirectories(staging);
 
     const quarantineId = randomUUID();
-    const manifestPath = join(target, 'quarantine-manifest-v1.json');
-    const manifestPayload = {
-      schemaVersion: 1,
-      format: 'folioweave-orphan-quarantine-v1',
+    await writeStagedQuarantineManifest({
+      stagingRoot: staging,
       quarantineId,
-      createdAt: (options.now ?? (() => new Date()))().toISOString(),
-      dataRoot: source,
-      quarantinedCount: entries.length,
+      source,
       totalBytes,
       entries,
-    };
-    await writePrivateFile(manifestPath, Buffer.from(JSON.stringify(manifestPayload, null, 2)));
-    await syncDirectory(target);
+      now: options.now,
+    });
 
-    const postCheck = await observeLocalArtifactRoot(artifactsRoot);
-    if (postCheck.orphanFileIds.length > 0) {
-      throw new Error('Orphan artifact quarantine verification failed: orphan blobs remain');
-    }
+    await commitStagedQuarantine({
+      source,
+      artifactsRoot,
+      stagingRoot: staging,
+      target,
+      targetParent,
+      pinnedManifest,
+      fault: options.fault,
+    });
+    committed = true;
+    await finalizeQuarantinedSources(artifactsRoot, candidates);
 
     return {
       quarantineId,
       quarantineRoot: target,
-      manifestPath,
+      manifestPath: join(target, QUARANTINE_MANIFEST_NAME),
       quarantinedCount: entries.length,
       totalBytes,
       quarantinedIds: entries.map((entry) => entry.artifactId),
       entries,
     };
+  } catch (error) {
+    if (!committed) await cleanupStagingDirectory(staging, targetParent);
+    throw error;
   } finally {
     await lease.release();
   }
