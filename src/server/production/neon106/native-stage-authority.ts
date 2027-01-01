@@ -120,12 +120,56 @@ interface DurableStageStores {
   readonly jobStore: NativeJobStore;
 }
 
+type StageRunOutcome =
+  | { readonly ledger: NativeStageLedger; readonly record: NativeStageRecord }
+  | { readonly refusal: unknown };
+
+type StageRunCallback = (args: {
+  readonly runner: AppleEventScriptRunner;
+  readonly executionRunId: string;
+  readonly jobId: string;
+  readonly hostIdentity: string;
+  readonly lock: DurableHostLockHandle;
+}) => Promise<StageRunOutcome>;
+
+interface CoordinatedWorkerResultBox {
+  ledger?: NativeStageLedger;
+  record?: NativeStageRecord;
+  resolvedJobId: string;
+  refusalError: unknown;
+}
+
+interface CoordinatedWorkerContext {
+  readonly authority: ExecutionAuthorityHandle;
+  readonly canonicalRoot: string;
+  readonly stores: DurableStageStores;
+  readonly jobLifecycleHooks: ReturnType<typeof createDurableJobLifecycleHooks>;
+  readonly expectedBinding: ExpectedStageScopeBinding;
+  readonly approvalHmacKey: string;
+  readonly callerSignature?: string;
+  readonly runDir: string;
+  readonly nextStage: NativeRunStep;
+  readonly lockFilePath: string;
+  readonly runner: AppleEventScriptRunner;
+  readonly hostIdentity: string;
+  readonly runStage: StageRunCallback;
+  readonly resultBox: CoordinatedWorkerResultBox;
+}
+
 function sha256Hex(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
 function isValidAuthorityId(value: unknown): value is string {
   return typeof value === 'string' && AUTHORITY_ID_PATTERN.test(value);
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isRecordObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object';
 }
 
 export function computeNativeStageAuthorityScopeDigest(scope: NativeStageAuthorityScope): string {
@@ -187,42 +231,64 @@ export function verifyNativeStageApprovalHmac(
   return timingSafeEqual(actualBuf, expectedBuf);
 }
 
+function requireValidAuthorityId(value: unknown): string {
+  if (!isValidAuthorityId(value)) {
+    throw new IssueError('NATIVE_EXECUTION_AUTHORITY_REQUIRED');
+  }
+  return value;
+}
+
+function validateOptionalAuthorityId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  return requireValidAuthorityId(value);
+}
+
 function requireAuthorityIdentifiers(
   grant: NativeStageAuthorityGrantInput,
 ): VerifiedAuthorityIdentifiers {
-  if (!isValidAuthorityId(grant.executionRunId)) {
-    throw new IssueError('NATIVE_EXECUTION_AUTHORITY_REQUIRED');
-  }
-  if (!isValidAuthorityId(grant.admissionId)) {
-    throw new IssueError('NATIVE_EXECUTION_AUTHORITY_REQUIRED');
-  }
-  if (!isValidAuthorityId(grant.actorId)) {
-    throw new IssueError('NATIVE_EXECUTION_AUTHORITY_REQUIRED');
-  }
-  if (grant.claimId !== undefined && !isValidAuthorityId(grant.claimId)) {
-    throw new IssueError('NATIVE_EXECUTION_AUTHORITY_REQUIRED');
-  }
   return {
-    executionRunId: grant.executionRunId,
-    admissionId: grant.admissionId,
-    actorId: grant.actorId,
-    claimId: grant.claimId,
+    executionRunId: requireValidAuthorityId(grant.executionRunId),
+    admissionId: requireValidAuthorityId(grant.admissionId),
+    actorId: requireValidAuthorityId(grant.actorId),
+    claimId: validateOptionalAuthorityId(grant.claimId),
     approvalSignature: grant.approvalSignature,
   };
+}
+
+function scopeIdentityPairs(
+  scope: Partial<NativeStageAuthorityScope>,
+  expected: ExpectedStageScopeBinding,
+): ReadonlyArray<readonly [unknown, unknown]> {
+  return [
+    [scope.kind, 'native-stage-v1'],
+    [scope.projectId, expected.projectId],
+    [scope.runRef, expected.runRef],
+    [scope.planId, expected.planId],
+    [scope.planVersion, expected.planVersion],
+    [scope.compositionId, expected.compositionId],
+    [scope.derivativeSha256, expected.derivativeSha256],
+    [scope.stage, expected.stage],
+  ];
 }
 
 function isScopeIdentityMatching(
   scope: Partial<NativeStageAuthorityScope>,
   expected: ExpectedStageScopeBinding,
 ): boolean {
-  if (scope.kind !== 'native-stage-v1') return false;
-  if (scope.projectId !== expected.projectId) return false;
-  if (scope.runRef !== expected.runRef) return false;
-  if (scope.planId !== expected.planId) return false;
-  if (scope.planVersion !== expected.planVersion) return false;
-  if (scope.compositionId !== expected.compositionId) return false;
-  if (scope.derivativeSha256 !== expected.derivativeSha256) return false;
-  return scope.stage === expected.stage;
+  return scopeIdentityPairs(scope, expected).every(([actual, want]) => actual === want);
+}
+
+function hasRequiredScopeIds(scope: Partial<NativeStageAuthorityScope>): boolean {
+  return [scope.productionRunId, scope.claimId, scope.nativeJobId, scope.approvalId].every(
+    isValidAuthorityId,
+  );
+}
+
+function assertExpectedClaimMatches(scopeClaimId: string, expectedClaimId?: string): void {
+  if (!expectedClaimId) return;
+  if (scopeClaimId !== expectedClaimId) {
+    throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
+  }
 }
 
 function assertStageScopeMatches(
@@ -230,23 +296,15 @@ function assertStageScopeMatches(
   scopeDigest: string,
   expected: ExpectedStageScopeBinding,
 ): NativeStageAuthorityScope {
-  if (!rawScope || typeof rawScope !== 'object') {
+  if (!isRecordObject(rawScope)) {
     throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
   }
   const scope = rawScope as Partial<NativeStageAuthorityScope>;
-  if (!isScopeIdentityMatching(scope, expected)) {
-    throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
-  }
-  if (!isValidAuthorityId(scope.productionRunId) || !isValidAuthorityId(scope.claimId)) {
-    throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
-  }
-  if (!isValidAuthorityId(scope.nativeJobId) || !isValidAuthorityId(scope.approvalId)) {
-    throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
-  }
-  if (expected.claimId && scope.claimId !== expected.claimId) {
+  if (!isScopeIdentityMatching(scope, expected) || !hasRequiredScopeIds(scope)) {
     throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
   }
   const typed = scope as NativeStageAuthorityScope;
+  assertExpectedClaimMatches(typed.claimId, expected.claimId);
   if (computeNativeStageAuthorityScopeDigest(typed) !== scopeDigest) {
     throw new IssueError('NATIVE_STAGE_AUTHORITY_SCOPE_MISMATCH');
   }
@@ -264,6 +322,58 @@ async function openDurableStageStores(canonicalRoot: string): Promise<DurableSta
   await jobStore.load();
   await claimJournal.load();
   return { claimJournal, approvalStore, jobStore };
+}
+
+function buildAdmissionClaimPayload(params: {
+  readonly scope: NativeStageAuthorityScope;
+  readonly actorId: string;
+  readonly runDir: string;
+  readonly expectedOperationDigest: string;
+  readonly claim: {
+    readonly requestDigest: string;
+    readonly bindingDigest: string;
+    readonly resolvedTargetDigest: string;
+    readonly sourceArtifactId: string;
+  };
+  readonly approvalScope: {
+    readonly sourceSha256: string;
+    readonly documentFingerprint: string;
+  };
+}): { binding: AdmissionClaimBinding; context: AdmissionClaimVerificationContext } {
+  const { scope, actorId, runDir, expectedOperationDigest, claim, approvalScope } = params;
+  const operationId = `stage:${scope.stage}:${scope.runRef.slice(0, 12)}`;
+  const binding: AdmissionClaimBinding = {
+    claimId: scope.claimId,
+    jobId: scope.nativeJobId,
+    approvalId: scope.approvalId,
+    actorId,
+    operationId,
+    requestDigest: claim.requestDigest,
+    bindingDigest: claim.bindingDigest,
+    operationDigest: expectedOperationDigest,
+    resolvedTargetDigest: claim.resolvedTargetDigest,
+    sourceArtifactId: claim.sourceArtifactId,
+    sourceSha256: approvalScope.sourceSha256,
+    documentFingerprint: approvalScope.documentFingerprint,
+    targetStoryId: 'stage-scope',
+    expectedVersion: scope.planVersion,
+    planVersion: scope.planVersion,
+    outputScope: runDir,
+    state: 'job_admitted',
+  };
+  const context: AdmissionClaimVerificationContext = {
+    jobId: scope.nativeJobId,
+    actorId,
+    operationId,
+    sourceDocxSha256: approvalScope.sourceSha256,
+    templateInddSha256: null,
+    documentFingerprint: approvalScope.documentFingerprint,
+    targetStoryId: binding.targetStoryId,
+    expectedVersion: scope.planVersion,
+    planVersion: scope.planVersion,
+    outputScope: runDir,
+  };
+  return { binding, context };
 }
 
 async function verifyDurableStageClaim(params: {
@@ -286,37 +396,14 @@ async function verifyDurableStageClaim(params: {
   if (!approval) {
     throw new IssueError('NATIVE_APPROVAL_RECORD_NOT_FOUND');
   }
-  const binding: AdmissionClaimBinding = {
-    claimId: scope.claimId,
-    jobId: scope.nativeJobId,
-    approvalId: scope.approvalId,
+  const { binding, context } = buildAdmissionClaimPayload({
+    scope,
     actorId,
-    operationId: `stage:${scope.stage}:${scope.runRef.slice(0, 12)}`,
-    requestDigest: claim.requestDigest,
-    bindingDigest: claim.bindingDigest,
-    operationDigest: expectedOperationDigest,
-    resolvedTargetDigest: claim.resolvedTargetDigest,
-    sourceArtifactId: claim.sourceArtifactId,
-    sourceSha256: approval.scope.sourceSha256,
-    documentFingerprint: approval.scope.documentFingerprint,
-    targetStoryId: 'stage-scope',
-    expectedVersion: scope.planVersion,
-    planVersion: scope.planVersion,
-    outputScope: runDir,
-    state: 'job_admitted',
-  };
-  const context: AdmissionClaimVerificationContext = {
-    jobId: scope.nativeJobId,
-    actorId,
-    operationId: binding.operationId,
-    sourceDocxSha256: approval.scope.sourceSha256,
-    templateInddSha256: null,
-    documentFingerprint: approval.scope.documentFingerprint,
-    targetStoryId: binding.targetStoryId,
-    expectedVersion: scope.planVersion,
-    planVersion: scope.planVersion,
-    outputScope: runDir,
-  };
+    runDir,
+    expectedOperationDigest,
+    claim,
+    approvalScope: approval.scope,
+  });
   const verifyClaim = createDurableAdmissionClaimVerifier({
     claimJournal: stores.claimJournal,
     approvalStore: stores.approvalStore,
@@ -344,32 +431,45 @@ function verifyStageHmac(params: {
     nativeJobId: params.scope.nativeJobId,
     approvalId: params.scope.approvalId,
   };
-  if (params.callerSignature !== undefined) {
-    const valid = verifyNativeStageApprovalHmac(payload, params.callerSignature, params.approvalHmacKey);
-    if (!valid) throw new IssueError('NATIVE_APPROVAL_SIGNATURE_INVALID');
-    return;
+  const signatureToVerify =
+    params.callerSignature !== undefined
+      ? params.callerSignature
+      : signNativeStageApprovalHmac(payload, params.approvalHmacKey);
+  const valid = verifyNativeStageApprovalHmac(payload, signatureToVerify, params.approvalHmacKey);
+  if (!valid) {
+    throw new IssueError('NATIVE_APPROVAL_SIGNATURE_INVALID');
   }
-  const serverSignature = signNativeStageApprovalHmac(payload, params.approvalHmacKey);
-  const verified = verifyNativeStageApprovalHmac(payload, serverSignature, params.approvalHmacKey);
-  if (!verified) throw new IssueError('NATIVE_APPROVAL_SIGNATURE_INVALID');
 }
 
-async function resolveVerifiedStageRunner(
+function assertHostIdentityUnchanged(
   options: NativeStageRunnerResolutionOptions,
-): Promise<{ runner: AppleEventScriptRunner; hostIdentity: string }> {
-  if (options.runner) {
-    const hostIdentity = 'synthetic-runner';
-    if (options.continuing && options.expectedHostIdentity && options.expectedHostIdentity !== hostIdentity) {
-      throw new IssueError('NATIVE_HOST_IDENTITY_CHANGED');
-    }
-    return { runner: options.runner, hostIdentity };
+  hostIdentity: string,
+): void {
+  if (!options.continuing) return;
+  if (!options.expectedHostIdentity) return;
+  if (options.expectedHostIdentity !== hostIdentity) {
+    throw new IssueError('NATIVE_HOST_IDENTITY_CHANGED');
   }
+}
+
+function isLiveHostBusy(
+  probe: { readonly busy: boolean; readonly openDocumentCount: number | null },
+  continuing?: boolean,
+): boolean {
+  if (!probe.busy) return false;
+  if (!continuing) return true;
+  return probe.openDocumentCount !== 1;
+}
+
+async function probeAutoLocalBridge(
+  options: NativeStageRunnerResolutionOptions,
+) {
   const env = options.env ?? process.env;
   const automaticLocal = isExplicitAutoLocalMode(env);
   if (!automaticLocal) {
     throw new IssueError('NATIVE_HOST_UNAVAILABLE');
   }
-  const status = await evaluateLiveNativeBridgeStatus(
+  return evaluateLiveNativeBridgeStatus(
     options,
     {
       automaticLocal,
@@ -380,22 +480,33 @@ async function resolveVerifiedStageRunner(
     },
     { probe: true, allowLaunch: Boolean(options.allowLaunch) },
   );
+}
+
+async function resolveLiveAutoLocalRunner(
+  options: NativeStageRunnerResolutionOptions,
+): Promise<{ runner: AppleEventScriptRunner; hostIdentity: string }> {
+  const status = await probeAutoLocalBridge(options);
   if (!status.nativeMutationEnabled || !status.probe.selectedAppName) {
     throw new IssueError('NATIVE_HOST_UNAVAILABLE');
   }
-  if (status.probe.busy && (!options.continuing || status.probe.openDocumentCount !== 1)) {
+  if (isLiveHostBusy(status.probe, options.continuing)) {
     throw new IssueError('NATIVE_HOST_BUSY');
   }
   const hostIdentity = status.probe.selectedAppName;
-  if (options.continuing && options.expectedHostIdentity && options.expectedHostIdentity !== hostIdentity) {
-    throw new IssueError('NATIVE_HOST_IDENTITY_CHANGED');
-  }
+  assertHostIdentityUnchanged(options, hostIdentity);
   return { runner: createOsascriptAppleEventRunner({ appName: hostIdentity }), hostIdentity };
 }
 
-type StageRunOutcome =
-  | { readonly ledger: NativeStageLedger; readonly record: NativeStageRecord }
-  | { readonly refusal: unknown };
+async function resolveVerifiedStageRunner(
+  options: NativeStageRunnerResolutionOptions,
+): Promise<{ runner: AppleEventScriptRunner; hostIdentity: string }> {
+  if (options.runner) {
+    const hostIdentity = 'synthetic-runner';
+    assertHostIdentityUnchanged(options, hostIdentity);
+    return { runner: options.runner, hostIdentity };
+  }
+  return resolveLiveAutoLocalRunner(options);
+}
 
 async function dispatchStageUnderHostLock(params: {
   readonly lock: DurableHostLockHandle;
@@ -407,25 +518,12 @@ async function dispatchStageUnderHostLock(params: {
   readonly nextStage: NativeRunStep;
   readonly runner: AppleEventScriptRunner;
   readonly jobLifecycleHooks: ReturnType<typeof createDurableJobLifecycleHooks>;
-  readonly runStage: (args: {
-    readonly runner: AppleEventScriptRunner;
-    readonly executionRunId: string;
-    readonly jobId: string;
-    readonly hostIdentity: string;
-    readonly lock: DurableHostLockHandle;
-  }) => Promise<StageRunOutcome>;
+  readonly runStage: StageRunCallback;
 }): Promise<StageRunOutcome> {
   const { lock, execution, authorityJobId, nativeJobId, hostIdentity, runDir, nextStage, runner, jobLifecycleHooks } = params;
-  await jobLifecycleHooks.onBeforeDispatch({
-    jobId: nativeJobId,
-    hostLockId: lock.payload.lockId,
-    runDir,
-  });
-  execution.commitDispatchIntent({
-    jobId: authorityJobId,
-    hostLockId: lock.payload.lockId,
-    runDir,
-  });
+  const hostLockId = lock.payload.lockId;
+  await jobLifecycleHooks.onBeforeDispatch({ jobId: nativeJobId, hostLockId, runDir });
+  execution.commitDispatchIntent({ jobId: authorityJobId, hostLockId, runDir });
   try {
     const outcome = await params.runStage({
       runner,
@@ -438,21 +536,17 @@ async function dispatchStageUnderHostLock(params: {
       await jobLifecycleHooks.onUnknownOutcome({
         jobId: nativeJobId,
         stage: nextStage,
-        error: outcome.refusal instanceof Error ? outcome.refusal.message : String(outcome.refusal),
+        error: formatErrorMessage(outcome.refusal),
       });
       return outcome;
     }
-    await jobLifecycleHooks.onSucceeded({
-      jobId: nativeJobId,
-      hostLockId: lock.payload.lockId,
-      runDir,
-    });
+    await jobLifecycleHooks.onSucceeded({ jobId: nativeJobId, hostLockId, runDir });
     return outcome;
   } catch (error) {
     await jobLifecycleHooks.onUnknownOutcome({
       jobId: nativeJobId,
       stage: nextStage,
-      error: error instanceof Error ? error.message : String(error),
+      error: formatErrorMessage(error),
     });
     throw error;
   }
@@ -473,6 +567,265 @@ function createAuthorityPort(
   };
 }
 
+function isHostLockBlocking(status: {
+  readonly locked: boolean;
+  readonly payload?: unknown;
+  readonly isStale?: boolean;
+  readonly barrierActive?: boolean;
+}): boolean {
+  if (!status.locked || !status.payload) return false;
+  return !status.isStale || Boolean(status.barrierActive);
+}
+
+async function assertPreflightHostLockAvailable(
+  canonicalRoot: string,
+  lockFilePath: string,
+  hostIdentity: string,
+): Promise<void> {
+  const preflightLock = await new NativeHostLock({
+    workspaceRoot: canonicalRoot,
+    lockFilePath,
+    hostIdentity,
+    heartbeatIntervalMs: 0,
+  }).inspect();
+  if (!isHostLockBlocking(preflightLock) || !preflightLock.payload) return;
+  throw new HostLockConflictError(
+    `NATIVE_HOST_BUSY: Native host lock is held by job ${preflightLock.payload.jobId}`,
+    preflightLock.payload,
+    preflightLock.barrierActive ? 'dispatched-recovery-barrier' : 'active-owner',
+  );
+}
+
+async function runCoordinatedPreflight(params: {
+  readonly authority: ExecutionAuthorityHandle;
+  readonly canonicalRoot: string;
+  readonly stores: DurableStageStores;
+  readonly identifiers: VerifiedAuthorityIdentifiers;
+  readonly expectedBinding: ExpectedStageScopeBinding;
+  readonly approvalHmacKey: string;
+  readonly runDir: string;
+  readonly runnerOptions: NativeStageRunnerResolutionOptions;
+}): Promise<{ runner: AppleEventScriptRunner; hostIdentity: string; lockFilePath: string }> {
+  const { authority, canonicalRoot, stores, identifiers, expectedBinding, approvalHmacKey, runDir, runnerOptions } = params;
+  const preflightRun = authority.getRun(identifiers.executionRunId, identifiers.actorId);
+  const preflightScope = assertStageScopeMatches(
+    preflightRun.scope,
+    preflightRun.scopeDigest,
+    expectedBinding,
+  );
+  await verifyDurableStageClaim({
+    canonicalRoot,
+    stores,
+    scope: preflightScope,
+    actorId: identifiers.actorId,
+    runDir,
+  });
+  verifyStageHmac({
+    executionRunId: identifiers.executionRunId,
+    admissionId: identifiers.admissionId,
+    actorId: identifiers.actorId,
+    scopeDigest: preflightRun.scopeDigest,
+    scope: preflightScope,
+    approvalHmacKey,
+    callerSignature: identifiers.approvalSignature,
+  });
+  const { runner, hostIdentity } = await resolveVerifiedStageRunner(runnerOptions);
+  const lockFilePath = runnerOptions.syntheticHostLockPath ?? COORDINATED_HOST_LOCK_PATH;
+  await assertPreflightHostLockAvailable(canonicalRoot, lockFilePath, hostIdentity);
+  return { runner, hostIdentity, lockFilePath };
+}
+
+async function acquireLockAndDispatchStage(params: {
+  readonly ctx: CoordinatedWorkerContext;
+  readonly execution: TrustedExecutionInput<NativeStageAuthorityScope>;
+  readonly authorityJobId: string;
+  readonly nativeJobId: string;
+  readonly reservedLockId: string;
+}): Promise<StageRunOutcome> {
+  const { ctx, execution, authorityJobId, nativeJobId, reservedLockId } = params;
+  try {
+    return await withDurableHostLock(
+      authorityJobId,
+      (lock) =>
+        dispatchStageUnderHostLock({
+          lock,
+          execution,
+          authorityJobId,
+          nativeJobId,
+          hostIdentity: ctx.hostIdentity,
+          runDir: ctx.runDir,
+          nextStage: ctx.nextStage,
+          runner: ctx.runner,
+          jobLifecycleHooks: ctx.jobLifecycleHooks,
+          runStage: ctx.runStage,
+        }),
+      {
+        workspaceRoot: ctx.canonicalRoot,
+        lockFilePath: ctx.lockFilePath,
+        hostIdentity: ctx.hostIdentity,
+        heartbeatIntervalMs: 0,
+      },
+      reservedLockId,
+    );
+  } catch (error) {
+    if (error instanceof HostLockConflictError) {
+      throw new HostLockConflictError(
+        `NATIVE_HOST_BUSY: ${error.message}`,
+        error.existingLock,
+        error.reason,
+      );
+    }
+    throw error;
+  }
+}
+
+async function executeCoordinatedStageWorker(
+  ctx: CoordinatedWorkerContext,
+  execution: TrustedExecutionInput<NativeStageAuthorityScope>,
+): Promise<ExecutionOutcome> {
+  const scope = assertStageScopeMatches(
+    execution.scope,
+    execution.scopeDigest,
+    ctx.expectedBinding,
+  );
+  const authorityAdmission = ctx.authority.getAdmission(
+    execution.runId,
+    execution.actorId,
+    execution.admissionId,
+  );
+  if (authorityAdmission.state !== 'reserved') {
+    throw new IssueError('EXECUTION_AUTHORITY_INVALID_STATE');
+  }
+  await verifyDurableStageClaim({
+    canonicalRoot: ctx.canonicalRoot,
+    stores: ctx.stores,
+    scope,
+    actorId: execution.actorId,
+    runDir: ctx.runDir,
+  });
+  verifyStageHmac({
+    executionRunId: execution.runId,
+    admissionId: execution.admissionId,
+    actorId: execution.actorId,
+    scopeDigest: execution.scopeDigest,
+    scope,
+    approvalHmacKey: ctx.approvalHmacKey,
+    callerSignature: ctx.callerSignature,
+  });
+  const reservedLockId = randomUUID();
+  execution.prepareHostLock({
+    jobId: authorityAdmission.jobId,
+    hostLockId: reservedLockId,
+    runDir: ctx.runDir,
+  });
+  const outcome = await acquireLockAndDispatchStage({
+    ctx,
+    execution,
+    authorityJobId: authorityAdmission.jobId,
+    nativeJobId: scope.nativeJobId,
+    reservedLockId,
+  });
+  if ('refusal' in outcome) {
+    ctx.resultBox.refusalError = outcome.refusal;
+    return 'failed';
+  }
+  ctx.resultBox.ledger = outcome.ledger;
+  ctx.resultBox.record = outcome.record;
+  ctx.resultBox.resolvedJobId = scope.nativeJobId;
+  return outcome.record.status === 'failed' ? 'failed' : 'succeeded';
+}
+
+function unwrapCoordinatedStageResult(
+  resultBox: CoordinatedWorkerResultBox,
+  executionRunId: string,
+  hostIdentity: string,
+): CoordinatedStageDispatchResult {
+  if (resultBox.refusalError !== null) {
+    throw resultBox.refusalError;
+  }
+  if (!resultBox.record || !resultBox.ledger) {
+    throw new IssueError('NATIVE_STAGE_EXECUTION_FAILED');
+  }
+  return {
+    ledger: resultBox.ledger,
+    record: resultBox.record,
+    executionRunId,
+    jobId: resultBox.resolvedJobId,
+    hostIdentity,
+  };
+}
+
+function buildExpectedStageBinding(params: {
+  readonly selection: RunSelectionData;
+  readonly plan: IssuePlan;
+  readonly composition: CompositionRecord;
+  readonly nextStage: NativeRunStep;
+  readonly claimId?: string;
+}): ExpectedStageScopeBinding {
+  return {
+    projectId: params.selection.projectId,
+    runRef: params.selection.runRef,
+    planId: params.plan.planId,
+    planVersion: params.plan.version,
+    compositionId: params.composition.compositionId,
+    derivativeSha256: params.composition.derivativeSha256,
+    stage: params.nextStage,
+    claimId: params.claimId,
+  };
+}
+
+async function runCoordinatedStageWithAuthority(params: {
+  readonly authority: ExecutionAuthorityHandle;
+  readonly canonicalRoot: string;
+  readonly approvalHmacKey: string;
+  readonly identifiers: VerifiedAuthorityIdentifiers;
+  readonly expectedBinding: ExpectedStageScopeBinding;
+  readonly nextStage: NativeRunStep;
+  readonly runDir: string;
+  readonly runnerOptions: NativeStageRunnerResolutionOptions;
+  readonly runStage: StageRunCallback;
+}): Promise<CoordinatedStageDispatchResult> {
+  const { authority, canonicalRoot, approvalHmacKey, identifiers, expectedBinding } = params;
+  const stores = await openDurableStageStores(canonicalRoot);
+  const { runner, hostIdentity, lockFilePath } = await runCoordinatedPreflight({
+    authority,
+    canonicalRoot,
+    stores,
+    identifiers,
+    expectedBinding,
+    approvalHmacKey,
+    runDir: params.runDir,
+    runnerOptions: params.runnerOptions,
+  });
+  const resultBox: CoordinatedWorkerResultBox = { resolvedJobId: '', refusalError: null };
+  const workerCtx: CoordinatedWorkerContext = {
+    authority,
+    canonicalRoot,
+    stores,
+    jobLifecycleHooks: createDurableJobLifecycleHooks(stores.jobStore),
+    expectedBinding,
+    approvalHmacKey,
+    callerSignature: identifiers.approvalSignature,
+    runDir: params.runDir,
+    nextStage: params.nextStage,
+    lockFilePath,
+    runner,
+    hostIdentity,
+    runStage: params.runStage,
+    resultBox,
+  };
+  const coordinator = new ExecutionCoordinator(
+    createAuthorityPort(authority),
+    (execution) => executeCoordinatedStageWorker(workerCtx, execution),
+  );
+  await coordinator.execute({
+    runId: identifiers.executionRunId,
+    actorId: identifiers.actorId,
+    admissionId: identifiers.admissionId,
+  });
+  return unwrapCoordinatedStageResult(resultBox, identifiers.executionRunId, hostIdentity);
+}
+
 export async function executeCoordinatedNativeStage(params: {
   readonly root: string;
   readonly selection: RunSelectionData;
@@ -482,13 +835,7 @@ export async function executeCoordinatedNativeStage(params: {
   readonly runDir: string;
   readonly grant: NativeStageAuthorityGrantInput;
   readonly runnerOptions: NativeStageRunnerResolutionOptions;
-  readonly runStage: (args: {
-    readonly runner: AppleEventScriptRunner;
-    readonly executionRunId: string;
-    readonly jobId: string;
-    readonly hostIdentity: string;
-    readonly lock: DurableHostLockHandle;
-  }) => Promise<StageRunOutcome>;
+  readonly runStage: StageRunCallback;
 }): Promise<CoordinatedStageDispatchResult> {
   const identifiers = requireAuthorityIdentifiers(params.grant);
   const canonicalRoot = await realpath(params.root);
@@ -501,170 +848,24 @@ export async function executeCoordinatedNativeStage(params: {
     initialize: false,
   });
   try {
-    const stores = await openDurableStageStores(canonicalRoot);
-    const jobLifecycleHooks = createDurableJobLifecycleHooks(stores.jobStore);
-    const expectedBinding: ExpectedStageScopeBinding = {
-      projectId: params.selection.projectId,
-      runRef: params.selection.runRef,
-      planId: params.plan.planId,
-      planVersion: params.plan.version,
-      compositionId: params.composition.compositionId,
-      derivativeSha256: params.composition.derivativeSha256,
-      stage: params.nextStage,
+    const expectedBinding = buildExpectedStageBinding({
+      selection: params.selection,
+      plan: params.plan,
+      composition: params.composition,
+      nextStage: params.nextStage,
       claimId: identifiers.claimId,
-    };
-
-    // Read-only preflight before reserving host_slot so invalid grants or
-    // unavailable local InDesign hosts fail closed without wedging recovery.
-    const preflightRun = authority.getRun(identifiers.executionRunId, identifiers.actorId);
-    const preflightScope = assertStageScopeMatches(
-      preflightRun.scope,
-      preflightRun.scopeDigest,
-      expectedBinding,
-    );
-    await verifyDurableStageClaim({
+    });
+    return await runCoordinatedStageWithAuthority({
+      authority,
       canonicalRoot,
-      stores,
-      scope: preflightScope,
-      actorId: identifiers.actorId,
-      runDir: params.runDir,
-    });
-    verifyStageHmac({
-      executionRunId: identifiers.executionRunId,
-      admissionId: identifiers.admissionId,
-      actorId: identifiers.actorId,
-      scopeDigest: preflightRun.scopeDigest,
-      scope: preflightScope,
       approvalHmacKey,
-      callerSignature: identifiers.approvalSignature,
+      identifiers,
+      expectedBinding,
+      nextStage: params.nextStage,
+      runDir: params.runDir,
+      runnerOptions: params.runnerOptions,
+      runStage: params.runStage,
     });
-    const { runner, hostIdentity } = await resolveVerifiedStageRunner(params.runnerOptions);
-    const lockFilePath = params.runnerOptions.syntheticHostLockPath ?? COORDINATED_HOST_LOCK_PATH;
-    const preflightLock = await new NativeHostLock({
-      workspaceRoot: canonicalRoot,
-      lockFilePath,
-      hostIdentity,
-      heartbeatIntervalMs: 0,
-    }).inspect();
-    if (
-      preflightLock.locked &&
-      preflightLock.payload &&
-      (!preflightLock.isStale || preflightLock.barrierActive)
-    ) {
-      throw new HostLockConflictError(
-        `NATIVE_HOST_BUSY: Native host lock is held by job ${preflightLock.payload.jobId}`,
-        preflightLock.payload,
-        preflightLock.barrierActive ? 'dispatched-recovery-barrier' : 'active-owner',
-      );
-    }
-
-    let stageLedger: NativeStageLedger | undefined;
-    let stageRecord: NativeStageRecord | undefined;
-    let resolvedJobId = '';
-    let refusalError: unknown = null;
-
-    const worker = async (
-      execution: TrustedExecutionInput<NativeStageAuthorityScope>,
-    ): Promise<ExecutionOutcome> => {
-      const scope = assertStageScopeMatches(
-        execution.scope,
-        execution.scopeDigest,
-        expectedBinding,
-      );
-      const authorityAdmission = authority.getAdmission(
-        execution.runId,
-        execution.actorId,
-        execution.admissionId,
-      );
-      if (authorityAdmission.state !== 'reserved') {
-        throw new IssueError('EXECUTION_AUTHORITY_INVALID_STATE');
-      }
-      await verifyDurableStageClaim({
-        canonicalRoot,
-        stores,
-        scope,
-        actorId: execution.actorId,
-        runDir: params.runDir,
-      });
-      verifyStageHmac({
-        executionRunId: execution.runId,
-        admissionId: execution.admissionId,
-        actorId: execution.actorId,
-        scopeDigest: execution.scopeDigest,
-        scope,
-        approvalHmacKey,
-        callerSignature: identifiers.approvalSignature,
-      });
-      const reservedLockId = randomUUID();
-      execution.prepareHostLock({
-        jobId: authorityAdmission.jobId,
-        hostLockId: reservedLockId,
-        runDir: params.runDir,
-      });
-      let outcome: StageRunOutcome;
-      try {
-        outcome = await withDurableHostLock(
-          authorityAdmission.jobId,
-          (lock) =>
-            dispatchStageUnderHostLock({
-              lock,
-              execution,
-              authorityJobId: authorityAdmission.jobId,
-              nativeJobId: scope.nativeJobId,
-              hostIdentity,
-              runDir: params.runDir,
-              nextStage: params.nextStage,
-              runner,
-              jobLifecycleHooks,
-              runStage: params.runStage,
-            }),
-          {
-            workspaceRoot: canonicalRoot,
-            lockFilePath: params.runnerOptions.syntheticHostLockPath ?? COORDINATED_HOST_LOCK_PATH,
-            hostIdentity,
-            heartbeatIntervalMs: 0,
-          },
-          reservedLockId,
-        );
-      } catch (error) {
-        if (error instanceof HostLockConflictError) {
-          throw new HostLockConflictError(
-            `NATIVE_HOST_BUSY: ${error.message}`,
-            error.existingLock,
-            error.reason,
-          );
-        }
-        throw error;
-      }
-      if ('refusal' in outcome) {
-        refusalError = outcome.refusal;
-        return 'failed';
-      }
-      stageLedger = outcome.ledger;
-      stageRecord = outcome.record;
-      resolvedJobId = scope.nativeJobId;
-      return stageRecord.status === 'failed' ? 'failed' : 'succeeded';
-    };
-
-    const coordinator = new ExecutionCoordinator(createAuthorityPort(authority), worker);
-    await coordinator.execute({
-      runId: identifiers.executionRunId,
-      actorId: identifiers.actorId,
-      admissionId: identifiers.admissionId,
-    });
-    if (refusalError !== null) {
-      throw refusalError;
-    }
-    if (!stageRecord || !stageLedger) {
-      throw new IssueError('NATIVE_STAGE_EXECUTION_FAILED');
-    }
-    return {
-      ledger: stageLedger,
-      record: stageRecord,
-      executionRunId: identifiers.executionRunId,
-      jobId: resolvedJobId,
-      hostIdentity,
-    };
   } finally {
     authority.close();
   }
@@ -738,14 +939,16 @@ export async function collectProtectedSourceFiles(params: {
     await addCanonicalProtectedPath(protectedPaths, docxPath, excludedDest);
   }
 
+  const composeStage = params.ledger.stages.native_compose;
+  const proofStage = params.ledger.stages.native_proof_render;
   await addCanonicalProtectedPath(
     protectedPaths,
-    params.ledger.stages.native_compose?.workingDocumentPath,
+    composeStage ? composeStage.workingDocumentPath : undefined,
     excludedDest,
   );
   await addCanonicalProtectedPath(
     protectedPaths,
-    params.ledger.stages.native_proof_render?.derivativeInddPath,
+    proofStage ? proofStage.derivativeInddPath : undefined,
     excludedDest,
   );
   await addCanonicalProtectedPath(protectedPaths, params.targetDocumentPath, excludedDest);

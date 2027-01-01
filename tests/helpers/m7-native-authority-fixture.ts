@@ -44,6 +44,15 @@ export interface ProvisionedNativeStageGrant {
   readonly stage: NativeRunStep;
 }
 
+type CompleteComposition = IssueCompositionRecordV2 & { derivativeSha256: string };
+type FixturePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
+type FixtureComposition = {
+  readonly compositionId: string;
+  readonly derivativeSha256: string;
+  readonly derivativeArtifactId?: string;
+  readonly idmlSourceFileId: string;
+};
+
 const TEST_HOST_SERIAL_LOCK_PATH = path.join(
   path.dirname(COORDINATED_HOST_LOCK_PATH),
   '.test-native-host-serial.lock',
@@ -59,50 +68,86 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-export async function cleanupCoordinatedHostLock(): Promise<void> {
+function parseLockOwnerPid(raw: string): number | null {
   try {
-    const raw = await readFile(COORDINATED_HOST_LOCK_PATH, 'utf8');
     const parsed = JSON.parse(raw) as { pid?: unknown };
-    if (typeof parsed.pid === 'number' && parsed.pid !== process.pid && isProcessAlive(parsed.pid)) {
-      return;
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    return typeof parsed.pid === 'number' ? parsed.pid : null;
+  } catch {
+    return null;
   }
+}
+
+function isOtherProcessHoldingLock(raw: string): boolean {
+  const pid = parseLockOwnerPid(raw);
+  if (pid === null || pid === process.pid) return false;
+  return isProcessAlive(pid);
+}
+
+async function readHostLockIfPresent(): Promise<string | null> {
+  try {
+    return await readFile(COORDINATED_HOST_LOCK_PATH, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    return '';
+  }
+}
+
+export async function cleanupCoordinatedHostLock(): Promise<void> {
+  const raw = await readHostLockIfPresent();
+  if (raw === null) return;
+  if (raw.length > 0 && isOtherProcessHoldingLock(raw)) return;
   await rm(COORDINATED_HOST_LOCK_PATH, { force: true });
   await rm(`${COORDINATED_HOST_LOCK_PATH}.mutation-guard`, { force: true });
 }
 
+async function writeAndCloseSerialLock(handle: Awaited<ReturnType<typeof open>>): Promise<void> {
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }), 'utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
+async function tryAcquireSerialLockFile(): Promise<boolean> {
+  try {
+    const handle = await open(TEST_HOST_SERIAL_LOCK_PATH, 'wx', 0o600);
+    await writeAndCloseSerialLock(handle);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    return false;
+  }
+}
+
+async function clearStaleSerialLockIfDead(): Promise<boolean> {
+  try {
+    const raw = await readFile(TEST_HOST_SERIAL_LOCK_PATH, 'utf8');
+    const pid = parseLockOwnerPid(raw);
+    if (pid === null || isProcessAlive(pid)) return false;
+    await rm(TEST_HOST_SERIAL_LOCK_PATH, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForSerialLockRetry(deadline: number): Promise<void> {
+  if (await clearStaleSerialLockIfDead()) return;
+  if (Date.now() > deadline) {
+    throw new Error('TEST_HOST_SERIAL_LOCK_TIMEOUT');
+  }
+  await new Promise((resolve) => setTimeout(resolve, 25));
+}
+
+async function acquireSerialTestLock(deadline: number): Promise<void> {
+  while (!(await tryAcquireSerialLockFile())) {
+    await waitForSerialLockRetry(deadline);
+  }
+}
+
 export async function withSerializedNativeHostTestLock<T>(fn: () => Promise<T>): Promise<T> {
   await mkdir(path.dirname(TEST_HOST_SERIAL_LOCK_PATH), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + 60_000;
-  while (true) {
-    try {
-      const handle = await open(TEST_HOST_SERIAL_LOCK_PATH, 'wx', 0o600);
-      try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, acquiredAt: Date.now() }), 'utf8');
-      } finally {
-        await handle.close();
-      }
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        const raw = await readFile(TEST_HOST_SERIAL_LOCK_PATH, 'utf8');
-        const parsed = JSON.parse(raw) as { pid?: unknown };
-        if (typeof parsed.pid === 'number' && !isProcessAlive(parsed.pid)) {
-          await rm(TEST_HOST_SERIAL_LOCK_PATH, { force: true });
-          continue;
-        }
-      } catch {
-        // Concurrent creator may still be writing; retry.
-      }
-      if (Date.now() > deadline) {
-        throw new Error('TEST_HOST_SERIAL_LOCK_TIMEOUT');
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-  }
+  await acquireSerialTestLock(Date.now() + 60_000);
   try {
     return await fn();
   } finally {
@@ -128,100 +173,86 @@ export async function ensureNativeAuthorityProvisioned(root: string): Promise<st
   return hmacKey;
 }
 
+async function resolveFixturePlanId(root: string, selection: RunSelectionData): Promise<string> {
+  const fromRecipe = await resolvePlanIdFromSavedRecipe(root, selection);
+  if (fromRecipe) return fromRecipe;
+  const created = await lookupPastStep(root, selection, 'create_issue');
+  const createdPlanId = created && 'planId' in created ? created.planId : undefined;
+  if (!createdPlanId) throw new Error('TEST_FIXTURE_PLAN_NOT_FOUND');
+  return createdPlanId;
+}
+
+function isCompleteCompositionWithHash(record: unknown): record is CompleteComposition {
+  if (!record) return false;
+  const candidate = record as IssueCompositionRecordV2;
+  return isIssueCompositionRecordComplete(candidate) && Boolean(candidate.derivativeSha256);
+}
+
+async function findAppliedComposition(
+  root: string,
+  repo: ProjectRepository,
+  selection: RunSelectionData,
+): Promise<CompleteComposition | null> {
+  const applied = await lookupPastStep(root, selection, 'compose_idml');
+  const compositionId = applied && 'compositionId' in applied ? applied.compositionId : undefined;
+  if (!compositionId) return null;
+  const byId = repo.getIssueComposition(compositionId);
+  return isCompleteCompositionWithHash(byId) ? byId : null;
+}
+
+function isMatchingPlanComposition(
+  record: unknown,
+  plan: FixturePlan,
+): record is CompleteComposition {
+  if (!isCompleteCompositionWithHash(record)) return false;
+  return record.planId === plan.planId && record.planVersion === plan.version;
+}
+
 async function resolvePlanAndComposition(
   root: string,
   repo: ProjectRepository,
   selection: RunSelectionData,
 ) {
-  let planId = await resolvePlanIdFromSavedRecipe(root, selection);
-  if (!planId) {
-    const created = await lookupPastStep(root, selection, 'create_issue');
-    if (created && 'planId' in created && created.planId) {
-      planId = created.planId;
-    }
-  }
-  if (!planId) throw new Error('TEST_FIXTURE_PLAN_NOT_FOUND');
+  const planId = await resolveFixturePlanId(root, selection);
   const plan = repo.getIssuePlan(planId);
   if (!plan) throw new Error('TEST_FIXTURE_PLAN_NOT_FOUND');
   const wordLayout = await resolveNativeWordLayout(root, repo, selection, plan);
-  if (wordLayout) {
-    return { plan, composition: wordLayout };
-  }
-  const applied = await lookupPastStep(root, selection, 'compose_idml');
-  if (applied && 'compositionId' in applied && applied.compositionId) {
-    const byId = repo.getIssueComposition(applied.compositionId);
-    if (byId && isIssueCompositionRecordComplete(byId) && byId.derivativeSha256) {
-      return {
-        plan,
-        composition: byId as IssueCompositionRecordV2 & { derivativeSha256: string },
-      };
-    }
-  }
+  if (wordLayout) return { plan, composition: wordLayout };
+  const applied = await findAppliedComposition(root, repo, selection);
+  if (applied) return { plan, composition: applied };
   const composition = repo
     .listIssueCompositions(plan.projectId)
-    .filter(
-      (r): r is IssueCompositionRecordV2 & { derivativeSha256: string } =>
-        isIssueCompositionRecordComplete(r) &&
-        r.planId === plan.planId &&
-        r.planVersion === plan.version &&
-        Boolean(r.derivativeSha256),
-    )
+    .filter((r) => isMatchingPlanComposition(r, plan))
     .at(-1);
   if (!composition) throw new Error('TEST_FIXTURE_COMPOSITION_NOT_FOUND');
   return { plan, composition };
 }
 
-export async function provisionNativeStageGrant(params: {
-  readonly root: string;
-  readonly repo: ProjectRepository;
+async function resolveFixtureTargetStage(params: {
+  readonly canonicalRoot: string;
   readonly selection: RunSelectionData;
-  readonly stage?: NativeRunStep;
-  readonly actorId?: string;
-}): Promise<ProvisionedNativeStageGrant> {
-  const canonicalRoot = await realpath(params.root);
-  const hmacKey = await ensureNativeAuthorityProvisioned(canonicalRoot);
-  const actorId = params.actorId ?? 'operator-local';
-  const { plan, composition } = await resolvePlanAndComposition(
-    canonicalRoot,
-    params.repo,
-    params.selection,
-  );
-  const ledger = await readNativeStageLedger(canonicalRoot, params.selection, {
-    planId: plan.planId,
-    planVersion: plan.version,
-    compositionId: composition.compositionId,
-    derivativeSha256: composition.derivativeSha256,
+  readonly plan: FixturePlan;
+  readonly composition: FixtureComposition;
+  readonly explicitStage?: NativeRunStep;
+}): Promise<NativeRunStep> {
+  if (params.explicitStage) return params.explicitStage;
+  const ledger = await readNativeStageLedger(params.canonicalRoot, params.selection, {
+    planId: params.plan.planId,
+    planVersion: params.plan.version,
+    compositionId: params.composition.compositionId,
+    derivativeSha256: params.composition.derivativeSha256,
   });
-  const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
-  const stage =
-    params.stage ??
-    resolveNextNativeStageFromLedger({ ledger, requiresThreeWayRevision: requiresThreeWay });
+  const derivedFrom = params.plan.derivedFrom;
+  const requiresThreeWay = Boolean(derivedFrom && derivedFrom.purpose === 'manuscript-revision');
+  const stage = resolveNextNativeStageFromLedger({
+    ledger,
+    requiresThreeWayRevision: requiresThreeWay,
+  });
   if (!stage) throw new Error('TEST_FIXTURE_NO_NEXT_STAGE');
+  return stage;
+}
 
-  const sourceFile = params.repo.getFile(composition.idmlSourceFileId);
-  const idmlReport = params.repo.getIdmlReport(composition.idmlSourceFileId);
-  if (!sourceFile || !idmlReport) throw new Error('TEST_FIXTURE_SOURCE_MISSING');
-
-  const operationDigest = computeNativeStageOperationDigest({
-    projectId: params.selection.projectId,
-    runRef: params.selection.runRef,
-    planId: plan.planId,
-    planVersion: plan.version,
-    compositionId: composition.compositionId,
-    derivativeSha256: composition.derivativeSha256,
-    stage,
-  });
-  const sourceArtifactId =
-    'derivativeArtifactId' in composition && composition.derivativeArtifactId
-      ? composition.derivativeArtifactId
-      : `art-${randomUUID()}`;
-  const resolvedTargetDigest = sha256Utf8NfcJson({
-    projectId: params.selection.projectId,
-    runRef: params.selection.runRef,
-    compositionId: composition.compositionId,
-    stage,
-  });
-
+async function openFixtureDurableStores(canonicalRoot: string) {
   const approvalStorePath = path.join(canonicalRoot, 'approval-records-v1.json');
   const approvalStore = new LocalApprovalStore(approvalStorePath);
   const jobStore = new NativeJobStore(path.join(canonicalRoot, 'native-jobs-v1'));
@@ -231,76 +262,135 @@ export async function provisionNativeStageGrant(params: {
   await approvalStore.load();
   await jobStore.load();
   await claimJournal.load();
+  return { approvalStore, jobStore, claimJournal };
+}
 
-  const expiresAtIso = new Date(Date.now() + 300_000).toISOString();
-  const approval = await approvalStore.create(
-    {
-      projectId: params.selection.projectId,
-      documentId: sourceFile.fileId,
-      sourceSha256: sourceFile.sha256,
-      documentFingerprint: idmlReport.documentFingerprint,
-      operationDigest,
-      planId: plan.planId,
-      planVersion: plan.version,
-      capabilities: ['replace-story-content'],
-      sourceArtifactId,
-      resolvedTargetDigest,
-    },
-    actorId,
-    expiresAtIso,
-  );
-
-  const requestDigest = sha256Utf8NfcJson(
-    buildAdmissionRequestDigestPayload({
-      projectId: params.selection.projectId,
-      mode: 'mutate',
-      documentId: sourceFile.fileId,
-      sourceArtifactId,
-      sourceSha256: sourceFile.sha256,
-      issuePlanId: plan.planId,
-      issuePlanVersion: plan.version,
-      operationDigest,
-      resolvedTargetDigest,
-      approvalId: approval.approvalId,
-    }),
-  );
-
-  const fenced = await claimJournal.executeFencedAdmission({
-    approvalStore,
-    jobStore,
-    projectId: params.selection.projectId,
-    idempotencyKey: `stage-idem-${randomUUID()}`,
-    approvalId: approval.approvalId,
-    actorId,
-    mode: 'mutate',
-    documentId: sourceFile.fileId,
-    sourceArtifactId,
-    sourceSha256: sourceFile.sha256,
-    documentFingerprint: idmlReport.documentFingerprint,
-    planId: plan.planId,
-    planVersion: plan.version,
-    capabilities: ['replace-story-content'],
-    operationDigest,
-    resolvedTargetDigest,
-    requestDigest,
-  });
-  if (!fenced.job) throw new Error('TEST_FIXTURE_JOB_ADMISSION_FAILED');
-
-  const scope: NativeStageAuthorityScope = {
-    kind: 'native-stage-v1',
-    productionRunId: `run-${params.selection.runRef.slice(0, 16)}:${stage}:${randomUUID().slice(0, 8)}`,
-    projectId: params.selection.projectId,
-    runRef: params.selection.runRef,
+function computeFixtureAdmissionDigests(params: {
+  readonly selection: RunSelectionData;
+  readonly plan: FixturePlan;
+  readonly composition: FixtureComposition;
+  readonly stage: NativeRunStep;
+}) {
+  const { selection, plan, composition, stage } = params;
+  const operationDigest = computeNativeStageOperationDigest({
+    projectId: selection.projectId,
+    runRef: selection.runRef,
     planId: plan.planId,
     planVersion: plan.version,
     compositionId: composition.compositionId,
     derivativeSha256: composition.derivativeSha256,
     stage,
+  });
+  const sourceArtifactId = composition.derivativeArtifactId ?? `art-${randomUUID()}`;
+  const resolvedTargetDigest = sha256Utf8NfcJson({
+    projectId: selection.projectId,
+    runRef: selection.runRef,
+    compositionId: composition.compositionId,
+    stage,
+  });
+  return { operationDigest, sourceArtifactId, resolvedTargetDigest };
+}
+
+async function createFixtureApprovalRecord(params: {
+  readonly approvalStore: LocalApprovalStore;
+  readonly selection: RunSelectionData;
+  readonly plan: FixturePlan;
+  readonly actorId: string;
+  readonly sourceFile: { readonly fileId: string; readonly sha256: string };
+  readonly documentFingerprint: string;
+  readonly operationDigest: string;
+  readonly sourceArtifactId: string;
+  readonly resolvedTargetDigest: string;
+}) {
+  const { approvalStore, selection, plan, actorId, sourceFile, documentFingerprint } = params;
+  return approvalStore.create(
+    {
+      projectId: selection.projectId,
+      documentId: sourceFile.fileId,
+      sourceSha256: sourceFile.sha256,
+      documentFingerprint,
+      operationDigest: params.operationDigest,
+      planId: plan.planId,
+      planVersion: plan.version,
+      capabilities: ['replace-story-content'],
+      sourceArtifactId: params.sourceArtifactId,
+      resolvedTargetDigest: params.resolvedTargetDigest,
+    },
+    actorId,
+    new Date(Date.now() + 300_000).toISOString(),
+  );
+}
+
+async function admitFixtureClaimAndJob(params: {
+  readonly canonicalRoot: string;
+  readonly selection: RunSelectionData;
+  readonly plan: FixturePlan;
+  readonly composition: FixtureComposition;
+  readonly stage: NativeRunStep;
+  readonly actorId: string;
+  readonly sourceFile: { readonly fileId: string; readonly sha256: string };
+  readonly documentFingerprint: string;
+}): Promise<{ approvalId: string; claimId: string; nativeJobId: string }> {
+  const { canonicalRoot, selection, plan, composition, stage, actorId, sourceFile, documentFingerprint } = params;
+  const digests = computeFixtureAdmissionDigests({ selection, plan, composition, stage });
+  const { approvalStore, jobStore, claimJournal } = await openFixtureDurableStores(canonicalRoot);
+  const approval = await createFixtureApprovalRecord({
+    approvalStore,
+    selection,
+    plan,
+    actorId,
+    sourceFile,
+    documentFingerprint,
+    ...digests,
+  });
+  const requestDigest = sha256Utf8NfcJson(
+    buildAdmissionRequestDigestPayload({
+      projectId: selection.projectId,
+      mode: 'mutate',
+      documentId: sourceFile.fileId,
+      sourceArtifactId: digests.sourceArtifactId,
+      sourceSha256: sourceFile.sha256,
+      issuePlanId: plan.planId,
+      issuePlanVersion: plan.version,
+      operationDigest: digests.operationDigest,
+      resolvedTargetDigest: digests.resolvedTargetDigest,
+      approvalId: approval.approvalId,
+    }),
+  );
+  const fenced = await claimJournal.executeFencedAdmission({
+    approvalStore,
+    jobStore,
+    projectId: selection.projectId,
+    idempotencyKey: `stage-idem-${randomUUID()}`,
+    approvalId: approval.approvalId,
+    actorId,
+    mode: 'mutate',
+    documentId: sourceFile.fileId,
+    sourceArtifactId: digests.sourceArtifactId,
+    sourceSha256: sourceFile.sha256,
+    documentFingerprint,
+    planId: plan.planId,
+    planVersion: plan.version,
+    capabilities: ['replace-story-content'],
+    operationDigest: digests.operationDigest,
+    resolvedTargetDigest: digests.resolvedTargetDigest,
+    requestDigest,
+  });
+  if (!fenced.job) throw new Error('TEST_FIXTURE_JOB_ADMISSION_FAILED');
+  return {
+    approvalId: approval.approvalId,
     claimId: fenced.claim.claimId,
     nativeJobId: fenced.job.jobId,
-    approvalId: approval.approvalId,
   };
+}
 
+function admitExecutionAuthorityRun(params: {
+  readonly canonicalRoot: string;
+  readonly actorId: string;
+  readonly scope: NativeStageAuthorityScope;
+  readonly hmacKey: string;
+}): ProvisionedNativeStageGrant {
+  const { canonicalRoot, actorId, scope, hmacKey } = params;
   const authority = openExecutionAuthority({
     dataRoot: path.join(canonicalRoot, 'execution-authority-v1'),
     initialize: false,
@@ -346,9 +436,61 @@ export async function provisionNativeStageGrant(params: {
       nativeJobId: scope.nativeJobId,
       approvalId: scope.approvalId,
       approvalSignature,
-      stage,
+      stage: scope.stage,
     };
   } finally {
     authority.close();
   }
+}
+
+export async function provisionNativeStageGrant(params: {
+  readonly root: string;
+  readonly repo: ProjectRepository;
+  readonly selection: RunSelectionData;
+  readonly stage?: NativeRunStep;
+  readonly actorId?: string;
+}): Promise<ProvisionedNativeStageGrant> {
+  const canonicalRoot = await realpath(params.root);
+  const hmacKey = await ensureNativeAuthorityProvisioned(canonicalRoot);
+  const actorId = params.actorId ?? 'operator-local';
+  const { plan, composition } = await resolvePlanAndComposition(
+    canonicalRoot,
+    params.repo,
+    params.selection,
+  );
+  const stage = await resolveFixtureTargetStage({
+    canonicalRoot,
+    selection: params.selection,
+    plan,
+    composition,
+    explicitStage: params.stage,
+  });
+  const sourceFile = params.repo.getFile(composition.idmlSourceFileId);
+  const idmlReport = params.repo.getIdmlReport(composition.idmlSourceFileId);
+  if (!sourceFile || !idmlReport) throw new Error('TEST_FIXTURE_SOURCE_MISSING');
+  const { approvalId, claimId, nativeJobId } = await admitFixtureClaimAndJob({
+    canonicalRoot,
+    selection: params.selection,
+    plan,
+    composition,
+    stage,
+    actorId,
+    sourceFile,
+    documentFingerprint: idmlReport.documentFingerprint,
+  });
+  const scope: NativeStageAuthorityScope = {
+    kind: 'native-stage-v1',
+    productionRunId: `run-${params.selection.runRef.slice(0, 16)}:${stage}:${randomUUID().slice(0, 8)}`,
+    projectId: params.selection.projectId,
+    runRef: params.selection.runRef,
+    planId: plan.planId,
+    planVersion: plan.version,
+    compositionId: composition.compositionId,
+    derivativeSha256: composition.derivativeSha256,
+    stage,
+    claimId,
+    nativeJobId,
+    approvalId,
+  };
+  return admitExecutionAuthorityRun({ canonicalRoot, actorId, scope, hmacKey });
 }
