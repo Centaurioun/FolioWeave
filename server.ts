@@ -47,6 +47,7 @@ import {
 import type { PreviewIssuePlanOptimizationOptions } from './src/server/issue-plan-optimizer-preview.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService } from './src/server/story-flow-service.ts';
+import { resolvePackagePath } from './src/server/package-root.ts';
 import { LOCAL_SERVER_HOST, type ServerRouteContext } from './r01/server-context.ts';
 import {
   registerPostJsonNativeTransportRoutes,
@@ -474,7 +475,7 @@ export async function attachSpaFrontend(
       appType: 'custom',
     });
     app.use(vite.middlewares);
-    const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
+    const indexPath = path.resolve(options.indexHtmlPath ?? resolvePackagePath('index.html'));
     app.get('*', async (req, res, next) => {
       if (isApiRequestPath(req)) return next();
       try {
@@ -488,7 +489,7 @@ export async function attachSpaFrontend(
     return { close: () => vite.close() };
   }
 
-  const distPath = path.resolve(options.distPath ?? path.join(process.cwd(), 'dist'));
+  const distPath = path.resolve(options.distPath ?? resolvePackagePath('dist'));
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
@@ -516,7 +517,7 @@ async function createConfiguredSpaFrontend(app: express.Express) {
     const { createServer: createViteServer } = await import('vite');
     return attachSpaFrontend(app, { mode: 'vite', createViteServer });
   } else {
-    return attachSpaFrontend(app, { mode: 'static', distPath: path.resolve(process.cwd(), 'dist') });
+    return attachSpaFrontend(app, { mode: 'static', distPath: resolvePackagePath('dist') });
   }
 }
 

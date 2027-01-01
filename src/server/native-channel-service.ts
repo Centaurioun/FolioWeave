@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath, readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
   HostChannelTargetSchema,
   HostChannelTransportReportSchema,
@@ -16,13 +15,13 @@ import { NativeJobStore } from './native-job-store.ts';
 import { LocalArtifactStore } from './artifact-store.ts';
 import { TrustedNativeCatalog, type CatalogCurrentState } from './trusted-native-catalog.ts';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
+import { resolvePackagePath } from './package-root.ts';
 
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-const CHANNEL_PLUGIN_PATH = new URL(
-  path.basename(MODULE_DIR) === 'dist-server'
-    ? '../tools/native-inspector/channel-candidate/main.js'
-    : '../../tools/native-inspector/channel-candidate/main.js',
-  import.meta.url,
+const CHANNEL_PLUGIN_PATH = resolvePackagePath(
+  'tools',
+  'native-inspector',
+  'channel-candidate',
+  'main.js',
 );
 const MAX_CHANNEL_REPORT_BYTES = 16 * 1024;
 
@@ -325,7 +324,7 @@ export class NativeHostChannelService {
   }
 
   private async getCandidateDigest(): Promise<string> {
-    const stat = await lstat(fileURLToPath(CHANNEL_PLUGIN_PATH));
+    const stat = await lstat(CHANNEL_PLUGIN_PATH);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Fixed UXP candidate source is unavailable or unsafe');
     const bytes = await readFile(CHANNEL_PLUGIN_PATH);
     return hash(bytes);

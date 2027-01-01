@@ -59,6 +59,9 @@ jobs:
       - name: Build production frontend bundle
         run: bun run build
 
+      - name: Smoke-test production bundles outside repository CWD
+        run: bun run smoke:bundles
+
       - name: Run editorial browser regression suite
         run: bun run e2e
 
