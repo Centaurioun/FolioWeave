@@ -5,7 +5,10 @@ import {
   PdfProofExportError,
   verifyOrderedPdfTextCoverage,
 } from '../packages/native-bridge/src/pdf-proof-service.ts';
-import { verifyOrderedPdfTextCoverage as directVerifyOrderedPdfTextCoverage } from '../packages/native-bridge/src/r05/pdf-text-coverage.ts';
+import {
+  normalizeRenderedFootnoteLabels,
+  verifyOrderedPdfTextCoverage as directVerifyOrderedPdfTextCoverage,
+} from '../packages/native-bridge/src/r05/pdf-text-coverage.ts';
 
 function assertCoverageFailureExact(run: () => void, expectedMessage: string): void {
   assert.throws(run, (err: unknown) => {
@@ -201,4 +204,151 @@ test('PDF text coverage: fused-word rejection and shared 4-char UTF-16 prefix co
       }),
     'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[1], reordered=[], duplicated=[], unexpectedCount=1, ambiguousCount=0.',
   );
+});
+
+interface HyphenatedScaleFixture {
+  readonly expectedTextParagraphs: string[];
+  readonly pagesText: string[];
+  readonly splitIdx: number;
+}
+
+function formatHyphenatedParagraph(para: string, idx: number, wrapMode: 'single' | 'dense'): string {
+  if (wrapMode === 'single') {
+    return idx === 0 ? para.replace('yayıncılık', 'yayın-\ncılık') : para;
+  }
+  if (idx % 3 === 0) {
+    return para.replace('yayıncılık', 'yayın-\ncılık').replace('2026-2027', '2026-\n2027');
+  }
+  if (idx % 3 === 1) {
+    return para.replace('hyphenation', 'hyphen\u00ad\nation');
+  }
+  return para.replace('justification', 'justifi\u2010\ncation');
+}
+
+function buildHyphenatedMultilingualScaleFixture(
+  pageCount: number,
+  paragraphsPerPage: number,
+  wrapMode: 'single' | 'dense',
+): HyphenatedScaleFixture {
+  const expectedTextParagraphs: string[] = [];
+  const pageParagraphs: string[][] = [];
+
+  for (let p = 0; p < pageCount; p += 1) {
+    const pageLines: string[] = [];
+    for (let k = 0; k < paragraphsPerPage; k += 1) {
+      const idx = p * paragraphsPerPage + k;
+      const para =
+        `Bölüm ${idx + 1}: İstanbul, İzmir ve Çanakkale yayıncılık (2026-2027) ` +
+        `I/İ/ı/i typography hyphenation justification paragraph (#${idx}).`;
+      expectedTextParagraphs.push(para);
+      pageLines.push(formatHyphenatedParagraph(para, idx, wrapMode));
+    }
+    pageParagraphs.push(pageLines);
+  }
+
+  const splitIdx = 47 * paragraphsPerPage + (paragraphsPerPage - 1);
+  const splitPara = expectedTextParagraphs[splitIdx]!;
+  const splitAt = splitPara.indexOf('cılık');
+  pageParagraphs[47]![paragraphsPerPage - 1] = `${splitPara.slice(0, splitAt)}-`;
+  pageParagraphs[48]!.unshift(splitPara.slice(splitAt));
+
+  return {
+    expectedTextParagraphs,
+    pagesText: pageParagraphs.map((lines) => lines.join('\n')),
+    splitIdx,
+  };
+}
+
+test('PDF text coverage: clean 96-page Turkish and Latin hyphenated proofs (single-wrap and dense-wrap)', () => {
+  for (const wrapMode of ['single', 'dense'] as const) {
+    const { expectedTextParagraphs, pagesText, splitIdx } = buildHyphenatedMultilingualScaleFixture(96, 25, wrapMode);
+    const result = verifyOrderedPdfTextCoverage({ pagesText, expectedTextParagraphs });
+    assert.equal(result.matchedParagraphCount, 2400);
+    assert.deepEqual(result.perBlockPageIndices[0], [0]);
+    assert.deepEqual(result.perBlockPageIndices[splitIdx], [47, 48]);
+    assert.deepEqual(result.perBlockPageIndices[2399], [95]);
+    assert.deepEqual(result.missingParagraphIndices, []);
+    assert.deepEqual(result.reorderedParagraphIndices, []);
+    assert.deepEqual(result.duplicatedParagraphIndices, []);
+    assert.deepEqual(result.unexpectedTextSegments, []);
+    assert.deepEqual(result.ambiguousMatches, []);
+  }
+});
+
+test('PDF text coverage: overset 96-page Turkish and Latin hyphenated proof reports missing tail paragraphs', () => {
+  const { expectedTextParagraphs, pagesText } = buildHyphenatedMultilingualScaleFixture(96, 25, 'dense');
+  const oversetPages = pagesText.slice(0, 94);
+  const expectedMissing: number[] = [];
+  for (let i = 94 * 25; i < 96 * 25; i += 1) {
+    expectedMissing.push(i);
+  }
+
+  assertCoverageFailureExact(
+    () => verifyOrderedPdfTextCoverage({ pagesText: oversetPages, expectedTextParagraphs }),
+    `PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[${expectedMissing.join(', ')}], reordered=[], duplicated=[], unexpectedCount=0, ambiguousCount=0.`,
+  );
+});
+
+test('PDF text coverage: reordered 96-page Turkish and Latin hyphenated proof fails closed with exact indices', () => {
+  const { expectedTextParagraphs, pagesText } = buildHyphenatedMultilingualScaleFixture(96, 25, 'dense');
+  const reorderedPages = [...pagesText];
+  const page40 = reorderedPages[40]!;
+  reorderedPages[40] = reorderedPages[41]!;
+  reorderedPages[41] = page40;
+
+  const expectedReordered: number[] = [];
+  for (let i = 41 * 25; i < 42 * 25; i += 1) {
+    expectedReordered.push(i);
+  }
+
+  assertCoverageFailureExact(
+    () =>
+      verifyOrderedPdfTextCoverage({
+        pagesText: reorderedPages,
+        expectedTextParagraphs,
+        rejectUnexpectedText: false,
+      }),
+    `PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[${expectedReordered.join(', ')}], duplicated=[${expectedReordered.join(', ')}], unexpectedCount=0, ambiguousCount=0.`,
+  );
+});
+
+test('PDF text coverage: footnote-normalized 96-page Turkish and Latin hyphenated proof preserves wraps', () => {
+  const { expectedTextParagraphs, pagesText, splitIdx } = buildHyphenatedMultilingualScaleFixture(96, 25, 'dense');
+  const footnotePages = [...pagesText];
+  const sources: { text: string; anchorsUtf16: number[] }[] = [];
+
+  for (let p = 0; p < 8; p += 1) {
+    const startIdx = p * 25;
+    footnotePages[p] = footnotePages[p]!.replaceAll('İstanbul', `${p + 1}İstanbul`);
+    for (let k = 0; k < 25; k += 1) {
+      const text = expectedTextParagraphs[startIdx + k]!;
+      sources.push({ text, anchorsUtf16: [text.indexOf('İstanbul')] });
+    }
+  }
+
+  const normalizedPages = normalizeRenderedFootnoteLabels(footnotePages, sources);
+  const result = verifyOrderedPdfTextCoverage({
+    pagesText: normalizedPages,
+    expectedTextParagraphs,
+  });
+
+  assert.equal(result.matchedParagraphCount, 2400);
+  assert.deepEqual(result.perBlockPageIndices[0], [0]);
+  assert.deepEqual(result.perBlockPageIndices[splitIdx], [47, 48]);
+  assert.deepEqual(result.unexpectedTextSegments, []);
+});
+
+test('PDF text coverage: earliest wrapped match precedes later verbatim match and adjacent wraps deduplicate', () => {
+  const earliest = verifyOrderedPdfTextCoverage({
+    pagesText: ['Ya-\nyın Yayın'],
+    expectedTextParagraphs: ['Yayın', 'Yayın'],
+  });
+  assert.equal(earliest.matchedParagraphCount, 2);
+
+  const adjacent = verifyOrderedPdfTextCoverage({
+    pagesText: ['ya-\nyın-\ncı-\nlık ve hy-\nphe-\nna-\ntion'],
+    expectedTextParagraphs: ['yayıncılık ve hyphenation'],
+  });
+  assert.equal(adjacent.matchedParagraphCount, 1);
+  assert.deepEqual(adjacent.unexpectedTextSegments, []);
 });
