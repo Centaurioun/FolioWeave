@@ -10,6 +10,7 @@ import { sha256Hex, type IssueCompositionOutput, type ResolvedIssueComposition }
 
 export interface IssueCompositionArtifactStorePort {
   list(): Promise<NativeArtifactMetadata[]>;
+  get?(artifactId: string): Promise<NativeArtifactMetadata | null>;
   read(artifactId: string): Promise<Buffer>;
   putSource(input: { projectId: string; bytes: Buffer }): Promise<NativeArtifactMetadata>;
   putDerivative(input: {
@@ -22,12 +23,34 @@ export interface IssueCompositionArtifactStorePort {
   putReport(input: { projectId: string; sourceArtifactId: string; jobId: string; bytes: Buffer }): Promise<NativeArtifactMetadata>;
 }
 
+export class RunArtifactMetadataCache {
+  private entries: NativeArtifactMetadata[] | null = null;
+
+  constructor(private readonly artifacts: IssueCompositionArtifactStorePort) {}
+
+  async list(): Promise<NativeArtifactMetadata[]> {
+    if (this.entries === null) {
+      this.entries = await this.artifacts.list();
+    }
+    return this.entries;
+  }
+
+  record(metadata: NativeArtifactMetadata): void {
+    if (this.entries === null) return;
+    const copy = { ...metadata };
+    const index = this.entries.findIndex((item) => item.artifactId === metadata.artifactId);
+    if (index >= 0) this.entries[index] = copy;
+    else this.entries.push(copy);
+  }
+}
+
 export async function ensureCompositionSourceArtifact(
   artifacts: IssueCompositionArtifactStorePort,
   request: IssueCompositionRequest,
   context: ResolvedIssueComposition,
+  runCache?: RunArtifactMetadataCache,
 ): Promise<NativeArtifactMetadata> {
-  const list = await artifacts.list();
+  const list = runCache ? await runCache.list() : await artifacts.list();
   const existing = list.find(
     (artifact) =>
       artifact.kind === 'source' &&
@@ -36,8 +59,9 @@ export async function ensureCompositionSourceArtifact(
   );
   const source = existing ?? await artifacts.putSource({
     projectId: request.projectId,
-    bytes: Buffer.from(context.sourceIdmlBytes),
+    bytes: context.sourceIdmlBytes,
   });
+  if (!existing) runCache?.record(source);
   const read = await artifacts.read(source.artifactId);
   const shaOk = source.sha256 === request.idmlSourceSha256;
   const sizeOk = source.sizeBytes === context.sourceIdmlBytes.length;
@@ -55,11 +79,13 @@ async function putAndVerifyArtifact(params: {
   jobId: string;
   bytes: Buffer;
   digest: string;
+  runCache?: RunArtifactMetadataCache;
 }): Promise<NativeArtifactMetadata> {
-  const { artifacts, kind, projectId, sourceArtifactId, jobId, bytes, digest } = params;
+  const { artifacts, kind, projectId, sourceArtifactId, jobId, bytes, digest, runCache } = params;
   const artifact = kind === 'derivative'
-    ? await artifacts.putDerivative({ projectId, sourceArtifactId, jobId, bytes: Buffer.from(bytes), validationStatus: 'structural' })
-    : await artifacts.putReport({ projectId, sourceArtifactId, jobId, bytes: Buffer.from(bytes) });
+    ? await artifacts.putDerivative({ projectId, sourceArtifactId, jobId, bytes, validationStatus: 'structural' })
+    : await artifacts.putReport({ projectId, sourceArtifactId, jobId, bytes });
+  runCache?.record(artifact);
   const storedBytes = await artifacts.read(artifact.artifactId);
   const integrityOk = artifact.sha256 === digest && artifact.sizeBytes === bytes.length && storedBytes.equals(bytes);
   if (!integrityOk) throw new Error('COMPOSITION_ARTIFACT_INTEGRITY_FAILURE');
@@ -73,10 +99,11 @@ export async function getOrPutCompositionArtifact(params: {
   sourceArtifactId: string;
   jobId: string;
   bytes: Buffer;
+  runCache?: RunArtifactMetadataCache;
 }): Promise<NativeArtifactMetadata> {
-  const { artifacts, kind, projectId, sourceArtifactId, jobId, bytes } = params;
+  const { artifacts, kind, projectId, sourceArtifactId, jobId, bytes, runCache } = params;
   const digest = sha256Hex(bytes);
-  const entries = await artifacts.list();
+  const entries = runCache ? await runCache.list() : await artifacts.list();
   const byJob = entries.filter((item) => item.jobId === jobId && item.projectId === projectId && item.kind === kind);
   if (byJob.length > 1) throw new Error('COMPOSITION_DUPLICATE_ARTIFACTS_REQUIRE_RECONCILIATION');
 
@@ -88,7 +115,7 @@ export async function getOrPutCompositionArtifact(params: {
     return existing;
   }
   if (byJob.length) throw new Error('COMPOSITION_JOB_ARTIFACT_IDENTITY_CONFLICT');
-  return putAndVerifyArtifact({ artifacts, kind, projectId, sourceArtifactId, jobId, bytes, digest });
+  return putAndVerifyArtifact({ artifacts, kind, projectId, sourceArtifactId, jobId, bytes, digest, runCache });
 }
 
 export function buildCompositionQcBuffer(params: {
@@ -135,7 +162,7 @@ export function buildCompositionQcBuffer(params: {
 }
 
 function isArtifactLineageValid(
-  artifact: NativeArtifactMetadata | undefined,
+  artifact: NativeArtifactMetadata | null | undefined,
   expectedKind: 'derivative' | 'report',
   record: IssueCompositionRecordV2,
   job: NativeJobRecord,
@@ -148,8 +175,8 @@ function isArtifactLineageValid(
 function assertArtifactJobLineage(
   record: IssueCompositionRecordV2,
   job: NativeJobRecord,
-  derivative: NativeArtifactMetadata | undefined,
-  qc: NativeArtifactMetadata | undefined,
+  derivative: NativeArtifactMetadata | null | undefined,
+  qc: NativeArtifactMetadata | null | undefined,
 ): { derivative: NativeArtifactMetadata; qc: NativeArtifactMetadata } {
   const validDerivative = isArtifactLineageValid(derivative, 'derivative', record, job) && derivative.sha256 === record.derivativeSha256;
   const validQc = isArtifactLineageValid(qc, 'report', record, job);
@@ -161,7 +188,7 @@ function assertArtifactJobLineage(
   return { derivative, qc };
 }
 
-function assertSucceededResultIds(
+export function assertSucceededResultIds(
   resultIds: readonly string[] | undefined,
   derivativeId: string,
   qcId: string,
@@ -226,17 +253,42 @@ function assertQcArticlesIdentity(record: IssueCompositionRecordV2, qcArticles: 
   if (mismatch) throw new Error('COMPOSITION_QC_ARTICLE_IDENTITY_MISMATCH');
 }
 
+async function resolveRecordArtifacts(
+  artifacts: IssueCompositionArtifactStorePort,
+  record: IssueCompositionRecordV2,
+  runCache?: RunArtifactMetadataCache,
+): Promise<{ derivative: NativeArtifactMetadata | null | undefined; qc: NativeArtifactMetadata | null | undefined }> {
+  if (runCache) {
+    const items = await runCache.list();
+    return {
+      derivative: items.find((item) => item.artifactId === record.derivativeArtifactId),
+      qc: items.find((item) => item.artifactId === record.qcArtifactId),
+    };
+  }
+  if (artifacts.get) {
+    const [derivative, qc] = await Promise.all([
+      artifacts.get(record.derivativeArtifactId!),
+      artifacts.get(record.qcArtifactId!),
+    ]);
+    return { derivative, qc };
+  }
+  const items = await artifacts.list();
+  return {
+    derivative: items.find((item) => item.artifactId === record.derivativeArtifactId),
+    qc: items.find((item) => item.artifactId === record.qcArtifactId),
+  };
+}
+
 export async function verifyCompositionRecordArtifacts(
   artifacts: IssueCompositionArtifactStorePort,
   record: IssueCompositionRecordV2,
   job: NativeJobRecord,
+  runCache?: RunArtifactMetadataCache,
 ): Promise<void> {
   if (!record.derivativeArtifactId || !record.derivativeSha256 || !record.qcArtifactId) {
     throw new Error('COMPOSITION_RECORD_ARTIFACTS_INCOMPLETE');
   }
-  const list = await artifacts.list();
-  const derivative = list.find((item) => item.artifactId === record.derivativeArtifactId);
-  const qc = list.find((item) => item.artifactId === record.qcArtifactId);
+  const { derivative, qc } = await resolveRecordArtifacts(artifacts, record, runCache);
   const verified = assertArtifactJobLineage(record, job, derivative, qc);
 
   const [derivativeBytes, qcBytes] = await Promise.all([

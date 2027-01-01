@@ -149,3 +149,40 @@ test('section constraints reject contradictory starts and page budgets', () => {
   if (orderConflict.success) assert.fail('expected section starts to follow section order');
   assert.ok(orderConflict.error.issues.some((issue) => issue.message === 'SECTION_ORDER_START_CONFLICT'));
 });
+
+test('VersionedIssuePlanSchema rejects status native-verified when nativeLayoutVerified is false', () => {
+  const withoutConstraints = VersionedIssuePlanSchema.safeParse({
+    ...makePlan(undefined, [undefined, undefined]),
+    status: 'native-verified',
+    nativeLayoutVerified: false,
+  });
+  assert.equal(withoutConstraints.success, false);
+  if (withoutConstraints.success) assert.fail('expected native-verified plan without constraints to fail');
+  assert.ok(
+    withoutConstraints.error.issues.some(
+      (issue) => issue.message === 'NATIVE_VERIFIED_REQUIRES_NATIVE_LAYOUT_VERIFIED' && issue.path.join('.') === 'status'
+    )
+  );
+
+  const withConstraints = VersionedIssuePlanSchema.safeParse({
+    ...makePlan([{ sectionId: 'section-features', sectionLabel: 'Features', orderIndex: 0 }]),
+    status: 'native-verified',
+    nativeLayoutVerified: false,
+  });
+  assert.equal(withConstraints.success, false);
+  if (withConstraints.success) assert.fail('expected native-verified plan with constraints to fail');
+  assert.ok(
+    withConstraints.error.issues.some(
+      (issue) => issue.message === 'NATIVE_VERIFIED_REQUIRES_NATIVE_LAYOUT_VERIFIED' && issue.path.join('.') === 'status'
+    )
+  );
+
+  for (const status of ['proposed', 'approved', 'structurally-validated'] as const) {
+    const valid = VersionedIssuePlanSchema.safeParse({
+      ...makePlan(undefined, [undefined, undefined]),
+      status,
+      nativeLayoutVerified: false,
+    });
+    assert.equal(valid.success, true, `expected status ${status} to remain valid`);
+  }
+});
