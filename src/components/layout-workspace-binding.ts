@@ -4,6 +4,7 @@ import {
   type IdmlInspectionReport,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import { isSafeWorkspaceStory } from './workspace-article-binding.ts';
 
 export type WorkspaceArticleBindingStatus =
   | 'bound'
@@ -30,6 +31,7 @@ export function resolveWorkspaceArticleBinding(
   storyId: string | undefined,
   plan: VersionedIssuePlan | null | undefined,
   report: IdmlInspectionReport | undefined,
+  frameId?: string | null,
 ): WorkspaceArticleBindingResolution {
   if (!storyId || !fileId || !report || report.fileId !== fileId) {
     return { status: 'no-story', candidateArticleIds: [] };
@@ -40,11 +42,7 @@ export function resolveWorkspaceArticleBinding(
     return { status: 'no-story', candidateArticleIds: [] };
   }
 
-  const isSafeStory =
-    story.isActive === true &&
-    story.storyContext === 'document-active' &&
-    story.editSafety === 'safe-editable';
-  if (!isSafeStory) {
+  if (!isSafeWorkspaceStory(report, storyId, frameId)) {
     return { status: 'unsafe-story', candidateArticleIds: [] };
   }
 

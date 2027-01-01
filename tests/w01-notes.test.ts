@@ -162,6 +162,8 @@ function makeMaterial(params: {
     media: [],
     objects: [],
     reviewFragments: [],
+    textBoxes: [],
+    omittedTextBoxes: 0,
     paragraphs: [],
     lossReport: {} as Material['lossReport'],
     lossReportDigest: sha,

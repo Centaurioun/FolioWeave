@@ -6,6 +6,7 @@ import { QualityControlView, resolveFindingWorkspaceSelection } from '../src/com
 import { IssuePlannerView } from '../src/components/IssuePlannerView.tsx';
 import {
   buildSemanticTestEditOperation,
+  buildWorkspaceTestEditOperation,
   LayoutWorkspaceView,
   resolveSupportedWorkspaceArticleId,
   resolveWorkspaceArticleBinding,
@@ -34,6 +35,188 @@ test('designer article context survives navigation only while current file and S
   assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'other-story', linkedPlan, currentReport), undefined, 'frame or Story changes clear a different article association');
   const orphan = { ...currentReport, stories: [{ ...currentReport.stories[0]!, isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only' }] } as IdmlInspectionReport;
   assert.equal(resolveSupportedWorkspaceArticleId('article-syn', 'synthetic-idml', 'story-syn', linkedPlan, orphan), undefined, 'unsafe Story cannot support editorial association');
+});
+
+test('direct workspace selection resolves unique bound article and fails closed on unbound, ambiguous, or unsafe stories', () => {
+  const multiStoryReport = {
+    ...report('frame-a'),
+    stories: [
+      { ...report('frame-a').stories[0]!, storyId: 'story-a', referencedByFrameIds: ['frame-a'] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-b', referencedByFrameIds: ['frame-b'] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-unbound', referencedByFrameIds: ['frame-u'] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-ambiguous', referencedByFrameIds: ['frame-amb'] },
+      { ...report('frame-a').stories[0]!, storyId: 'uc29', isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-hidden', isActive: false, storyContext: 'hidden-only', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-master', isActive: false, storyContext: 'master-spread-only', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] },
+    ],
+    textFrames: [
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-a', parentStoryId: 'story-a' },
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-b', parentStoryId: 'story-b' },
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-u', parentStoryId: 'story-unbound' },
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-amb', parentStoryId: 'story-ambiguous' },
+    ],
+  } as unknown as IdmlInspectionReport;
+
+  const multiPlan = {
+    articles: [
+      { articleId: 'article-a', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-a' },
+      { articleId: 'article-b', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-b' },
+      { articleId: 'article-amb-1', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-ambiguous' },
+      { articleId: 'article-amb-2', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-ambiguous' },
+      { articleId: 'article-orphan', targetIssueFileId: 'synthetic-idml', targetStoryId: 'uc29' },
+      { articleId: 'article-hidden', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-hidden' },
+      { articleId: 'article-master', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-master' },
+    ],
+  } as never;
+
+  // Direct selection without caller articleId resolves unique bound article
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-a', multiPlan, multiStoryReport), 'article-a');
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-b', multiPlan, multiStoryReport), 'article-b');
+
+  // Cross-story switching resolves the clicked story's unique bound article
+  assert.equal(resolveSupportedWorkspaceArticleId('article-a', 'synthetic-idml', 'story-b', multiPlan, multiStoryReport), 'article-b');
+
+  // Unbound and ambiguous stories fail closed on direct or mismatched selection
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-unbound', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId('article-a', 'synthetic-idml', 'story-unbound', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-ambiguous', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId('article-a', 'synthetic-idml', 'story-ambiguous', multiPlan, multiStoryReport), undefined);
+
+  // Explicit caller articleId matching an entry for (fileId, storyId) is preserved
+  assert.equal(resolveSupportedWorkspaceArticleId('article-amb-1', 'synthetic-idml', 'story-ambiguous', multiPlan, multiStoryReport), 'article-amb-1');
+
+  // File mismatch, empty fileId, undefined storyId, and unsafe stories fail closed
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, '', 'story-a', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'other-idml', 'story-a', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', undefined, multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'uc29', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-hidden', multiPlan, multiStoryReport), undefined);
+  assert.equal(resolveSupportedWorkspaceArticleId(undefined, 'synthetic-idml', 'story-master', multiPlan, multiStoryReport), undefined);
+});
+
+test('workspace semantic edit validation binds sourceArticleId to the target story instead of articles[0]', () => {
+  const multiStoryReport = {
+    ...report('frame-a'),
+    stories: [
+      { ...report('frame-a').stories[0]!, storyId: 'story-a', referencedByFrameIds: ['frame-a'] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-b', referencedByFrameIds: ['frame-b'] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-unbound', referencedByFrameIds: ['frame-u'] },
+      { ...report('frame-a').stories[0]!, storyId: 'story-ambiguous', referencedByFrameIds: ['frame-amb'] },
+      { ...report('frame-a').stories[0]!, storyId: 'uc29', isActive: false, storyContext: 'orphan', editSafety: 'unsupported-read-only', referencedByFrameIds: [], referencedOnSpreadIds: [] },
+    ],
+    textFrames: [
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-a', parentStoryId: 'story-a' },
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-b', parentStoryId: 'story-b' },
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-u', parentStoryId: 'story-unbound' },
+      { ...report('frame-a').textFrames[0]!, frameId: 'frame-amb', parentStoryId: 'story-ambiguous' },
+    ],
+  } as unknown as IdmlInspectionReport;
+
+  const multiPlan = {
+    articles: [
+      { articleId: 'article-a', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-a' },
+      { articleId: 'article-b', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-b' },
+      { articleId: 'article-amb-1', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-ambiguous' },
+      { articleId: 'article-amb-2', targetIssueFileId: 'synthetic-idml', targetStoryId: 'story-ambiguous' },
+      { articleId: 'article-orphan', targetIssueFileId: 'synthetic-idml', targetStoryId: 'uc29' },
+    ],
+  } as never;
+
+  const opBDirect = buildWorkspaceTestEditOperation({
+    report: multiStoryReport,
+    targetStoryId: 'story-b',
+    selectedFrameId: 'frame-b',
+    bindingConfirmed: true,
+    workspaceArticleId: undefined,
+    plan: multiPlan,
+  });
+  assert.equal(opBDirect.sourceArticleId, 'article-b');
+  assert.deepEqual(opBDirect.preserve, ['frame:frame-b.parentStoryId']);
+
+  const opBSwitch = buildWorkspaceTestEditOperation({
+    report: multiStoryReport,
+    targetStoryId: 'story-b',
+    selectedFrameId: 'frame-b',
+    bindingConfirmed: false,
+    workspaceArticleId: 'article-a',
+    plan: multiPlan,
+  });
+  assert.equal(opBSwitch.sourceArticleId, 'article-b');
+  assert.equal(opBSwitch.bindingState, 'inferred');
+
+  const opUnbound = buildWorkspaceTestEditOperation({
+    report: multiStoryReport,
+    targetStoryId: 'story-unbound',
+    selectedFrameId: 'frame-u',
+    bindingConfirmed: true,
+    workspaceArticleId: 'article-a',
+    plan: multiPlan,
+  });
+  assert.equal(opUnbound.sourceArticleId, undefined);
+  assert.equal(opUnbound.bindingState, 'inferred');
+
+  const opAmbiguous = buildWorkspaceTestEditOperation({
+    report: multiStoryReport,
+    targetStoryId: 'story-ambiguous',
+    selectedFrameId: 'frame-amb',
+    bindingConfirmed: true,
+    workspaceArticleId: undefined,
+    plan: multiPlan,
+  });
+  assert.equal(opAmbiguous.sourceArticleId, undefined);
+  assert.equal(opAmbiguous.bindingState, 'inferred');
+
+  const opOrphan = buildWorkspaceTestEditOperation({
+    report: multiStoryReport,
+    targetStoryId: 'uc29',
+    selectedFrameId: 'frame-a',
+    bindingConfirmed: true,
+    workspaceArticleId: 'article-a',
+    plan: multiPlan,
+  });
+  assert.equal(opOrphan.sourceArticleId, undefined);
+  assert.equal(opOrphan.bindingState, 'inferred');
+  assert.equal(opOrphan.target.frameId, undefined);
+  assert.deepEqual(opOrphan.preserve, []);
+});
+
+test('semantic preflight only uses confirmation from the matching planned article', () => {
+  const currentReport = report('frame-syn');
+  const target = { articleId: 'article-syn', targetIssueFileId: currentReport.fileId, targetStoryId: 'story-syn' };
+  const operation = (bindingStatus: 'inferred' | 'confirmed', bindingConfirmed: boolean) => buildWorkspaceTestEditOperation({
+    report: currentReport, targetStoryId: target.targetStoryId, selectedFrameId: 'frame-syn', bindingConfirmed,
+    plan: { articles: [{ ...target, targetStoryId: 'other', bindingStatus: 'confirmed' }, { ...target, bindingStatus }] } as never,
+  });
+  assert.equal(operation('inferred', true).bindingState, 'inferred');
+  assert.equal(operation('confirmed', false).bindingState, 'inferred');
+  assert.equal(operation('confirmed', true).bindingState, 'confirmed');
+  const staleFrame = buildWorkspaceTestEditOperation({
+    report: currentReport, targetStoryId: target.targetStoryId, selectedFrameId: 'deleted-frame', bindingConfirmed: true,
+    plan: { articles: [{ ...target, bindingStatus: 'confirmed' }] } as never,
+  });
+  assert.equal(staleFrame.sourceArticleId, undefined);
+  assert.equal(staleFrame.bindingState, 'inferred');
+});
+
+test('a stale active flag cannot substitute for a visible document frame', () => {
+  const stale = report('frame-syn');
+  stale.textFrames[0]!.isVisible = false;
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', stale.fileId, 'story-syn', linkedPlan, stale), undefined);
+  stale.textFrames[0]!.isVisible = true;
+  stale.spreads = [];
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', stale.fileId, 'story-syn', linkedPlan, stale), undefined);
+});
+
+test('an unbound story is never pre-checked as confirmed', () => {
+  const html = renderToStaticMarkup(React.createElement(LayoutWorkspaceView, {
+    projectId: 'project-syn', files: [{ fileId: 'synthetic-idml', originalName: 'synthetic.idml', kind: 'idml', isSampleData: true }],
+    idmlReports: { 'synthetic-idml': report('frame-syn') }, articles: [], onValidateOperation: async () => ({ valid: false }),
+    onRequestAISuggestion: async () => {}, aiAvailable: false, isBusy: false,
+  } as never));
+  const checkbox = html.match(/<input type="checkbox"[^>]*>[^<]*<span>Bağlantı durumu onaylandı/)?.[0];
+  assert.ok(checkbox);
+  assert.match(checkbox, /disabled=""/);
+  assert.doesNotMatch(checkbox, /checked=""/);
 });
 
 test('quality findings expose a route only when the target resolves to an existing object', () => {
