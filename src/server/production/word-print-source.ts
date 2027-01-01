@@ -21,15 +21,21 @@ function descendants(nodes:Node[]) {
   }
   return all;
 }
+function localTarget(node:Node,folder:string,entries:Entries) {
+  const target=attr(node,'Target');
+  if(attr(node,'TargetMode')==='External'||/[:%\\?#]/.test(target)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
+  const path=posix.join(folder,target);
+  if(!entries.has(path)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
+  return path;
+}
+
 function relationships(nodes:Node[],name:string,entries:Entries) {
   const folder=posix.dirname(posix.dirname(name));
   const index=new Map<string,string>();
   for(const n of descendants(nodes).filter(x=>tag(x)==='Relationship')) {
-    const target=attr(n,'Target'),id=attr(n,'Id');
-    const path=posix.join(folder,target);
-    if(!id||index.has(id)||attr(n,'TargetMode')==='External'||/[:%\\?#]/.test(target)||!entries.has(path))
-      throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
-    index.set(id,path);
+    const id=attr(n,'Id');
+    if(!id||index.has(id)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
+    index.set(id,localTarget(n,folder,entries));
   }
   return index;
 }
@@ -42,7 +48,8 @@ function asset(node:Node|undefined,rels:Map<string,string>,entries:Entries) {
 function preview(n:Node,rels:Map<string,string>,entries:Entries,audit:Audit) {
   const shape=children(n).filter(c=>tag(c)==='v:shape');
   const objects=children(n).filter(c=>tag(c)==='o:OLEObject');
-  if(shape.length!==1||objects.length!==1||children(n).length!==2) throw Error('WORD_PRINT_OBJECT_REVIEW');
+  if(children(n).length!==2) throw Error('WORD_PRINT_OBJECT_REVIEW');
+  if(shape.length!==1||objects.length!==1) throw Error('WORD_PRINT_OBJECT_REVIEW');
   const images=children(shape[0]).filter(c=>tag(c)==='v:imagedata');
   if(images.length!==1||attr(objects[0],'Type')!=='Embed') throw Error('WORD_PRINT_PREVIEW_REQUIRED');
   const source=asset(objects[0],rels,entries), image=asset(images[0],rels,entries);
@@ -60,17 +67,22 @@ function field(instr:string,audit:Audit) {
 }
 type Context={entries:Entries;audit:Audit;rels:Map<string,string>;note:boolean};
 const held=new Set(['w:altChunk','w:ins','w:del','w:moveFrom','w:moveTo','w:subDoc','w:control']);
+function checkReferences(n:Node) {
+  if(['src','href','r:link'].some(key=>attr(n,key))) throw Error('WORD_PRINT_EXTERNAL_REFERENCE');
+}
+
+const mediaTags=new Set(['a:blip','v:imagedata']);
 function inspectNode(n:Node,ctx:Context) {
   const {note,rels,entries,audit}=ctx;
   const t=tag(n);
   if(held.has(t??'')) throw Error('WORD_PRINT_EDITOR_REVIEW');
-  if(attr(n,'src')||attr(n,'href')||attr(n,'r:link')) throw Error('WORD_PRINT_EXTERNAL_REFERENCE');
+  checkReferences(n);
   if(t==='w:object') preview(n,rels,entries,audit);
   if(t==='m:oMath') audit.equations++;
   if(t==='w:fldSimple') field(attr(n,'w:instr'),audit);
   if(t==='w:instrText') field(extractDirectText(children(n)),audit);
   if(t==='w:t') audit.text.push(extractDirectText(children(n)));
-  if(note && (t==='a:blip'||t==='v:imagedata')) {
+  if(note && t && mediaTags.has(t)) {
     asset(n,rels,entries);
     audit.noteImages++;
   }
