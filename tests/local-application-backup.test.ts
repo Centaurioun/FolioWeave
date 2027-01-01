@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { linkSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, readFileSync, readdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1533,4 +1533,348 @@ test('restored approval marker accepts enriched fingerprints and rejects malform
     priorApprovalKeySha256: 'not-a-sha256',
   }), { mode: 0o600 });
   assert.throws(() => resolveApprovalStorePath(root, path.join(root, '..', 'old-approvals.json')), /marker is invalid/i);
+});
+
+test('restoreApplicationBackup fails closed on post-verification mutation, inode swap, symlink/hardlink replacement, and untracked files', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-restore-seal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const docx = await buildSyntheticDocxBuffer('simple-article');
+  const sourceFile = await repository.ingestBuffer(project.projectId, 'restore-seal.docx', docx, false);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('synthetic restore seal artifact') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  await createApplicationBackup(dataRoot, bundle);
+
+  const targetRelPath = `projects-v1/source-bytes/${sourceFile.file.fileId}.blob`;
+  const findStaged = (parentDir: string, base: string): string => {
+    const entry = readdirSync(parentDir).find((name) => name.startsWith(`.${base}.restore-`));
+    assert.ok(entry, `expected staged directory for ${base}`);
+    return path.join(parentDir, entry);
+  };
+
+  // 1. Same-size content mutation after verification & dry-run
+  {
+    const target = path.join(root, 'restore-mutate');
+    let mutated = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        onRepositoryDryRun: () => {
+          if (!mutated) {
+            const staged = findStaged(root, 'restore-mutate');
+            const stagedFile = path.join(staged, ...targetRelPath.split('/'));
+            const tampered = Buffer.from(readFileSync(stagedFile));
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            writeFileSync(stagedFile, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 2. Atomic inode swap with identical bytes
+  {
+    const target = path.join(root, 'restore-inode');
+    let swapped = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        onRepositoryDryRun: () => {
+          if (!swapped) {
+            const staged = findStaged(root, 'restore-inode');
+            const stagedFile = path.join(staged, ...targetRelPath.split('/'));
+            const replacement = path.join(root, 'app-restore-inode.tmp');
+            writeFileSync(replacement, readFileSync(stagedFile), { mode: 0o600 });
+            renameSync(replacement, stagedFile);
+            swapped = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(swapped, true);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 3. Symlink replacement with identical bytes
+  {
+    const target = path.join(root, 'restore-symlink');
+    const outside = path.join(root, 'app-restore-outside.blob');
+    let replaced = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        onRepositoryDryRun: () => {
+          if (!replaced) {
+            const staged = findStaged(root, 'restore-symlink');
+            const stagedFile = path.join(staged, ...targetRelPath.split('/'));
+            writeFileSync(outside, readFileSync(stagedFile), { mode: 0o600 });
+            unlinkSync(stagedFile);
+            symlinkSync(outside, stagedFile);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|symlink|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 4. Hardlink replacement (nlink === 2) with identical bytes
+  {
+    const target = path.join(root, 'restore-hardlink');
+    const outside = path.join(root, 'app-restore-hardlink.blob');
+    let replaced = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        onRepositoryDryRun: () => {
+          if (!replaced) {
+            const staged = findStaged(root, 'restore-hardlink');
+            const stagedFile = path.join(staged, ...targetRelPath.split('/'));
+            writeFileSync(outside, readFileSync(stagedFile), { mode: 0o600 });
+            unlinkSync(stagedFile);
+            linkSync(outside, stagedFile);
+            replaced = true;
+          }
+        },
+      }),
+      /unsafe|hard.?link|final pre-publication integrity check failed/i,
+    );
+    assert.equal(replaced, true);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 5. Untracked file injected into staged root
+  {
+    const target = path.join(root, 'restore-untracked-root');
+    let injected = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        onRepositoryDryRun: () => {
+          if (!injected) {
+            const staged = findStaged(root, 'restore-untracked-root');
+            writeFileSync(path.join(staged, 'rogue-file.json'), '{}', { mode: 0o600 });
+            injected = true;
+          }
+        },
+      }),
+      /unexpected or missing root entries|changed unexpectedly before publication|untracked/i,
+    );
+    assert.equal(injected, true);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+});
+
+test('restoreApplicationBackup fails closed on normalization delta tampering after delta-rehash', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-restore-delta-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { project } = await workspace(dataRoot);
+  const artifacts = new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1'));
+  await artifacts.load();
+  const source = await artifacts.putSource({ projectId: project.projectId, bytes: Buffer.from('restore delta source') });
+  const jobs = new NativeJobStore(path.join(dataRoot, 'native-jobs-v1'));
+  await jobs.load();
+  const job = await jobs.create({
+    projectId: project.projectId, idempotencyKey: 'restore-delta-job', requestDigest: hash('c'),
+    mode: 'inspect', documentId: 'synthetic-doc', sourceArtifactId: source.artifactId, sourceSha256: source.sha256,
+    issuePlanId: 'synthetic-plan', issuePlanVersion: 1,
+  });
+  const derivative = await artifacts.putDerivative({
+    projectId: project.projectId, sourceArtifactId: source.artifactId, jobId: job.jobId,
+    bytes: Buffer.from('restore delta derivative'),
+  });
+  await jobs.transition(job.jobId, 'running');
+  await jobs.transition(job.jobId, 'succeeded', { resultArtifactIds: [derivative.artifactId] });
+  await createApplicationBackup(dataRoot, bundle);
+
+  // Inject pre-normalization state into the backup payload and update its manifest so restore triggers normalization deltas.
+  const artifactManifestRel = 'artifacts-v1/artifact-manifest-v1.json';
+  const artifactManifestPath = path.join(bundle, 'payload', ...artifactManifestRel.split('/'));
+  const rawManifest = JSON.parse(await readFile(artifactManifestPath, 'utf8')) as {
+    schemaVersion: number;
+    artifacts: Array<Record<string, unknown>>;
+  };
+  rawManifest.artifacts[0]!.materializations = [{ materializationId: 'mat_12345678-1234-1234-1234-123456789012' }];
+  const denormalizedArtifactBytes = Buffer.from(JSON.stringify(rawManifest));
+  await writeFile(artifactManifestPath, denormalizedArtifactBytes, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(bundle, artifactManifestRel, denormalizedArtifactBytes);
+
+  const journalRel = 'native-jobs-v1/jobs.journal';
+  const journalPath = path.join(bundle, 'payload', ...journalRel.split('/'));
+  const tornJournalBytes = Buffer.concat([await readFile(journalPath), Buffer.from('{"torn":true')]);
+  await writeFile(journalPath, tornJournalBytes, { mode: 0o600 });
+  await updateApplicationBackupFileEntry(bundle, journalRel, tornJournalBytes);
+
+  const findStaged = (base: string): string => {
+    const entry = readdirSync(root).find((name) => name.startsWith(`.${base}.restore-`));
+    assert.ok(entry, `expected staged directory for ${base}`);
+    return path.join(root, entry);
+  };
+
+  const cases: Array<{ name: string; matches: (relPath: string) => boolean }> = [
+    { name: 'delta-artifact-manifest', matches: (p) => p === artifactManifestRel },
+    { name: 'delta-jobs-journal', matches: (p) => p === journalRel },
+    { name: 'delta-recovery-tail', matches: (p) => p.startsWith('native-jobs-v1/jobs.recovery-tail.') },
+  ];
+
+  for (const testCase of cases) {
+    const target = path.join(root, `restore-${testCase.name}`);
+    let mutated = false;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        onFileHashed: (event) => {
+          if (event.phase === 'delta-rehash' && testCase.matches(event.path) && !mutated) {
+            const staged = findStaged(`restore-${testCase.name}`);
+            const stagedFile = path.join(staged, ...event.path.split('/'));
+            const tampered = Buffer.from(readFileSync(stagedFile));
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            writeFileSync(stagedFile, tampered, { mode: 0o600 });
+            mutated = true;
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    assert.equal(mutated, true, `expected delta-rehash hook to fire for ${testCase.name}`);
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+});
+
+test('restoreApplicationBackup seals application-restore-state-v1.json, rejects pre-rename collisions, and verifies post-rename root and marker identity', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-app-restore-marker-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  await workspace(dataRoot);
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+  await createApplicationBackup(dataRoot, bundle);
+
+  const findStaged = (parentDir: string, base: string): string => {
+    const entry = readdirSync(parentDir).find((name) => name.startsWith(`.${base}.restore-`));
+    assert.ok(entry, `expected staged directory for ${base}`);
+    return path.join(parentDir, entry);
+  };
+
+  // 1. Removal of application-restore-state-v1.json before pre-publication seal fails closed
+  {
+    const target = path.join(root, 'restore-missing-marker');
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: (point) => {
+          if (point === 'before-publish-staged-sync') {
+            unlinkSync(path.join(findStaged(root, 'restore-missing-marker'), 'application-restore-state-v1.json'));
+          }
+        },
+      }),
+      /changed unexpectedly before publication|final pre-publication integrity check failed/i,
+    );
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 2. Same-size tampering of application-restore-state-v1.json before pre-publication seal fails closed
+  {
+    const target = path.join(root, 'restore-tampered-marker');
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: (point) => {
+          if (point === 'before-publish-staged-sync') {
+            const markerPath = path.join(findStaged(root, 'restore-tampered-marker'), 'application-restore-state-v1.json');
+            const original = readFileSync(markerPath, 'utf8');
+            const tampered = original.replace('folioweave-restore-state-v1', 'folioweave-restore-state-v2');
+            assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+            writeFileSync(markerPath, tampered, { mode: 0o600 });
+          }
+        },
+      }),
+      /final pre-publication integrity check failed/i,
+    );
+    await assertRestoreFailureLeavesNoResidue(root, target);
+  }
+
+  // 3. Pre-rename empty directory collision at target does not overwrite existing target
+  {
+    const target = path.join(root, 'restore-collision');
+    let createdIno = -1;
+    await assert.rejects(
+      restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'before-publish-rename') {
+            await mkdir(target, { mode: 0o755 });
+            await chmod(target, 0o755);
+            createdIno = (await lstat(target)).ino;
+          }
+        },
+      }),
+      /changed or already exists/i,
+    );
+    const stat = await lstat(target);
+    assert.equal(stat.ino, createdIno);
+    assert.equal(stat.mode & 0o777, 0o755);
+    assert.equal(readdirSync(root).some((name) => name.startsWith('.restore-collision.restore-')), false);
+  }
+
+  // 4. Post-rename root identity mismatch throws published=true error without deleting target
+  {
+    const target = path.join(root, 'restore-post-rename-root');
+    const aside = path.join(root, 'restore-post-rename-aside');
+    let caught: unknown;
+    try {
+      await restoreApplicationBackup(bundle, target, {
+        fault: async (point) => {
+          if (point === 'after-publish-rename-before-parent-sync') {
+            renameSync(target, aside);
+            await mkdir(target, { mode: 0o700 });
+          }
+        },
+      });
+      assert.fail('expected RestorePostPublishSyncError');
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishSyncError);
+    assert.equal(caught.published, true);
+    assert.match(caught.message, /post-rename verification failed/i);
+    assert.ok((await lstat(target)).isDirectory());
+  }
+
+  // 5. Post-rename restore-marker tampering throws published=true error without deleting target
+  {
+    const target = path.join(root, 'restore-post-rename-marker');
+    let caught: unknown;
+    try {
+      await restoreApplicationBackup(bundle, target, {
+        fault: (point) => {
+          if (point === 'after-publish-rename-before-parent-sync') {
+            const markerPath = path.join(target, 'application-restore-state-v1.json');
+            const tampered = Buffer.from(readFileSync(markerPath));
+            tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+            writeFileSync(markerPath, tampered, { mode: 0o600 });
+          }
+        },
+      });
+      assert.fail('expected RestorePostPublishSyncError');
+    } catch (error) {
+      caught = error;
+    }
+    assert.ok(caught instanceof RestorePostPublishSyncError);
+    assert.equal(caught.published, true);
+    assert.match(caught.message, /post-rename verification failed/i);
+    assert.ok((await lstat(target)).isDirectory());
+  }
 });
