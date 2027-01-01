@@ -37,14 +37,14 @@ export interface RepositoryDryRunResult {
 
 const WORKSPACE = 'workspace-v1.json';
 const SOURCES = 'source-bytes';
-const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
-const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
-const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
-const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
+export const ARTIFACT_MANIFEST = 'artifact-manifest-v1.json';
+export const SAFE_ARTIFACT_ID = /^art_[a-f0-9-]{36}$/;
+export const ARTIFACT_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
+export const ARTIFACT_KINDS = ['source', 'derivative', 'report'] as const;
 const APP_STORE_ROOTS = ['projects-v1', 'artifacts-v1', 'native-jobs-v1'] as const;
 const MAX_ARTIFACT_DIAGNOSTIC_IDS = 20;
 
-type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 type FileHandle = Awaited<ReturnType<typeof open>>;
 
 export interface VerifiedFileDigest {
@@ -97,7 +97,7 @@ export interface ApplicationPayloadNormalizationResult {
   };
 }
 
-function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
+export function isSupportedArtifactKind(kind: string): kind is ArtifactKind {
   return kind === 'source' || kind === 'derivative' || kind === 'report';
 }
 
@@ -182,7 +182,7 @@ function assertFinalPrivateFileIdentity(params: {
   }
 }
 
-async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
+export async function readPrivateManifestFile(filePath: string, maxBytes: number, label: string): Promise<Buffer> {
   return readPrivateFile(filePath, maxBytes, label);
 }
 
@@ -550,11 +550,13 @@ function extractArtifactManifestRecords(artifactBytes: Buffer): NativeArtifactMe
   });
 }
 
-function parseAndIndexArtifactManifest(artifactBytes: Buffer): {
+export interface ParsedArtifactManifest {
   artifactRecords: NativeArtifactMetadata[];
   artifactsById: Map<string, NativeArtifactMetadata>;
   artifactsByKind: Map<ArtifactKind, Map<string, NativeArtifactMetadata>>;
-} {
+}
+
+export function parseAndValidateArtifactManifest(artifactBytes: Buffer): ParsedArtifactManifest {
   let artifactRecords: NativeArtifactMetadata[];
   try {
     artifactRecords = extractArtifactManifestRecords(artifactBytes);
@@ -720,7 +722,7 @@ async function verifyAndNormalizeArtifactStore(params: {
     errorMessage: 'Artifact backup manifest integrity check failed',
   });
 
-  const { artifactRecords, artifactsById, artifactsByKind } = parseAndIndexArtifactManifest(artifactBytes);
+  const { artifactRecords, artifactsById, artifactsByKind } = parseAndValidateArtifactManifest(artifactBytes);
   const normalizedArtifactBytes = Buffer.from(JSON.stringify({ schemaVersion: 1, artifacts: artifactRecords }));
   if (Buffer.compare(normalizedArtifactBytes, artifactBytes) !== 0) {
     await replacePrivateFile(artifactManifestPath, normalizedArtifactBytes);

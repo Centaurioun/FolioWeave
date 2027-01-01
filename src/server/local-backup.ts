@@ -6,6 +6,7 @@ export {
   LOCAL_DATA_LEASE_BOUNDARY,
   LocalDataLeaseConflictError,
   RestorePostPublishSyncError,
+  type ExcludedOrphanArtifactRecord,
   type LocalBackupOptions,
   type LocalBackupResult,
   type LocalDataLease,

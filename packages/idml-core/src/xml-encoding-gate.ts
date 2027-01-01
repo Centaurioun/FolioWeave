@@ -75,6 +75,12 @@ function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
 }
 
+function throwXmlNulByteError(entryPath: string): never {
+  throw new Error(
+    `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
+  );
+}
+
 export function validateXml10CharactersAndNul(
   text: string,
   entryPath: string,
@@ -84,16 +90,13 @@ export function validateXml10CharactersAndNul(
   const len = text.length;
   for (let i = 0; i < len; i += 1) {
     const code = text.charCodeAt(i);
-    if (code === 0x00) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XML_ENCODING: "${entryPath}" içinde yasaklanmış NUL baytı (0x00) tespit edildi.`,
-      );
-    }
+    if (code === 0x00) throwXmlNulByteError(entryPath);
     if (isBasicBmpXml10Code(code)) continue;
     if (isHighSurrogate(code) && isValidLowSurrogate(text, i)) {
       i += 1;
       continue;
     }
+    if (text.indexOf('\0', i + 1) !== -1) throwXmlNulByteError(entryPath);
     throw new Error(
       `GUVENLIK_IHLALI_XML_CHARACTER: "${entryPath}" XML 1.0 için geçersiz Unicode karakteri içeriyor (U+${code.toString(16).toUpperCase()}).`,
     );
