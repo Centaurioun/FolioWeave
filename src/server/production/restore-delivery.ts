@@ -1,22 +1,19 @@
-import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { readValidatedZipArchive } from '../../../packages/idml-core/src/zip-reader.ts';
 import {
   compareDeliveryInventory,
   type DeliveryInventoryEntry,
   type DeliveryInventoryOptions,
 } from './delivery-inventory.ts';
-import { diagnoseLink } from './link-evidence.ts';
+import { isValidLinkMtimeMs, readBounded, sha256Hex } from './delivery-files.ts';
 
 export type PackageEntry = DeliveryInventoryEntry & { mtimeMs?: number };
 
 export interface RestoreDeliveryOptions extends DeliveryInventoryOptions {
   readonly destinationParent?: string;
 }
-
-const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 export function readDeliveryArchive(bytes: Buffer, maxEntries: number) {
   return readValidatedZipArchive(bytes, {
@@ -29,18 +26,13 @@ export function readDeliveryArchive(bytes: Buffer, maxEntries: number) {
   });
 }
 
-function isValidLinkTimestamp(time: number | undefined): time is number {
-  if (time === undefined || !Number.isSafeInteger(time)) return false;
-  return time >= Date.UTC(1980, 0) && time < Date.UTC(2108, 0);
-}
-
 async function resolveExtractionParent(destinationParent: string | undefined): Promise<string> {
-  if (!destinationParent) return tmpdir();
+  if (destinationParent === undefined) return realpath(tmpdir());
   if (!isAbsolute(destinationParent)) throw new Error('INVALID_RESTORE_PARENT');
   const canonical = await realpath(destinationParent);
   const info = await lstat(canonical);
   const owned = info.isDirectory() && !info.isSymbolicLink() && info.uid === process.getuid?.();
-  if (!owned || (info.mode & 0o077) !== 0) {
+  if (!owned || (info.mode & 0o077) !== 0 || canonical !== resolve(destinationParent)) {
     throw new Error('INVALID_RESTORE_PARENT');
   }
   return canonical;
@@ -51,34 +43,25 @@ async function writeAndVerifyExtractedFile(
   row: PackageEntry,
   data: Buffer,
 ): Promise<{ isDatedLink: boolean; isVerifiedFont: boolean }> {
-  const file = await open(join(root, row.name), 'wx+', 0o600);
+  const path = join(root, row.name);
+  const isDatedLink = row.name.startsWith('Links/');
+  const file = await open(path, 'wx', 0o600);
   try {
     await file.writeFile(data);
-    const actual = Buffer.alloc(data.length);
-    const read = await file.read(actual, 0, actual.length, 0);
-    const sha256 = digest(actual);
-    if (read.bytesRead !== row.sizeBytes || sha256 !== row.sha256) {
-      throw new Error('DELIVERY_BYTES_CHANGED');
+    if (isDatedLink) {
+      if (!isValidLinkMtimeMs(row.mtimeMs)) throw new Error('INVALID_LINK_DATE');
+      await file.utimes(new Date(row.mtimeMs), new Date(row.mtimeMs));
     }
-    if (row.name.startsWith('Document fonts/')) {
-      return { isDatedLink: false, isVerifiedFont: true };
-    }
-    if (!row.name.startsWith('Links/')) {
-      return { isDatedLink: false, isVerifiedFont: false };
-    }
-    if (!isValidLinkTimestamp(row.mtimeMs)) {
-      throw new Error('INVALID_LINK_DATE');
-    }
-    await file.utimes(new Date(row.mtimeMs), new Date(row.mtimeMs));
-    const mtimeMs = Math.round((await file.stat()).mtimeMs);
-    const findings = diagnoseLink({ sha256: row.sha256, mtimeMs: row.mtimeMs }, [{ name: row.name, sha256, mtimeMs }]);
-    if (findings.some((f) => f !== 'unmeasured')) {
-      throw new Error('LINK_RESTORE_FAILED');
-    }
-    return { isDatedLink: true, isVerifiedFont: false };
   } finally {
     await file.close();
   }
+  // Verify what a new reader resolves by path after closing the output handle.
+  let actualTime: number | undefined;
+  if (await realpath(path) !== path) throw new Error('DELIVERY_PATH_CHANGED');
+  const bytes = await readBounded({ path, limit: row.sizeBytes, captureTime: ms => { actualTime = ms; } });
+  if (bytes.length !== row.sizeBytes || sha256Hex(bytes) !== row.sha256) throw new Error('DELIVERY_BYTES_CHANGED');
+  if (isDatedLink && actualTime !== row.mtimeMs) throw new Error('LINK_RESTORE_FAILED');
+  return { isDatedLink, isVerifiedFont: row.name.startsWith('Document fonts/') };
 }
 
 // The inventory must come from the trusted producer, never from an unverified ZIP.
@@ -94,7 +77,7 @@ export async function restoreDelivery(
   const observed = [...archive.entries.values()].map((entry) => ({
     name: entry.path,
     sizeBytes: entry.buffer.length,
-    sha256: digest(entry.buffer),
+    sha256: sha256Hex(entry.buffer),
   }));
   const comparison = compareDeliveryInventory(expected, observed, options);
   if (!comparison.ok) throw new Error('DELIVERY_INVENTORY_CHANGED');

@@ -27,6 +27,14 @@ export function normalizeNativeStoryContentsToParagraphs(nativeStoryContents: st
     .map((p) => p.replace(/\r\n?|\n/g, '\u2028'));
 }
 
+function normalizeForExpectedParagraphs(contents: string, expected: readonly string[]): string[] {
+  const actual = contents.split('\r').map(paragraph => paragraph.replace(/\n/g, '\u2028'));
+  // InDesign may emit one terminal delimiter. An authored final blank is
+  // also a delimiter, so only discard one when the paragraph count is larger.
+  if (actual.length === expected.length + 1 && actual[actual.length - 1] === '') actual.pop();
+  return actual;
+}
+
 export interface NativeStoryTextFidelityResult {
   readonly ok: true;
   readonly paragraphCount: number;
@@ -47,7 +55,7 @@ export function verifyNativeStoryTextFidelity(input: {
   }
 
   const expectedParagraphs = normalizeStoryTextParagraphs(input.expectedBlocks);
-  const nativeParagraphs = normalizeNativeStoryContentsToParagraphs(input.nativeStoryContents);
+  const nativeParagraphs = normalizeForExpectedParagraphs(input.nativeStoryContents, expectedParagraphs);
 
   if (nativeParagraphs.length !== expectedParagraphs.length) {
     throw new DocxPlacementError(
@@ -225,7 +233,8 @@ function findUniqueMatchingNativeStory(
   expectedFrameCount: number,
   expectedBlocks: readonly { readonly text: string }[],
 ): NativeComposedStory {
-  const expectedCanonicalText = normalizeStoryTextParagraphs(expectedBlocks).join('\r');
+  const expectedParagraphs = normalizeStoryTextParagraphs(expectedBlocks);
+  const expectedCanonicalText = expectedParagraphs.join('\r');
 
   // Deterministic native story match: active story + matching frame count + exact normalized text
   const matchingNativeStories = nativeReport.stories.filter((story) => {
@@ -234,7 +243,7 @@ function findUniqueMatchingNativeStory(
       story.containerFrameIds.length === expectedFrameCount ||
       story.frameIds.length === expectedFrameCount;
     if (!countMatches || story.contents === null) return false;
-    const nativeCanonical = normalizeNativeStoryContentsToParagraphs(story.contents).join('\r');
+    const nativeCanonical = normalizeForExpectedParagraphs(story.contents, expectedParagraphs).join('\r');
     return nativeCanonical === expectedCanonicalText;
   });
 
