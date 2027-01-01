@@ -291,6 +291,9 @@ export async function restoreLocalBackup(
   destination: string,
   options: RestoreStagingOptions = {},
 ): Promise<SealedLocalBackupResult> {
+  if (options.excludeOrphanArtifacts) {
+    throw new Error('excludeOrphanArtifacts is only supported for createApplicationBackup');
+  }
   options = withTransferCancellation(options);
   const target = requireAbsolute(destination, 'restore destination');
   const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
@@ -413,6 +416,9 @@ export async function restoreApplicationBackup(
   destination: string,
   options: RestoreStagingOptions = {},
 ): Promise<SealedLocalBackupResult> {
+  if (options.excludeOrphanArtifacts) {
+    throw new Error('excludeOrphanArtifacts is not supported for restoreApplicationBackup');
+  }
   options = withTransferCancellation(options);
   const { maxBytes, maxFiles, backup, parent, target } = await resolveRestoreEndpoints(backupRoot, destination, options, {
     backupLabel: 'application backup',
