@@ -45,7 +45,7 @@ async function manuscript() {
     '<w:p><w:r><w:t>Alt satır</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr>' +
     '<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>Deniz</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>', dated);
   doc.file('word/footnotes.xml', '<w:footnotes xmlns:w="' + ns + '"><w:footnote w:id="2">' +
-    '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r><w:fldSimple w:instr="HYPERLINK &quot;https://example.org/note&quot;"><w:r><w:t>Web</w:t></w:r></w:fldSimple></w:p></w:footnote></w:footnotes>', dated);
+    '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r><w:fldSimple w:instr="HYPERLINK &quot;https://example.org/note&quot;"><w:r><w:t>W</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>eb</w:t></w:r></w:fldSimple></w:p></w:footnote></w:footnotes>', dated);
   doc.file('word/settings.xml','<w:settings xmlns:w="'+ns+'"><w:endnotePr><w:numStart w:val="7"/></w:endnotePr></w:settings>', dated);
   doc.file('word/endnotes.xml', '<w:endnotes xmlns:w="' + ns + '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:endnote w:id="2">' +
     '<w:p><w:r><w:endnoteRef/><w:t>Sonnot.</w:t></w:r></w:p>' +

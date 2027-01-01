@@ -263,3 +263,15 @@ test('native equation ranges preserve UTF-16 source positions and both script di
     {startUtf16:6,endUtf16:8,position:'subscript'},
   ]);
 });
+
+test('multi-run field links preserve formatting and stop at the exact cached boundary', async () => {
+  const url='https://example.org/';
+  const body='<w:p><w:fldSimple w:instr="HYPERLINK &quot;'+url+'&quot;"><w:r><w:t>İ</w:t></w:r>'+
+    '<w:r><w:rPr><w:i/></w:rPr><w:t>ki</w:t></w:r></w:fldSimple><w:r><w:t>!</w:t></w:r></w:p>';
+  const [block]=await projectSource(body);
+  assert.equal(block.text,'İki!');
+  assert.deepEqual(block.emphasis,[
+    {startUtf16:0,endUtf16:1,hyperlink:url},
+    {startUtf16:1,endUtf16:3,hyperlink:url,italic:true},
+  ]);
+});

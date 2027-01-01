@@ -958,7 +958,7 @@
   }
 
   function placeAnchoredFootnote(story, index, note) {
-    verifyWordNoteStart(app.documents.item(0),note,true);
+    if (note.startAt !== undefined) verifyWordNoteStart(app.documents.item(0),note,true);
     var point = story.insertionPoints.item(index);
     var item = note.kind === "endnote" ? insertWordEndnote(story, index, point) : point.footnotes.add();
     var noteText = nativeMultilineText(note.text);
@@ -968,11 +968,10 @@
     if (item.storyOffset.index !== index || item.texts.item(0).contents !== initial + noteText) {
       throw new Error("native-footnote-text-readback-mismatch");
     }
-    // The default endnote style can point to an uninstalled Adobe font.
-    // Inherit the template family only when it cannot supply an installed face.
-    if (note.kind === "endnote") {
+    // Formatted notes need the same installed face family as the host story.
+    if (note.emphasis && note.emphasis.length) {
       var body = item.texts.item(0);
-      if (note.emphasis && note.emphasis.length) body.appliedFont = story.characters.item(0).appliedFont;
+      body.appliedFont = story.characters.item(0).appliedFont;
     }
     wordEmphasis(item.texts.item(0), note.text, note.emphasis, { apply: true, prefix: initial.length });
   }

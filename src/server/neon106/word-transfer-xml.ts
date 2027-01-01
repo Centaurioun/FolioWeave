@@ -458,8 +458,8 @@ function inspectLink(node: OrderedXmlNode, state: TransferInspectionState) {
 function inspectStaticField(child: OrderedXmlNode, state: TransferInspectionState) {
   const runs = childElements(child);
   if (Object.keys(child[':@'] ?? {}).some(k=>k!=='@_w:instr')) refuseTransfer();
-  if (runs.length !== 1 || getTagName(runs[0]) !== 'w:r') refuseTransfer();
-  return inspectNativeRun(runs[0],state);
+  if (!runs.length || runs.some(run=>getTagName(run)!=='w:r')) refuseTransfer();
+  return runs.map(run=>inspectNativeRun(run,state)).join('');
 }
 
 type Scripts = NonNullable<ReturnType<typeof scriptEquation>>['spans'];

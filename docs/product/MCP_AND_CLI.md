@@ -143,7 +143,7 @@ yalnızca bu kopyaya aittir. Uygulama veritabanı, yayın onayı ve baskı
 hazırlığı ayrı değerlendirilir. Özgün ZIP ve çıkarılmış kaynak korunur.
 
 Word aktarımında dikdörtgen birleşimler, görünür metinli HTTP(S) bağlantıları,
-tek metin çalıştırmalı sabit HYPERLINK alanları ve yalın doğrusal OMML metni
+çok parçalı sabit HYPERLINK alanları, açık not başlangıç numaraları, yalın OMML metni ve basit üst/alt indisler
 desteklenir. Dinamik alanlar çalıştırılmaz. Yapısal denklemler, etkin gömülü
 nesneler, özel not imleri ve not içi medya otomatik yerleştirme öncesi inceleme
 gerektirir. Kaynak korunur. İçeriği eksik taslak başarılı sayılmaz.
