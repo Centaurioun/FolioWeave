@@ -6,6 +6,7 @@ import {
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
 import { buildDocxContentLedgerFromEntries, type ContentLedgerBlock, type DocxContentLedger } from '../content-ledger.ts';
+import type { OrderedXmlNode } from '../ooxml-traversal.ts';
 import { parseDocxDocumentBody } from '../document-body.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
@@ -32,7 +33,7 @@ import {
 import { generateDocxLossReport } from './loss-accounting.ts';
 import { generateDocxNativePlacementPlan } from './placement-planner.ts';
 
-type XmlNode = Record<string, unknown> & { ':@'?: Record<string, string> };
+type XmlNode = OrderedXmlNode;
 
 function tag(node: XmlNode): string | null {
   return Object.keys(node).find((key) => key !== ':@' && key !== '#text') ?? null;
