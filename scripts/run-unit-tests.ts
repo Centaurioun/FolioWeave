@@ -8,6 +8,28 @@ const isUnitTestPath = (path: string) =>
   /^tests\/[^/]+\.test\.ts$/.test(path)
   || /^packages\/[^/]+\/src\/.+\.test\.ts$/.test(path);
 
+export const BROWSER_CONTRACT_TEST_FILES = new Set<string>([
+  'tests/file-download-security.test.ts',
+]);
+
+export type BrowserTestFilter = 'exclude' | 'only';
+
+export function isBrowserTestFile(path: string): boolean {
+  return BROWSER_CONTRACT_TEST_FILES.has(path);
+}
+
+export function filterBrowserTestFiles(
+  testFiles: string[],
+  browserFilter?: BrowserTestFilter,
+): string[] {
+  if (!browserFilter) {
+    return [...testFiles];
+  }
+  return browserFilter === 'only'
+    ? testFiles.filter((file) => isBrowserTestFile(file))
+    : testFiles.filter((file) => !isBrowserTestFile(file));
+}
+
 const root = fileURLToPath(new URL('../', import.meta.url));
 const runnerPath = fileURLToPath(import.meta.url);
 
@@ -74,6 +96,7 @@ export interface UnitTestShard {
 export interface UnitTestRunnerOptions {
   shard?: UnitTestShard;
   concurrency: number;
+  browserFilter?: BrowserTestFilter;
 }
 
 export function validateShard(shard: UnitTestShard): UnitTestShard {
@@ -115,10 +138,31 @@ export function parseRunnerOptions(
 ): UnitTestRunnerOptions {
   let shardRaw: string | undefined;
   let concurrencyRaw: string | undefined;
+  let browserFilter: BrowserTestFilter | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--') {
+      continue;
+    }
+    if (arg === '--exclude-browser') {
+      if (browserFilter === 'exclude') {
+        throw new Error('Duplicate --exclude-browser argument is not allowed.');
+      }
+      if (browserFilter === 'only') {
+        throw new Error('Cannot combine --exclude-browser and --browser-only.');
+      }
+      browserFilter = 'exclude';
+      continue;
+    }
+    if (arg === '--browser-only') {
+      if (browserFilter === 'only') {
+        throw new Error('Duplicate --browser-only argument is not allowed.');
+      }
+      if (browserFilter === 'exclude') {
+        throw new Error('Cannot combine --exclude-browser and --browser-only.');
+      }
+      browserFilter = 'only';
       continue;
     }
     if (arg === '--shard') {
@@ -159,7 +203,9 @@ export function parseRunnerOptions(
       concurrencyRaw = arg.slice('--concurrency='.length);
       continue;
     }
-    throw new Error(`Unknown unit test runner argument: "${arg}". Supported flags: --shard=<index>/<total>, --concurrency=<n>.`);
+    throw new Error(
+      `Unknown unit test runner argument: "${arg}". Supported flags: --shard=<index>/<total>, --concurrency=<n>, --exclude-browser, --browser-only.`,
+    );
   }
 
   const effectiveShardRaw = shardRaw !== undefined
@@ -169,10 +215,14 @@ export function parseRunnerOptions(
     ? concurrencyRaw
     : (env.UNIT_TEST_CONCURRENCY !== undefined && env.UNIT_TEST_CONCURRENCY !== '' ? env.UNIT_TEST_CONCURRENCY : undefined);
 
-  return {
+  const parsed: UnitTestRunnerOptions = {
     shard: effectiveShardRaw !== undefined ? parseShardSpec(effectiveShardRaw) : undefined,
     concurrency: effectiveConcurrencyRaw !== undefined ? parseConcurrency(effectiveConcurrencyRaw) : 1,
   };
+  if (browserFilter !== undefined) {
+    parsed.browserFilter = browserFilter;
+  }
+  return parsed;
 }
 
 export function selectShardFiles(testFiles: string[], shard?: UnitTestShard): string[] {
@@ -206,9 +256,15 @@ export function runDiscoveredTests(
     throw new Error(`Invalid concurrency "${concurrency}": expected a positive integer >= 1.`);
   }
 
-  const testFiles = discoverUnitTestFiles(repositoryRoot);
-  if (testFiles.length === 0) {
+  const discoveredFiles = discoverUnitTestFiles(repositoryRoot);
+  if (discoveredFiles.length === 0) {
     console.error('No unit test files were discovered.');
+    return 1;
+  }
+
+  const testFiles = filterBrowserTestFiles(discoveredFiles, options.browserFilter);
+  if (testFiles.length === 0) {
+    console.error('No unit test files matched the selected browser filter.');
     return 1;
   }
 
@@ -218,14 +274,6 @@ export function runDiscoveredTests(
       `Shard ${shard!.index}/${shard!.total} has 0 assigned unit test files out of ${testFiles.length} discovered; skipping execution.`,
     );
     return 0;
-  }
-
-  // Matrix jobs have independent filesystems. Only the browser contract shard needs Chromium.
-  if (process.env.GITHUB_ACTIONS === 'true' && launch === runTestProcess &&
-      selectedFiles.some(file => file.endsWith('file-download-security.test.ts'))) {
-    const cli = join(repositoryRoot, 'node_modules', '@playwright', 'test', 'cli.js');
-    const status = launch(process.execPath, [cli, 'install', '--with-deps', 'chromium'], repositoryRoot);
-    if (status !== 0) return status;
   }
 
   return launch(
