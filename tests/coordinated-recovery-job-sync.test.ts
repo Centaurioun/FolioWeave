@@ -6,6 +6,11 @@ import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { createDurableAdmissionClaimVerifier, createDurableJobLifecycleHooks } from '../src/server/native-admission-verifier.ts';
+import {
+  resolveClaimReconciliationOutcome,
+  transitionClaimToDispatched,
+  transitionClaimToUnknownOutcome,
+} from '../src/server/r02/claim-transitions.ts';
 import { reconcileCoordinatedExecution, synchronizeVerifiedNativeJob } from '../tools/native-inspector/reconcile-coordinated-execution.ts';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.ts';
 
@@ -409,4 +414,100 @@ test('onBeforeDispatch and createDurableAdmissionClaimVerifier remain fail-close
     /ERR_DURABLE_JOB_NOT_ADMITTED/,
   );
   assert.equal(f.store.isPoisoned(), true);
+});
+
+async function createQueuedPoisonedFixture(
+  t: test.TestContext,
+  faultPoint: 'journal-write' | 'journal-sync' | 'snapshot-write',
+) {
+  let failOnce = false;
+  const root = await mkdtemp(path.join(tmpdir(), 'fw-poisoned-recovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new NativeJobStore(root, {
+    snapshotEvery: faultPoint === 'snapshot-write' ? 1 : 32,
+    fault: (point) => {
+      if (failOnce && point === faultPoint) {
+        failOnce = false;
+        throw new Error(`synthetic ${faultPoint} fault`);
+      }
+    },
+  });
+  await store.load();
+  const job = await store.create({
+    projectId: 'project-1', idempotencyKey: `req-${faultPoint}`, requestDigest: digest('b'), mode: 'inspect',
+    documentId: 'document-1', sourceArtifactId: 'artifact-1', sourceSha256: digest('c'),
+    issuePlanId: 'plan-1', issuePlanVersion: 1,
+  });
+  const poisonNow = async (targetId: string, next: 'running' | 'unknown-outcome' | 'succeeded') => {
+    failOnce = true;
+    await assert.rejects(store.transition(targetId, next), new RegExp(`synthetic ${faultPoint} fault`));
+    assert.equal(store.isPoisoned(), true);
+  };
+  return { root, store, job, hooks: createDurableJobLifecycleHooks(store), poisonNow };
+}
+
+test('onFailed recovers in-process on a poisoned store while transitionClaimToDispatched stays fail-closed', async (t) => {
+  const f = await createQueuedPoisonedFixture(t, 'journal-write');
+  await f.poisonNow(f.job.jobId, 'running');
+  const claim = {
+    claimId: 'claim-1', approvalId: 'approval-1', actorId: 'actor-1', projectId: 'project-1',
+    idempotencyKey: 'req-journal-write', requestDigest: digest('b'), bindingDigest: digest('d'),
+    operationDigest: digest('e'), resolvedTargetDigest: digest('f'), sourceArtifactId: 'artifact-1',
+    jobId: f.job.jobId, state: 'job_admitted', expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  await assert.rejects(
+    transitionClaimToDispatched({ claim: claim as never, jobStore: f.store, appendEvent: async () => claim as never }),
+    /poisoned/,
+  );
+  assert.equal(f.store.isPoisoned(), true);
+
+  await f.hooks.onFailed({ jobId: f.job.jobId, error: 'preflight rejected', stage: 'dispatch-preflight' });
+  assert.equal(f.store.isPoisoned(), false);
+  const current = await f.store.get(f.job.jobId);
+  assert.equal(current !== null ? current.state : null, 'failed');
+});
+
+test('claim reconciliation helpers recover in-process on a poisoned NativeJobStore', async (t) => {
+  const f = await createQueuedPoisonedFixture(t, 'journal-write');
+  await f.poisonNow(f.job.jobId, 'running');
+  const baseClaim = {
+    claimId: 'claim-1', approvalId: 'approval-1', actorId: 'actor-1', projectId: 'project-1',
+    idempotencyKey: 'req-journal-write', requestDigest: digest('b'), bindingDigest: digest('d'),
+    operationDigest: digest('e'), resolvedTargetDigest: digest('f'), sourceArtifactId: 'artifact-1',
+    jobId: f.job.jobId, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  };
+  const appendEvent = async (event: Record<string, unknown>) => ({ ...baseClaim, ...event }) as never;
+
+  await transitionClaimToUnknownOutcome({
+    claim: { ...baseClaim, state: 'dispatched' } as never,
+    jobStore: f.store,
+    reason: 'host-timeout',
+    appendEvent,
+  });
+  assert.equal(f.store.isPoisoned(), false);
+  const reconciling = await f.store.get(f.job.jobId);
+  assert.equal(reconciling !== null ? reconciling.state : null, 'reconciliation-required');
+
+  const unrelated = await f.store.create({
+    projectId: 'project-1', idempotencyKey: 'req-unrelated-claim', requestDigest: digest('2'), mode: 'inspect',
+    documentId: 'document-2', sourceArtifactId: 'artifact-2', sourceSha256: digest('3'),
+    issuePlanId: 'plan-2', issuePlanVersion: 1,
+  });
+  await f.poisonNow(unrelated.jobId, 'running');
+  assert.equal(f.store.isPoisoned(), true);
+
+  await resolveClaimReconciliationOutcome({
+    claim: { ...baseClaim, state: 'reconciliation_required' } as never,
+    resolution: {
+      outcome: 'completed',
+      hostObservationTrust: 'authenticated-worker-verified',
+      authenticatedWorkerVerified: true,
+      reason: 'verified',
+    },
+    jobStore: f.store,
+    appendEvent,
+  });
+  assert.equal(f.store.isPoisoned(), false);
+  const finalized = await f.store.get(f.job.jobId);
+  assert.equal(finalized !== null ? finalized.state : null, 'succeeded');
 });

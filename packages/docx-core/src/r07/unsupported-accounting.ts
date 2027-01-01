@@ -7,6 +7,7 @@ import type {
 import {
   IMAGE_RELATIONSHIP_TYPE,
   isUnsupportedConstructFlag,
+  resolvePartTarget,
   type RelationshipEntry,
   type RelationshipMap,
 } from '../ooxml-traversal.ts';
@@ -59,6 +60,7 @@ interface EmbeddedImageRecordInput {
   rel: RelationshipEntry | undefined;
   captionCandidate: string | null;
   deduplicateExisting?: boolean;
+  sourcePart?: string;
 }
 
 export function createDocxAccountingState(
@@ -157,12 +159,16 @@ function recordRelationshipWarnings(
   rId: string,
   rel: RelationshipEntry | undefined,
   targetPath: string,
+  sourcePart: string,
 ): void {
   if (rel?.ambiguous) {
     state.warnings.push(`Görsel ilişkisi belirsiz (yinelenen ilişki kimliği): ${rId} -> ${targetPath}`);
   }
   if (rel?.external) {
     state.warnings.push(`Harici görsel ilişkisi tespit edildi (TargetMode="External"): ${rId} -> ${targetPath}`);
+  }
+  if (rel && !rel.external && !resolvePartTarget(sourcePart, rel.target)) {
+    state.warnings.push(`Güvenlik/bütünlük nedeniyle "${rId}" görsel hedefi ("${rel.target}") geçersiz paket yolu içeriyor.`);
   }
   if (rel && rel.type !== IMAGE_RELATIONSHIP_TYPE) {
     state.warnings.push(`Beklenmeyen görsel ilişki türü (${rel.type ?? 'null'}): ${rId} -> ${targetPath}`);
@@ -173,11 +179,17 @@ function recordEmbeddedImage(
   state: DocxAccountingState,
   input: EmbeddedImageRecordInput,
 ): void {
-  const { rId, rel, captionCandidate, deduplicateExisting = false } = input;
+  const {
+    rId,
+    rel,
+    captionCandidate,
+    deduplicateExisting = false,
+    sourcePart = 'word/document.xml',
+  } = input;
   const targetPath = rel?.target ?? `word/media/${rId}`;
   if (deduplicateExisting && state.recordedImageTargets.has(targetPath)) return;
   state.recordedImageTargets.add(targetPath);
-  recordRelationshipWarnings(state, rId, rel, targetPath);
+  recordRelationshipWarnings(state, rId, rel, targetPath, sourcePart);
   state.images.push({
     imageId: `img-${state.images.length + 1}`,
     targetPath,
@@ -192,11 +204,12 @@ function recordEmbeddedImage(
 function recordNoteEmbeddedImages(
   state: DocxAccountingState,
   noteData: ExtractedNoteData,
+  sourcePart: 'word/footnotes.xml' | 'word/endnotes.xml',
 ): void {
   const captionCandidate = noteData.text.trim() || null;
   for (const rId of noteData.embedRelIds) {
     const rel = noteData.rels.get(rId) ?? state.relEntries.get(rId);
-    recordEmbeddedImage(state, { rId, rel, captionCandidate });
+    recordEmbeddedImage(state, { rId, rel, captionCandidate, sourcePart });
   }
 }
 
@@ -218,7 +231,7 @@ function emitSingleLinkedFootnote(
   state.blockCounter++;
   const fnBlockId = `block-${state.blockCounter}`;
   accumulateRevisionCounts(state, fnData.revisions);
-  recordNoteEmbeddedImages(state, fnData);
+  recordNoteEmbeddedImages(state, fnData, 'word/footnotes.xml');
   appendNoteSegment(state, {
     blockId: fnBlockId,
     kind: 'footnote',
@@ -582,7 +595,7 @@ function emitLinkedEndnotes(state: DocxAccountingState): void {
     state.blockCounter++;
     const enBlockId = `block-${state.blockCounter}`;
     accumulateRevisionCounts(state, enData.revisions);
-    recordNoteEmbeddedImages(state, enData);
+    recordNoteEmbeddedImages(state, enData, 'word/endnotes.xml');
     appendNoteSegment(state, {
       blockId: enBlockId,
       kind: 'endnote',

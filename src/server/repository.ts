@@ -31,20 +31,25 @@ import {
   AutoDesignDnaExtractionStatus,
   PersistedProjectDesignDnaState,
   ProjectDesignDnaSummary,
+  assertDesignDnaStateVersion,
   buildProjectDesignDnaSummary,
 } from './design-dna-state.ts';
+import { transitionActiveDesignEraState } from './design-dna-active-era.ts';
 import { type PersistedWorkspace } from './project-store-contract.ts';
 import { assertProjectRepositoryStoreRoot, assertProjectRepositoryWritable, isProjectRepositoryBound, withProjectWriterOperation } from './writer-authority.ts';
 import {
   DEFAULT_PAGE_LIMIT,
   MAX_PAGE_LIMIT,
   PaginationValidationError,
+  computeArticleTypographyAudit,
   decodePageCursor,
   encodePageCursor,
+  getArticleTypographyAuditFromCache,
   getDerivedArchetypesForReport,
   normalizePageLimit,
   toIdmlInspectionReportSummary,
   toStructuredArticleSummary,
+  type ArticleTypographyDirectionAudit,
   type DerivedArchetypeCacheEntry,
   type IdmlInspectionReportSummary,
   type PaginatedPageResult,
@@ -54,6 +59,8 @@ import {
   type ProjectWorkspaceSnapshot,
   type StructuredArticleSummary,
 } from './r06/project-projections.ts';
+
+export type { ArticleTypographyDirectionAudit };
 
 import {
   findCompositionRecordByJobId,
@@ -180,6 +187,7 @@ export class ProjectRepository {
   private issueCompositionsByProject = new Map<string, Set<string>>();
   private projectRevisions = new Map<string, number>();
   private committedProjectRevisions = new Map<string, number>();
+  private articleTypographyAudits = new Map<string, ArticleTypographyDirectionAudit>();
   private committedWorkspace: PersistedWorkspace | null = null;
   private committedFileBuffers = new Map<string, Buffer>();
   private activeBlobBytes = 0;
@@ -302,6 +310,7 @@ export class ProjectRepository {
   private async initializeWorkspace(readOnly = false): Promise<void> {
     if (this.initialized) return;
     this.derivedArchetypeCache.clear();
+    this.articleTypographyAudits.clear();
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
     this.prepareWorkspaceDirectories(blobsDir, readOnly);
@@ -414,6 +423,7 @@ export class ProjectRepository {
     this.clearSecondaryIndexes();
     this.projectRevisions.clear();
     this.committedProjectRevisions.clear();
+    this.articleTypographyAudits.clear();
     this.committedWorkspace = null;
     this.committedFileBuffers.clear();
     this.activeBlobBytes = 0;
@@ -432,6 +442,13 @@ export class ProjectRepository {
       throw new Error('REPOSITORY_READ_ONLY: Bu depo salt okunur kipte açıldı; yazma işlemleri engellendi.');
     }
     assertProjectRepositoryWritable(this);
+  }
+
+  private runWritableMutation<T>(mutate: () => T): T {
+    this.assertWritable();
+    const result = this.withWorkspaceRollback(mutate);
+    this.persist();
+    return result;
   }
 
   listProjects(): ProjectRecord[] {
@@ -748,6 +765,12 @@ export class ProjectRepository {
     return record;
   }
 
+  getArticleTypographyAudit(articleOrId: StructuredArticle | string): ArticleTypographyDirectionAudit | undefined {
+    const article = typeof articleOrId === 'string' ? this.articles.get(articleOrId) : articleOrId;
+    if (!article) return undefined;
+    return getArticleTypographyAuditFromCache(this.articleTypographyAudits, article);
+  }
+
   getWorkspaceSnapshot(projectId: string): ProjectWorkspaceSnapshot | null {
     const project = this.projects.get(projectId);
     if (!project) return null;
@@ -763,9 +786,16 @@ export class ProjectRepository {
       if (rep) idmlReports[fileId] = rep;
     }
     const articles: StructuredArticle[] = [];
+    const articleTypographyAudits: Record<string, ArticleTypographyDirectionAudit> = {};
     for (const articleId of this.articlesByProject.get(projectId) ?? []) {
       const a = this.articles.get(articleId);
-      if (a) articles.push(a);
+      if (a) {
+        articles.push(a);
+        articleTypographyAudits[a.articleId] = getArticleTypographyAuditFromCache(
+          this.articleTypographyAudits,
+          a,
+        );
+      }
     }
     const issuePlans: VersionedIssuePlan[] = [];
     for (const planId of this.issuePlansByProject.get(projectId) ?? []) {
@@ -781,6 +811,7 @@ export class ProjectRepository {
       files,
       idmlReports,
       articles,
+      articleTypographyAudits,
       issuePlans,
       issueCompositions,
       designProfile: workspaceDesignProfile,
@@ -840,6 +871,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     const ingest = async () => {
@@ -860,6 +892,7 @@ export class ProjectRepository {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
     designDnaExtraction?: AutoDesignDnaExtractionStatus;
   }> {
     this.assertWritable();
@@ -1007,7 +1040,11 @@ export class ProjectRepository {
   private async ingestDocxBuffer(
     meta: IncomingFileMetadata,
     buffer: Buffer,
-  ): Promise<{ file: UploadedFileRecord; article: StructuredArticle }> {
+  ): Promise<{
+    file: UploadedFileRecord;
+    article: StructuredArticle;
+    typographyAudit: ArticleTypographyDirectionAudit;
+  }> {
     const articleId = `art-${crypto.randomUUID().slice(0, 8)}`;
     let article: StructuredArticle;
     try {
@@ -1048,9 +1085,11 @@ export class ProjectRepository {
     this.addToProjectIndex(this.filesByProject, meta.projectId, meta.fileId);
     this.addToProjectIndex(this.articlesByProject, meta.projectId, articleId);
     this.articleIdByFileId.set(meta.fileId, articleId);
+    const typographyAudit = computeArticleTypographyAudit(article);
+    this.articleTypographyAudits.set(articleId, typographyAudit);
     this.bumpProjectRevision(meta.projectId);
     this.persistWithBlobCleanup(blobPath, byteLength);
-    return { file: record, article };
+    return { file: record, article, typographyAudit };
   }
 
   private ingestPdfBuffer(
@@ -1237,20 +1276,63 @@ export class ProjectRepository {
     return buildProjectDesignDnaBundleView(this.getDesignStateReadView(), projectId, eraId);
   }
 
+  private getDesignStateForMutation(projectId: string, expectedStateVersion?: number): DesignStateReadView {
+    // Stale reviews must still report the version conflict after a read-only reopen.
+    const state = this.designDnaStates.get(projectId);
+    if (state && expectedStateVersion !== undefined) assertDesignDnaStateVersion(state, expectedStateVersion);
+    this.assertWritable();
+    if (this.persistenceUncertain) throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    return this.getDesignStateReadView();
+  }
+
   extractDesignDna(
     projectId: string,
     options?: DesignDnaExtractionOptions,
   ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
-    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateReadView(), projectId, options);
-    this.designDnaStates.set(projectId, state);
-    this.designProfiles.set(projectId, designProfile);
-    this.bumpProjectRevision(projectId);
-    this.persist();
+    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateForMutation(projectId), projectId, options);
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, state);
+      this.designProfiles.set(projectId, designProfile);
+      this.bumpProjectRevision(projectId);
+      return {
+        designProfile,
+        designDna: buildProjectDesignDnaSummary(state),
+      };
+    });
+  }
 
-    return {
-      designProfile,
-      designDna: buildProjectDesignDnaSummary(state),
-    };
+  setActiveDesignEra(
+    projectId: string,
+    eraId: string,
+    expectedStateVersion: number,
+  ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
+    this.getDesignStateForMutation(projectId, expectedStateVersion);
+    const project = this.projects.get(projectId);
+    if (!project) {
+      throw new Error(`PROJE_BULUNAMADI: "${projectId}" kimlikli proje mevcut değil.`);
+    }
+    if (project.isSampleData) {
+      throw new Error(
+        'ORNEK_PROJE_SALT_OKUNUR: Örnek proje üzerinde aktif tasarım dönemi değiştirilemez.',
+      );
+    }
+    const state = this.designDnaStates.get(projectId);
+    const existingProfile = this.designProfiles.get(projectId);
+    if (!state || !existingProfile) {
+      throw new Error('DESIGN_DNA_NOT_EXTRACTED: Önce Tasarım DNA çıkarımı çalıştırılmalıdır.');
+    }
+    const { nextState, nextProfile, designDna } = transitionActiveDesignEraState({
+      state,
+      existingProfile,
+      eraId,
+      expectedStateVersion,
+    });
+    this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+      this.bumpProjectRevision(projectId);
+    });
+    return { designProfile: nextProfile, designDna };
   }
 
   reviewDesignDnaRule(
@@ -1259,15 +1341,16 @@ export class ProjectRepository {
     input: DesignDnaReviewInput,
   ) {
     const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       ruleId,
       input,
     );
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.bumpProjectRevision(projectId);
-    this.persist();
+    this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+      this.bumpProjectRevision(projectId);
+    });
 
     return {
       rule: updatedRule,
@@ -1281,15 +1364,16 @@ export class ProjectRepository {
     input: DesignDnaReviewInput,
   ) {
     const { updatedArchetype, nextState, nextProfile } = prepareDesignDnaArchetypeReview(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       archetypeId,
       input,
     );
-    this.designDnaStates.set(projectId, nextState);
-    this.designProfiles.set(projectId, nextProfile);
-    this.bumpProjectRevision(projectId);
-    this.persist();
+    this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.designProfiles.set(projectId, nextProfile);
+      this.bumpProjectRevision(projectId);
+    });
 
     return {
       archetype: updatedArchetype,
@@ -1306,19 +1390,19 @@ export class ProjectRepository {
     designDna: ProjectDesignDnaSummary;
   } {
     const { nextState, trace, chainVerification } = prepareDesignDnaOverride(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       input,
     );
-    this.designDnaStates.set(projectId, nextState);
-    this.bumpProjectRevision(projectId);
-    this.persist();
-
-    return {
-      trace,
-      chainVerification,
-      designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
-    };
+    return this.runWritableMutation(() => {
+      this.designDnaStates.set(projectId, nextState);
+      this.bumpProjectRevision(projectId);
+      return {
+        trace,
+        chainVerification,
+        designDna: buildProjectDesignDnaSummary(nextState, input.targetDesignEraId),
+      };
+    });
   }
 
   private buildWorkspaceManifest(): PersistedWorkspace {
@@ -1336,17 +1420,28 @@ export class ProjectRepository {
     };
   }
 
+  private withWorkspaceRollback<T>(operation: () => T): T {
+    try {
+      return operation();
+    } catch (error) {
+      this.restoreCommittedWorkspace();
+      throw error;
+    }
+  }
+
   private persist(): void {
+    this.withWorkspaceRollback(() => this.publishWorkspace());
+  }
+
+  private publishWorkspace(): void {
     this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
       throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
     }
     const workspace = this.buildWorkspaceManifest();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
-      this.restoreCommittedWorkspace();
       throw new Error(
         `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${serializedManifest.byteLength} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
       );
@@ -1373,7 +1468,6 @@ export class ProjectRepository {
     } catch (error) {
       try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
       if (renamed) this.persistenceUncertain = true;
-      this.restoreCommittedWorkspace();
       throw error;
     }
   }
@@ -1530,6 +1624,7 @@ export class ProjectRepository {
     this.derivedArchetypeCache.clear();
     this.rebuildSecondaryIndexes();
     this.projectRevisions = new Map(this.committedProjectRevisions);
+    this.articleTypographyAudits.clear();
   }
 }
 

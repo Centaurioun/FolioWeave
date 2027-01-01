@@ -361,6 +361,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     retryDesignEraLoad: designDna.retryDesignEraLoad,
     clearDesignDnaActionError: designDna.clearDesignDnaActionError,
     handleExtractDesignDna: designDna.handleExtractDesignDna,
+    handleSelectDesignEra: designDna.handleSelectDesignEra,
     handleReviewDesignDnaRule: designDna.handleReviewDesignDnaRule,
     handleReviewDesignDnaArchetype: designDna.handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride: designDna.handleRecordDesignDnaOverride,

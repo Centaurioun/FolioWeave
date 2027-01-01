@@ -11,13 +11,14 @@ test('execution input materialization binds bytes and refuses replacement or lin
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bytes = Buffer.from('synthetic source');
   const digest = createHash('sha256').update(bytes).digest('hex');
-  await assert.rejects(materializeExecutionInput(root, bytes, '0'.repeat(64), 'docx'));
-  const target = await materializeExecutionInput(root, bytes, digest, 'docx');
+  const unitTestFence = { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' } as const };
+  await assert.rejects(materializeExecutionInput(root, bytes, '0'.repeat(64), 'docx', unitTestFence));
+  const target = await materializeExecutionInput(root, bytes, digest, 'docx', unitTestFence);
   assert.equal(statSync(target).mode & 0o777, 0o400);
-  assert.equal(await materializeExecutionInput(root, bytes, digest, 'docx'), target);
+  assert.equal(await materializeExecutionInput(root, bytes, digest, 'docx', unitTestFence), target);
   rmSync(target);
   const other = join(root, 'other');
   writeFileSync(other, bytes, { mode: 0o400 });
   symlinkSync(other, target);
-  await assert.rejects(materializeExecutionInput(root, bytes, digest, 'docx'));
+  await assert.rejects(materializeExecutionInput(root, bytes, digest, 'docx', unitTestFence));
 });

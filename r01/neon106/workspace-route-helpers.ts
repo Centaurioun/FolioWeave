@@ -54,6 +54,20 @@ export async function handleStoryFlowEndpoint<TResult>(ctx: {
   }
 }
 
+function resolveDesignDnaMutationErrorStatus(
+  message: string,
+  notFoundPrefixes: readonly string[],
+): 404 | 422 | 503 {
+  if (
+    message.startsWith('REPOSITORY_READ_ONLY') ||
+    message.startsWith('PROJECT_WRITER_') ||
+    message.startsWith('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED')
+  ) {
+    return 503;
+  }
+  return notFoundPrefixes.some((prefix) => message.startsWith(prefix)) ? 404 : 422;
+}
+
 export function handleDesignDnaMutation<TSchema extends z.ZodTypeAny>(ctx: {
   server: ServerRouteContext;
   req: express.Request;
@@ -90,8 +104,8 @@ export function handleDesignDnaMutation<TSchema extends z.ZodTypeAny>(ctx: {
         currentStateVersion: server.repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
       });
     }
-    const isNotFound = notFoundPrefixes.some((prefix) => message.startsWith(prefix));
-    return res.status(isNotFound ? 404 : 422).json({ error: message });
+    const status = resolveDesignDnaMutationErrorStatus(message, notFoundPrefixes);
+    return res.status(status).json({ error: message });
   }
 }
 

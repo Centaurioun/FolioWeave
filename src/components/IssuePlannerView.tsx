@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { RotateCcw } from 'lucide-react';
 import {
+  AlternativeIssuePlanProposal,
   IdmlInspectionReport,
   IssuePlanArticleItem,
   IssuePlanTransitionAuditRecord,
@@ -16,6 +18,10 @@ import type {
 } from '../lib/api.ts';
 import type { DesignerWorkspaceSelection } from './DesignerContextSummary.tsx';
 import {
+  OptimizationPreviewPanel,
+  type StagedPreviewInfo,
+} from './OptimizationPreviewPanel.tsx';
+import {
   applyArticleSectionChange,
   applyOptionalSectionNumber,
   buildReviewedTransitionPayload,
@@ -31,7 +37,6 @@ import {
   validateSectionConstraints,
 } from './r28/issuePlannerModel.ts';
 import { IssuePlanArticleRow } from './r28/IssuePlanArticleRow.tsx';
-import { OptimizationPreviewPanel } from './r28/OptimizationPreviewPanel.tsx';
 import { PlanFeedbackBanners } from './r28/PlanFeedbackBanners.tsx';
 import { ReviewedTransitionDialog } from './r28/ReviewedTransitionDialog.tsx';
 import { SectionConstraintsPanel } from './r28/SectionConstraintsPanel.tsx';
@@ -39,6 +44,33 @@ import { UnscheduledArticlesPool } from './r28/UnscheduledArticlesPool.tsx';
 import { IssuePlanCreatePanel, type CreateIssuePlanInput } from './IssuePlanCreatePanel.tsx';
 import { IssuePlannerActionBar } from './IssuePlannerActionBar.tsx';
 import { IssuePlanTransitionAuditPanel } from './IssuePlanTransitionAuditPanel.tsx';
+
+interface PreStageSnapshot {
+  items: IssuePlanArticleItem[];
+  stagedInfo: StagedPreviewInfo;
+}
+
+function cloneArticleItems(items: readonly IssuePlanArticleItem[]): IssuePlanArticleItem[] {
+  return items.map((item) => ({
+    ...item,
+    archetypeCandidates: [...item.archetypeCandidates],
+    estimatedPages: { ...item.estimatedPages },
+  }));
+}
+
+function buildPreviewInputFingerprint(
+  planVersion: number | undefined,
+  targetPageBudget: number,
+  draftItems: readonly IssuePlanArticleItem[],
+  draftSections: readonly IssueSectionConstraint[]
+): string {
+  return JSON.stringify({
+    planVersion: planVersion ?? null,
+    targetPageBudget,
+    articles: draftItems,
+    sectionConstraints: draftSections,
+  });
+}
 
 interface IssuePlannerViewProps {
   plan: VersionedIssuePlan | null;
@@ -112,6 +144,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [optimizationPreview, setOptimizationPreview] =
     useState<IssuePlanOptimizePreviewResponse | null>(null);
+  const [previewInputFingerprint, setPreviewInputFingerprint] = useState<string | null>(null);
+  const [preStageSnapshot, setPreStageSnapshot] = useState<PreStageSnapshot | null>(null);
   const [pendingTransition, setPendingTransition] = useState<PendingReviewedTransition | null>(
     null
   );
@@ -150,6 +184,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     baselineRef.current = plan;
     setExternalPlanChanged(false);
     setSaveError(null);
+    setOptimizationPreview(null);
+    setPreviewInputFingerprint(null);
+    setPreStageSnapshot(null);
   }, [plan, isSaving, hasUnsavedPlanChanges]);
 
   const articleById = useMemo(() => {
@@ -413,6 +450,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
           : {}),
       };
       syncSavedPlanState(savedPlan, res.warnings);
+      setOptimizationPreview(null);
+      setPreviewInputFingerprint(null);
+      setPreStageSnapshot(null);
       setSaveMessage(`Sayı planı doğrulandı ve v${savedPlan.version} olarak kaydedildi.`);
     } catch (err) {
       setSaveError((err as Error).message);
@@ -421,10 +461,27 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     }
   };
 
+  const currentPreviewFingerprint = useMemo(
+    () => buildPreviewInputFingerprint(plan?.version, targetPageBudget, items, sectionConstraints),
+    [plan?.version, targetPageBudget, items, sectionConstraints]
+  );
+
+  const isPreviewStale = Boolean(
+    optimizationPreview &&
+      previewInputFingerprint !== null &&
+      currentPreviewFingerprint !== previewInputFingerprint
+  );
+
   const handlePreviewOptimization = async () => {
     if (!plan || !onPreviewOptimization) return;
     setPreviewError(null);
     setIsPreviewing(true);
+    const requestFingerprint = buildPreviewInputFingerprint(
+      plan.version,
+      targetPageBudget,
+      items,
+      sectionConstraints
+    );
     try {
       const result = await onPreviewOptimization({
         planId: plan.planId,
@@ -436,12 +493,38 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         ...(sectionConstraints.length > 0 ? { sectionConstraints } : {}),
       });
       setOptimizationPreview(result);
+      setPreviewInputFingerprint(requestFingerprint);
     } catch (err) {
       setPreviewError((err as Error).message);
       setOptimizationPreview(null);
+      setPreviewInputFingerprint(null);
     } finally {
       setIsPreviewing(false);
     }
+  };
+
+  const handleStageCandidate = (candidate: AlternativeIssuePlanProposal) => {
+    if (externalPlanChanged || isPreviewStale) return;
+    setPreStageSnapshot({
+      items: cloneArticleItems(items),
+      stagedInfo: {
+        candidateId: candidate.candidateId,
+        candidateLabel: candidate.label,
+        strategy: candidate.strategy,
+        deferredCount: candidate.deferredArticleIds.length,
+      },
+    });
+    setItems(cloneArticleItems(candidate.plan.articles));
+    setSaveMessage(null);
+    setSaveError(null);
+  };
+
+  const handleUndoStage = () => {
+    if (!preStageSnapshot) return;
+    setItems(cloneArticleItems(preStageSnapshot.items));
+    setPreStageSnapshot(null);
+    setSaveMessage(null);
+    setSaveError(null);
   };
 
   const pendingTransitionSummary = computePendingTransitionPreview(
@@ -498,6 +581,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       };
       syncSavedPlanState(savedPlan, res.warnings);
       setOptimizationPreview(null);
+      setPreviewInputFingerprint(null);
+      setPreStageSnapshot(null);
       closeTransitionDialog();
       setSaveMessage(
         `İncelemeli bölüm geçişi kaydedildi (v${savedPlan.version}${res.transitionRecord ? ` · kayıt: ${res.transitionRecord.transitionId}` : ''}).`
@@ -522,6 +607,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
     setSaveError(null);
     setPreviewError(null);
     setOptimizationPreview(null);
+    setPreviewInputFingerprint(null);
+    setPreStageSnapshot(null);
     closeTransitionDialog();
   };
 
@@ -594,14 +681,53 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         onReloadCurrentPlan={reloadCurrentPlan}
       />
 
+      {preStageSnapshot && (
+        <div
+          role="status"
+          className="p-3.5 bg-[#FFFBEB] border border-[#D97706] rounded-md text-xs text-[#7C2D12] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold">
+              Aday plan taslağa aktarıldı (henüz kaydedilmedi): {preStageSnapshot.stagedInfo.candidateLabel} (
+              <code className="font-mono text-[11px]">{preStageSnapshot.stagedInfo.strategy}</code>)
+            </div>
+            <div>
+              Tüm sayfa tahminleri <code className="font-mono text-[11px]">heuristic-unmeasured</code> sınıfındadır;{' '}
+              <code className="font-mono text-[11px]">nativeLayoutVerified: false</code> ·{' '}
+              <code className="font-mono text-[11px]">humanApprovalRequired: true</code>. Kalıcı olarak kaydetmek için{' '}
+              <strong>Doğrula ve Kaydet</strong> düğmesini kullanın.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isBusy || isSaving}
+            onClick={handleUndoStage}
+            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#7C2D12] border border-[#D97706] bg-white hover:bg-[#FEF3C7] rounded-md whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Önizleme Aktarımını Geri Al</span>
+          </button>
+        </div>
+      )}
+
       {/* Dry-Run Whole-Issue & Budget Optimization Preview Panel */}
       <OptimizationPreviewPanel
-        previewError={previewError}
         optimizationPreview={optimizationPreview}
+        previewError={previewError}
+        draftItems={items}
         articleById={articleById}
+        isBusy={isBusy}
+        isSaving={isSaving}
+        externalPlanChanged={externalPlanChanged}
+        isPreviewStale={isPreviewStale}
+        stagedInfo={preStageSnapshot?.stagedInfo ?? null}
+        canUndoStage={Boolean(preStageSnapshot)}
+        onStageCandidate={handleStageCandidate}
+        onUndoStage={handleUndoStage}
         onClose={() => {
           setOptimizationPreview(null);
           setPreviewError(null);
+          setPreviewInputFingerprint(null);
         }}
       />
 

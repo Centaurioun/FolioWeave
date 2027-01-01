@@ -117,6 +117,9 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
         : executionProjection(executionAuthorityRoot, await resolveExecutionDescriptor(ctx, value));
     },
     openAuthority: () => {
+      if (ctx.restoreQuarantine) {
+        throw new Error('EXECUTION_AUTHORITY_NOT_INITIALIZED');
+      }
       const receipts = approvalHmacKey
         ? createCoordinatedRecoveryReceipts({
             directory: path.join(executionAuthorityRoot, 'recovery-receipts'),

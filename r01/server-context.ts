@@ -269,6 +269,7 @@ export interface ServerRouteContext {
   approvalHmacKey: string | undefined;
   writerFenceToken: import("../src/server/writer-authority.ts").WriterFenceToken | undefined;
   readOnly: boolean;
+  restoreQuarantine: boolean;
   agentProposalsEnabled: boolean;
   discoveryEndpointOrigin: string;
   options: ServerRouteOptions;

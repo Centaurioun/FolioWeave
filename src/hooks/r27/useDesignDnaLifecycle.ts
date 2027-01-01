@@ -12,6 +12,7 @@ import {
   type NormalizedProjectStore,
 } from '../../lib/workspace-store.ts';
 import type { StatusBannerState } from './workbenchMetadata.ts';
+import { runDesignDnaEraMutation } from '../designDnaEraActions.ts';
 import type {
   WorkspaceSessionController,
   WorkspaceSessionToken,
@@ -590,6 +591,25 @@ export function useDesignDnaLifecycle(options: UseDesignDnaLifecycleOptions) {
     viewedState: state.viewedDesignDnaState,
   });
 
+  const handleSelectDesignEra = async (payload: {
+    eraId: string;
+    expectedStateVersion: number;
+  }): Promise<void> => {
+    await runDesignDnaEraMutation({
+      selectedProjectId,
+      beginOperation: () => sessionController.beginOperation({ trackBusy: true }),
+      selectedDesignEraIdRef: state.selectedDesignEraIdRef,
+      setSelectedDesignEraId: state.setActiveEraSelection,
+      setViewedDesignDnaState: state.setViewedDesignDnaState,
+      setStatusBanner,
+      setDesignEraError: state.setDesignEraError,
+      setDesignDnaActionError: state.setDesignDnaActionError,
+      refreshWorkspace: refreshOverview,
+      runRequest: (projectId) => apiClient.setActiveDesignEra(projectId, payload),
+      formatSuccessMessage: (res) =>
+        `Aktif tasarım dönemi "${res.designDna.activeEraId}" olarak güncellendi (${res.designDna.rules.length} kural · ${res.designDna.archetypes.length} arketip).`,
+    });
+  };
   return {
     resetDesignDnaState: state.resetDesignDnaState,
     selectedDesignEraId: resolvedDesignDna.effectiveEraId,
@@ -604,6 +624,7 @@ export function useDesignDnaLifecycle(options: UseDesignDnaLifecycleOptions) {
     clearDesignDnaActionError: () => state.setDesignDnaActionError(null),
     handleExtractDesignDna: (opts?: { eraId?: string; eraLabel?: string }) =>
       runExtractDesignDnaAction(mutationCtx, opts),
+    handleSelectDesignEra,
     handleReviewDesignDnaRule: (ruleId: string, payload: DesignDnaReviewPayload) =>
       runDesignDnaReviewAction(
         mutationCtx,

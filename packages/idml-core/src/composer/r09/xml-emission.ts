@@ -3,6 +3,7 @@ import {
   assertXmlSafeNoEntities,
   createSafeXmlParser,
 } from '../../xml-security-gate.ts';
+import { decodeXmlEntities } from '../../xml-entities.ts';
 import type { ComposeIdmlParagraph } from '../index.ts';
 import {
   buildNativeFrameGeometry,
@@ -47,14 +48,6 @@ const orderedBuilder = new XMLBuilder({
   suppressEmptyNode: true,
 });
 
-const NAMED_XML_ENTITIES: Record<string, string> = {
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  amp: '&',
-};
-
 const NON_ELEMENT_NODE_KEYS = new Set([':@', '#text', '__cdata', '__comment']);
 
 interface PendingExtractedParagraph {
@@ -87,22 +80,7 @@ export function escapeXml(value: string): string {
 }
 
 export function unescapeXmlEntities(value: string): string {
-  return value.replace(
-    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
-    (match, entity: string) => {
-      const named = NAMED_XML_ENTITIES[entity];
-      if (named !== undefined) return named;
-      if (entity.startsWith('#x')) {
-        const cp = Number.parseInt(entity.slice(2), 16);
-        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
-      }
-      if (entity.startsWith('#')) {
-        const cp = Number.parseInt(entity.slice(1), 10);
-        return Number.isFinite(cp) ? String.fromCodePoint(cp) : match;
-      }
-      return match;
-    },
-  );
+  return decodeXmlEntities(value);
 }
 
 export function getOrderedTagName(node: OrderedXmlNode): string | null {

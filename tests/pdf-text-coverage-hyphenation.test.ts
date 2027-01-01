@@ -79,7 +79,7 @@ test('label removal does not flatten unrelated hyphenated body or box text', () 
 
 test('a supplemental match may not cross a wrap already claimed by a body paragraph', () => {
   assert.throws(() => verifyOrderedPdfTextCoverage({
-    pagesText: ['Ya-\nyın'], expectedTextParagraphs: ['-'], rejectUnexpectedText: false,
+    pagesText: ['Ya-\nyın'], expectedTextParagraphs: ['Ya-'], rejectUnexpectedText: false,
   }, [['Yayın']]), /supplemental Word text stream/);
 });
 

@@ -11,7 +11,7 @@ test('reports completed structural jobs accessibly and keeps native proof unavai
 
   const progress = page.getByRole('region', { name: 'İş ilerlemesi ve kurtarma' }).last();
   await expect(progress).toBeVisible();
-  await expect(progress.getByRole('status')).toContainText('Tamamlandı');
+  await expect(progress.getByRole('status')).toHaveText(/^İş durumu: (?:Tamamlandı|Yapısal doğrulandı \(Yerel InDesign doğrulanmadı\))\.$/);
   await expect(progress).toContainText('Native InDesign doğrulanmış provası mevcut değil');
   await expect(progress).not.toContainText('native-app-verified');
 });

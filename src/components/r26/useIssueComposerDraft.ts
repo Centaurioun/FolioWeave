@@ -41,6 +41,7 @@ import {
 import {
   applyArticleStoryUpdate,
   applyRoleStyleUpdate,
+  createSharedEmphasisAction,
   getInitialSelectedArticleIds,
   incrementExpandedArticleLimit,
   needsArticleMappingReseed,
@@ -770,7 +771,21 @@ function useComposerDraftOrchestration(
     activeEditableStoryIds: indexes.activeEditableStoryIds,
     ...cache,
   });
-  return { selectedArticles, current, inspection, readiness };
+  const emphasisAction = useMemo(() => createSharedEmphasisAction({
+    currentArticleId: current.currentArticle?.articleId,
+    articles: indexes.plannedNonSampleArticles,
+    selectedArticleIds: core.selectedArticleIds,
+    contractFor: (article) => cache.compiledReportsByKey[compiledCacheKey(params.projectId, article)]?.contract ?? null,
+    articleMappings: core.articleMappings,
+    characterStyles: indexes.characterStyles,
+    palette: core.issueEmphasisPalette,
+    setPalette: core.setIssueEmphasisPalette,
+  }), [
+    current.currentArticle, indexes.plannedNonSampleArticles, core.selectedArticleIds,
+    cache.compiledReportsByKey, params.projectId, core.articleMappings, indexes.characterStyles,
+    core.issueEmphasisPalette, core.setIssueEmphasisPalette,
+  ]);
+  return { selectedArticles, current, inspection, readiness, emphasisAction };
 }
 
 function buildComposerDraftReturn(parts: {
@@ -826,6 +841,7 @@ function buildComposerDraftReturn(parts: {
     ...current,
     ...inspection,
     issueEmphasisRequirements: readiness.issueEmphasisRequirements,
+    emphasisAction: orchestration.emphasisAction,
     articleReadiness: readiness.articleReadiness,
     totalSelectedBlocks: readiness.totalSelectedBlocks,
     readyArticleCount: readiness.readyArticleCount,

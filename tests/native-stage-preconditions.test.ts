@@ -49,7 +49,7 @@ async function boundTemplate(t: test.TestContext) {
     const { runRef } = await saveRecipe(root, repo, Recipe.parse({
       requestKey: randomUUID(), layout, policy, nativeWordStructures: true, overrides: { styles },
       source: { kind: 'existing', projectId, planId: plan.planId, expectedVersion: bound.version },
-    }));
+    }), { mode: 'explicit-unfenced', reason: 'unit-test' });
     return { projectId, runRef };
   }
   return { root, repo, start, draft };
@@ -93,9 +93,9 @@ test('a pending or interrupted proposal invalidates a previously inspected stage
   const action = { ...draft, issueNumber: '2' };
   const { requestId } = await enqueueProposal(root, {
     version: 1, created: Date.now(), requestKey: randomUUID(), before: proposalBaseline(repo, action), action,
-  });
+  }, { mode: 'explicit-unfenced', reason: 'unit-test' });
   for (const reason of ['await-editor', 'reconcile-request']) {
-    if (reason === 'reconcile-request') await claimProposal(root, requestId, 'editor', 'approve');
+    if (reason === 'reconcile-request') await claimProposal(root, requestId, 'editor', 'approve', { mode: 'explicit-unfenced', reason: 'unit-test' });
     assert.equal((await nextRunStep(root, repo, selection, env)).view.reason, reason);
     const inspection = await inspectNativeStages(root, repo, selection);
     assert.equal(inspection.reason, reason);

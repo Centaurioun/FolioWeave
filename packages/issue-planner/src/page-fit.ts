@@ -277,6 +277,9 @@ export interface FrameAwarePageFitInput {
   readonly policy: OverflowExpansionPolicy;
   readonly existingLinks?: readonly ExistingFrameThreadLink[];
   readonly existingTotalPageCount?: number;
+  readonly reservedFrameIds?: ReadonlySet<string> | readonly string[];
+  readonly reservedPageIds?: ReadonlySet<string> | readonly string[];
+  readonly reservedSpreadIds?: ReadonlySet<string> | readonly string[];
   readonly archetype?: LayoutArchetype;
   readonly designDnaRecommendation?: DesignDnaRecommendation;
   readonly claimedEvidenceClassification?: string;
@@ -318,6 +321,9 @@ export function estimateFrameAwarePageFit(input: FrameAwarePageFitInput): FrameA
     policy: input.policy,
     existingLinks: input.existingLinks,
     existingTotalPageCount: input.existingTotalPageCount,
+    reservedFrameIds: input.reservedFrameIds,
+    reservedPageIds: input.reservedPageIds,
+    reservedSpreadIds: input.reservedSpreadIds,
   });
 
   return {

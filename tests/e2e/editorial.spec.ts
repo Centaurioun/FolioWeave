@@ -68,7 +68,7 @@ async function getLocalApiHeaders(page: Page): Promise<Record<string, string>> {
   return { 'X-FolioWeave-Local-Token': token };
 }
 
-async function createComposerContext(page: Page, contextId: string) {
+async function createComposerContext(page: Page, contextId: string, primaryIdml?: Buffer) {
   const headers = await getLocalApiHeaders(page);
   const createResponse = await page.request.post('/api/projects', {
     headers,
@@ -83,7 +83,7 @@ async function createComposerContext(page: Page, contextId: string) {
     });
     expect(response.status(), await response.text()).toBe(201);
   };
-  await upload('context-primary.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await upload('context-primary.idml', primaryIdml ?? await buildSyntheticIdmlBuffer('three-active-stories'));
   await upload('context-alternate.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
   await upload('context-article-a.docx', await buildSyntheticDocxBuffer('simple-article'));
   await upload('context-article-b.docx', await buildSyntheticDocxBuffer('simple-article'));
@@ -276,7 +276,9 @@ test('clears saved optional numeric section constraints without losing other sec
   expect((await clearSave).status()).toBe(200);
   const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders });
   const removedPlan = (await removedResponse.json()).plan;
-  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, { headers: apiHeaders });
+  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, {
+    headers: { ...apiHeaders, 'Sec-Fetch-Site': 'same-origin' },
+  });
   const exportedPlan = (await exportResponse.json()).issuePlan;
   expect(removedPlan.version).toBe(persistedVersion + 1);
   expect(removedPlan.sectionConstraints[0]).toEqual({ sectionId, sectionLabel: 'Yeni bölüm', orderIndex: 0, locked: false, startPageParity: 'any' });
@@ -616,8 +618,9 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
   test.setTimeout(60_000);
   const checkA11y = async (contextLabel: string) => {
+    await expect(page.locator('#main-content')).toBeVisible();
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(150);
+    await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
     const results = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
       .analyze();
@@ -643,6 +646,7 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
   await page.getByRole('button', { name: 'Kapat' }).click();
+  await expect(page.getByRole('button', { name: 'Kapat' })).toBeHidden();
 
   for (const section of allSections) {
     await openSection(page, section.pattern);
@@ -657,8 +661,13 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await openSyntheticProject(page);
   for (const section of allSections) {
     await openSection(page, section.pattern);
+    if (section.label === '05 Sayı Planlayıcı') {
+      await expect(page.getByRole('group', { name: 'Sayı Planlayıcı', exact: true }).getByText('05. Sayı Planlayıcı', { exact: true })).toBeVisible();
+    }
     if (section.label === '06 Mizanpaj Çalışma Alanı') {
       await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+      await expect(page.locator('[aria-label="Kaynak PDF provası"]')).toBeVisible();
+      await expect(page.locator('[aria-label="Yaklaşık yapısal IDML önizlemesi"]')).toBeVisible();
     }
     await checkA11y(`populated project :: ${section.label}`);
   }
@@ -1741,6 +1750,74 @@ test('composes a populated multi-article 120+ block issue with article Story see
   expect(axeAudit.violations).toEqual([]);
 });
 
+test('mounted Composer applies shared suggestions only on click and requires renewed confirmation', async ({ page }) => {
+  const idml = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('three-active-stories'));
+  const styles = await idml.file('Resources/Styles.xml')!.async('string');
+  idml.file('Resources/Styles.xml', styles.replace('</RootCharacterStyleGroup>', `
+    <CharacterStyle Self="CharacterStyle/Bold" Name="Başvuru"/>
+    <CharacterStyle Self="CharacterStyle/Italic" Name="İtalik"/>
+  </RootCharacterStyleGroup>`));
+  const context = await createComposerContext(page, 'suggestions', await idml.generateAsync({ type: 'nodebuffer' }));
+  await page.addInitScript((input) => { window.__fwComposerHarnessInput = input; }, { contexts: [context] });
+  await page.goto('/tests/e2e/composer-context-harness.html');
+  const composer = page.getByRole('region', { name: 'Tek kaynak IDML içinde çoklu makale eşlemesi' });
+  const apply = composer.getByRole('button', { name: 'Önerileri ortak palete uygula' });
+  const bold = composer.locator('#issue-emphasis-direct-bold');
+  const italic = composer.locator('#issue-emphasis-direct-italic');
+  const current = composer.locator('#composer-current-article');
+  const [first, second] = context.articles;
+  await expect(apply).toBeEnabled();
+  await expect(bold).toHaveValue('');
+  await expect(italic).toHaveValue('');
+
+  await italic.selectOption('CharacterStyle/Vurgu_Italik');
+  await bold.selectOption('CharacterStyle/Konusmaci_Kalin');
+  await expect(apply).toBeDisabled();
+  await current.selectOption(first.articleId);
+  await composer.getByLabel('Bu makale için geçersiz kıl').first().check();
+  const override = composer.locator(`#override-direct-${first.articleId}-bold`);
+  await override.selectOption('CharacterStyle/Vurgu_Italik');
+  for (const article of [first, second]) {
+    await current.selectOption(article.articleId);
+    for (const select of await composer.locator(`select[id^="style-${article.articleId}-"]`).all()) {
+      await select.selectOption('ParagraphStyle/Govde_Metin');
+    }
+  }
+  const confirm = composer.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ });
+  const compose = composer.getByRole('button', { name: 'Tek sayı çıktısı oluştur' });
+  await confirm.check();
+  await expect(compose).toBeEnabled();
+  const digest = composer.getByText('Onaylanan teklif SHA-256:').locator('code');
+  const original = await digest.innerText();
+
+  // Clearing a required mapping revokes the signed proposal. A suggestion cannot restore that consent.
+  await bold.selectOption('');
+  await expect(page.getByTestId('harness-confirmed')).toHaveText('false');
+  await expect(compose).toBeDisabled();
+  await expect(digest).toHaveCount(0);
+  await expect(composer.getByText('Kalın (bold) → CharacterStyle/Bold (tam stil kimliği son eki)')).toBeVisible();
+  await expect(bold).toHaveValue('');
+  await apply.click();
+  await expect(bold).toHaveValue('CharacterStyle/Bold');
+  await expect(italic).toHaveValue('CharacterStyle/Vurgu_Italik');
+  await expect(composer.getByText(/Ortak palete 1 eşleme eklendi/)).toBeVisible();
+  await expect(apply).toBeDisabled();
+  await expect(confirm).not.toBeChecked();
+  await expect(compose).toBeDisabled();
+  await current.selectOption(first.articleId);
+  await expect(override).toHaveValue('CharacterStyle/Vurgu_Italik');
+  await confirm.check();
+  await expect(compose).toBeEnabled();
+  await expect(digest).toHaveText(/^[a-f0-9]{64}$/);
+  await expect(digest).not.toHaveText(original);
+  await page.evaluate(() => window.__fwComposerHarness!.transition('suggestions', 'B'));
+  await expect(bold).toHaveValue('');
+  await expect(italic).toHaveValue('');
+  await expect(override).toHaveCount(0);
+  await expect(compose).toBeDisabled();
+  expect(await page.evaluate(() => window.__fwComposerHarness!.getEvents().some((event) => event.kind === 'compose'))).toBe(false);
+});
+
 test('mounted Composer isolates mapping state across plan, project, source, and delayed-signing transitions', async ({ page }) => {
   await page.goto('/');
   const contexts = [
@@ -2020,7 +2097,6 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
-
 test('shows source fingerprints only after opening source file details', async ({ page }) => {
   await openSyntheticProject(page);
   const details = page.getByText(/Kaynak dosya ayrıntıları/);
@@ -2030,4 +2106,130 @@ test('shows source fingerprints only after opening source file details', async (
   await details.focus();
   await page.keyboard.press('Enter');
   await expect(fingerprintColumn).toBeVisible();
+});
+
+test('OptimizationPreviewPanel compares candidates side by side, preserves unlocked IDML bindings on stage, supports single-step undo, and persists via explicit versioned save', async ({ page }) => {
+  const projectName = `[Planner Candidate Diff E2E] ${Date.now()}`;
+  await createSectionConstraintProject(page, projectName);
+
+  // Upload an IDML file with an active story and a second DOCX article
+  await openSection(page, /Kontrol Merkezi/);
+  const idmlChooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const idmlChooser = await idmlChooserPromise;
+  await idmlChooser.setFiles({
+    name: 'candidate-diff-layout.idml',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticIdmlBuffer('threaded-story'),
+  });
+  await expect(page.getByRole('status')).toContainText('candidate-diff-layout.idml');
+
+  const docxChooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Gerçek Dosya Yükle (.idml, .docx, .pdf)').click();
+  const docxChooser = await docxChooserPromise;
+  await docxChooser.setFiles({
+    name: 'candidate-diff-second.docx',
+    mimeType: 'application/octet-stream',
+    buffer: await buildSyntheticDocxBuffer('simple-article'),
+  });
+  await expect(page.getByRole('status')).toContainText('candidate-diff-second.docx');
+
+  await openSection(page, /Sayı Planlayıcı/);
+
+  // Add both articles to the draft plan
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+  await page.getByRole('button', { name: 'Plana Ekle' }).first().click();
+
+  // Bind unlocked article 1 to an active IDML story and make an unsaved manual draft edit (issue title)
+  const storySelect1 = page.getByLabel('Hedef IDML öykü bağlantısı sıra 1');
+  const activeOptionValue = await storySelect1
+    .locator('option')
+    .evaluateAll((opts) => {
+      const match = opts.find((opt) => (opt.textContent ?? '').includes('Aktif · Güvenli'));
+      return match ? (match as HTMLOptionElement).value : '';
+    });
+  expect(activeOptionValue).toBeTruthy();
+  await storySelect1.selectOption(activeOptionValue);
+  await expect(storySelect1).toHaveValue(activeOptionValue);
+
+  const issueTitleInput = page.locator('input[type="text"]').first();
+  await issueTitleInput.fill('Özel Editör Taslağı');
+
+  // Track PATCH calls to assert staging never auto-saves
+  let patchCalls = 0;
+  page.on('request', (req) => {
+    if (req.url().includes('/api/issue-plans/') && req.method() === 'PATCH') {
+      patchCalls += 1;
+    }
+  });
+
+  // Trigger dry-run preview
+  const previewResponse = page.waitForResponse(
+    (res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  expect((await previewResponse).status()).toBe(200);
+
+  const previewRegion = page.locator('[aria-labelledby="optimization-preview-heading"]');
+  await expect(previewRegion).toBeVisible();
+  await expect(previewRegion).toContainText('readOnlyPreview: true');
+  await expect(previewRegion).toContainText('heuristic-unmeasured');
+  await expect(previewRegion).toContainText('nativeLayoutVerified: false');
+  await expect(previewRegion).toContainText('humanApprovalRequired: true');
+
+  // Verify candidate cards, section summary table, and side-by-side diff table
+  await expect(previewRegion.getByTestId('candidate-card-primary-balanced')).toBeVisible();
+  const compactCard = previewRegion.getByTestId('candidate-card-compact-minimum-pages');
+  await expect(compactCard).toBeVisible();
+  await compactCard.click();
+  await expect(compactCard).toHaveAttribute('aria-pressed', 'true');
+
+  const sectionSummaryTable = previewRegion.getByRole('table', { name: 'Seçili aday bölüm özeti' });
+  await expect(sectionSummaryTable).toBeVisible();
+  const diffTable = previewRegion.getByRole('table', { name: 'Taslak ve aday karşılaştırma tablosu' });
+  await expect(diffTable).toBeVisible();
+  await expect(diffTable).toContainText('IDML bağ korundu');
+
+  // Stage compact-minimum-pages into local draft (must NOT call PATCH)
+  await previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' }).click();
+  expect(patchCalls).toBe(0);
+
+  // Verify staged banner disclosures and unlocked IDML story binding preservation
+  await expect(page.getByRole('status').filter({ hasText: 'Aday plan taslağa aktarıldı (henüz kaydedilmedi)' })).toBeVisible();
+  await expect(page.getByLabel('Hedef IDML öykü bağlantısı sıra 1')).toHaveValue(activeOptionValue);
+
+  // Undo only the staging step and verify prior unsaved edits (title + story binding) remain intact
+  await page.getByRole('button', { name: 'Önizleme Aktarımını Geri Al' }).first().click();
+  await expect(page.getByRole('status').filter({ hasText: 'Aday plan taslağa aktarıldı (henüz kaydedilmedi)' })).toHaveCount(0);
+  await expect(issueTitleInput).toHaveValue('Özel Editör Taslağı');
+  await expect(page.getByLabel('Hedef IDML öykü bağlantısı sıra 1')).toHaveValue(activeOptionValue);
+
+  // Verify draft divergence blocks staging until preview is re-run
+  const budgetInput = page.locator('input[type="number"]').first();
+  await budgetInput.fill('32');
+  await expect(previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' })).toBeDisabled();
+  await expect(previewRegion).toContainText('Taslak önizleme alındıktan sonra değişti');
+
+  // Re-run preview, re-stage compact-minimum-pages, and explicitly save with optimistic version check
+  const previewAgain = page.waitForResponse(
+    (res) => res.url().includes('/issue-plans/optimize-preview') && res.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Bütçe ve Yerleşim Önizle' }).click();
+  expect((await previewAgain).status()).toBe(200);
+  await previewRegion.getByTestId('candidate-card-compact-minimum-pages').click();
+  await previewRegion.getByRole('button', { name: 'Seçili Adayı Taslağa Aktar' }).click();
+  expect(patchCalls).toBe(0);
+
+  const saveResponse = page.waitForResponse(
+    (res) => res.url().includes('/api/issue-plans/') && res.request().method() === 'PATCH'
+  );
+  await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
+  const savedRes = await saveResponse;
+  expect(savedRes.status()).toBe(200);
+  const savedBody = await savedRes.json();
+  expect(savedBody.plan.version).toBe(2);
+  expect(savedBody.plan.issueTitle).toBe('Özel Editör Taslağı');
+  expect(savedBody.plan.articles[0].targetIssueFileId).toBe(activeOptionValue.split('::')[0]);
+  expect(savedBody.plan.articles[0].targetStoryId).toBe(activeOptionValue.split('::')[1]);
+  await expect(page.getByRole('status').filter({ hasText: 'v2 olarak kaydedildi' })).toBeVisible();
 });
