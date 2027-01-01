@@ -1,3 +1,4 @@
+import {validPrintSignature} from '../print-images.ts';
 import { createHash } from 'node:crypto';
 import type { z } from 'zod';
 import type { IdmlInspectionReport, UploadedFileRecord, VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
@@ -53,7 +54,7 @@ export function hasSupportedImageSignature(mimeType: string | undefined, bytes: 
   if (mimeType === 'image/jpeg') {
     return isJpegSignature(bytes);
   }
-  return false;
+  return validPrintSignature(mimeType,bytes);
 }
 
 export function sha256Hex(bytes: Buffer): string {

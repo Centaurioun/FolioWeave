@@ -23,6 +23,7 @@ import type {
 import { ApprovalClaimJournal } from '../../approval-claim-journal.ts';
 import { LocalApprovalStore } from '../../approval-store.ts';
 import { LocalArtifactStore } from '../../artifact-store.ts';
+import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { openExecutionAuthority } from '../../execution-authority-store.ts';
 import {
   ExecutionCoordinator,
@@ -506,6 +507,25 @@ async function resolveVerifiedStageRunner(
     return { runner: options.runner, hostIdentity };
   }
   return resolveLiveAutoLocalRunner(options);
+}
+
+export async function resolveStageRunner(ctx: {
+  readonly continuing?: boolean;
+  readonly root: string;
+  readonly options: Pick<NativeStageRunnerResolutionOptions, 'allowLaunch' | 'runner' | 'env'>;
+}): Promise<{ runner: AppleEventScriptRunner; hostIdentity: string }> {
+  if (ctx.options.runner) {
+    return { runner: ctx.options.runner, hostIdentity: 'synthetic-runner' };
+  }
+  const authorityPresent = inspectAuthorityStorage(path.join(ctx.root, 'execution-authority-v1')) === 'present';
+  const approvalKey = await loadNativeApprovalKey({ dataRoot: ctx.root });
+  if (!authorityPresent || !approvalKey) {
+    throw new IssueError('NATIVE_HOST_UNAVAILABLE');
+  }
+  return resolveLiveAutoLocalRunner({
+    ...ctx.options,
+    continuing: ctx.continuing,
+  });
 }
 
 async function dispatchStageUnderHostLock(params: {

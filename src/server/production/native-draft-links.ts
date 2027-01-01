@@ -1,3 +1,4 @@
+import {plannedExtension} from '../print-images.ts';
 import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { VersionedIssuePlan } from '../../../packages/contracts/src/index.ts';
@@ -25,7 +26,7 @@ function fixedLink(ctx: DraftSource, row: Asset) {
 
 function plannedLink(ctx: DraftSource, row: Asset) {
   const file = plannedImageSource(ctx.repo, ctx.plan.projectId, row.fileId, row.sourceSha256);
-  const suffix = file.mimeType === 'image/png' ? '.png' : '.jpg';
+  const suffix = '.' + plannedExtension(file.mimeType);
   return { name: 'Links/fw-' + file.sha256 + suffix, sha256: file.sha256, sizeBytes: file.sizeBytes };
 }
 

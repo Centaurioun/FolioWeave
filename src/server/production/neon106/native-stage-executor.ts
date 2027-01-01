@@ -35,6 +35,7 @@ import { reservedContentsStoryId } from '../native-contents-target.ts';
 import { runNativeContentsStage, verifyReopenedContents } from '../native-contents.ts';
 import { mergeRevisionArticle } from '../revision-native-structures.ts';
 import { nativeRevisionInput } from '../retouched-layout.ts';
+export { resolveStageRunner } from './native-stage-authority.ts';
 import {
   collectProtectedSourceFiles,
   executeCoordinatedNativeStage,
