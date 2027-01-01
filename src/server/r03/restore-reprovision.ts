@@ -64,7 +64,7 @@ function parseRestoreStateMarker(bytes: Buffer): z.infer<typeof RestoreStateMark
   }
 }
 
-async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
+export async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
   const markerPath = join(dataRoot, APPLICATION_RESTORE_STATE);
   let bytes: Buffer;
   try {

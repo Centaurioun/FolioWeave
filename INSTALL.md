@@ -10,14 +10,16 @@ This guide is designed for both **human magazine editors** and **AI coding assis
 
 When asked to install FolioWeave on a Mac, execute these steps in order without inventing manual pairing secrets or skipping diagnostics:
 
-1. **Inspect prerequisites before changing user files**:
+1. **Verify the toolchain first.** Install Node 22.23.3 or a later Node 22 release, Bun 1.4.0 and Poppler using the prerequisites below. Make sure `node`, `npm` and `bun` are on PATH. Stop any writer for this workspace before running setup or repair.
    ```bash
    git clone https://github.com/Centaurioun/FolioWeave.git
    cd FolioWeave
+   node --version
+   bun --version
    bun install --frozen-lockfile
-   bun run folioweave-setup -- doctor --json
+   bun run folioweave-setup -- doctor --client claude-code,codex --json
    ```
-2. **Check the JSON `doctor` output**:
+2. **Read the JSON even when the command exits with status 1.** On a new checkout the build, workspace and requested client registrations can be missing. Resolve prerequisite errors first. If an existing config or manifest is invalid, inspect it locally before continuing. Keep diagnostics local because they include machine paths.
    - `node.ok`: Requires Node `>=22.23.3 <23` (matching `.node-version`). If missing on macOS:
      ```bash
      brew install node@22
@@ -33,25 +35,28 @@ When asked to install FolioWeave on a Mac, execute these steps in order without 
      brew install poppler
      ```
    - `indesign`: Discovers **all** installed Adobe InDesign versions under `/Applications/Adobe InDesign*` and `~/Applications/Adobe InDesign*` (`2026`, `2027`, etc.) without hardcoding a single year, selecting the newest eligible (`>= 18.5.0`) version by default.
-3. **Run automated onboarding (`auto` local mode, zero PIN/pairing friction)**:
+3. **Choose the clients you use.** The example registers Claude Code and Codex. Use `--client claude-desktop` for Desktop or `--client all` for all three. The first command previews the changes and reports the current state. A missing workspace still produces a nonzero exit on a preview.
    ```bash
-   # Configure your preferred client(s): claude-desktop, claude-code, codex, detected, or all
+   bun run folioweave-setup -- setup --client claude-code,codex --dry-run --json
    bun run folioweave-setup -- setup \
-     --client all \
+     --client claude-code,codex \
      --mode auto \
      --install-skills \
      --with-sample \
      --json
    ```
-   - Optionally attach a separate editorial inbox folder (MUST NOT be inside `FOLIOWEAVE_DATA_DIR` or the Git checkout):
+   - For incoming manuscripts, use a separate private folder outside the repository and workspace. Avoid `--with-sample` when specifying a real inbox. That flag adds synthetic IDML and DOCX files to an explicitly selected inbox, leaving existing names untouched.
      ```bash
-     bun run folioweave-setup -- setup --client all --mode auto --inbox "$HOME/Documents/Magazine-Inbox" --install-skills --json
+     mkdir -m 700 "$HOME/Documents/Magazine-Inbox"  # for a new inbox only
+     bun run folioweave-setup -- setup --client claude-code,codex --inbox "$HOME/Documents/Magazine-Inbox" --install-skills --json
      ```
-4. **Verify end-to-end readiness**:
+4. **Check registration, then verify each client separately.**
    ```bash
-   bun run folioweave-setup -- doctor --json
+   bun run folioweave-setup -- doctor --client claude-code,codex --json
    npm run --silent fw -- doctor
    ```
+   - In `mcpClients`, check `configured`, `dataDirMatches`, `commandValid`, `inboxValid` and the expected `mode`. The command check compares the exact launch arguments or the generated wrapper contents to the selected Node and built MCP entry. It does not launch either client.
+   - Restart each selected client, open its MCP tool list and request `production_doctor` and `list_project_page`. Verify the workspace and sample in each response. Record each client result independently.
    - Start the local workbench UI when needed:
      ```bash
      npm run start
@@ -59,7 +64,7 @@ When asked to install FolioWeave on a Mac, execute these steps in order without 
      ```
 5. **Proceed to editorial preparation**:
    - Use the installed skills (`folioweave-issue-production`, `folioweave-design-dna`, `folioweave-editorial-qc`) and MCP tools (`production_doctor`, `next_issue_step`).
-   - On the first native Adobe InDesign run on a new Mac, macOS displays a system Automation permission dialog (`osascript` → Adobe InDesign). Prompt the user once to click **Allow**, then continue.
+   - A first native run may require macOS Automation permission. The Mac owner must decide whether to grant it.
 
 ---
 
@@ -83,15 +88,27 @@ If an existing setup needs repair (for example after moving Node 22 or upgrading
 bun run folioweave-setup -- doctor --fix
 ```
 
+### Try an isolated installation
+
+Run the following in a checkout with the prerequisites installed. This builds the runtime and writes the workspace, inbox samples, client settings and skills under a fresh temporary home. Keep using the same `--home` argument for its diagnostics and removal. Normal Claude and Codex sessions continue to use their own settings.
+
+```bash
+TRIAL="$(mktemp -d)"
+bun run folioweave-setup -- setup --home "$TRIAL" --client claude-code,codex --inbox "$TRIAL/Inbox" --with-sample --install-skills --json
+bun run folioweave-setup -- doctor --home "$TRIAL" --client claude-code,codex --inbox "$TRIAL/Inbox" --json
+```
+
+An explicit `--home` ignores inherited workspace and inbox directories. Explicit `--data-dir`, `--inbox` and client config paths still take precedence. Use `--client detected` for clients with an existing config or client directory. A newly created empty home has none.
+
 ### What `folioweave-setup` Does Safely
 - **Non-destructive MCP config merge**: Updates only the `folioweave` entry in:
   - Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json`
   - Claude Code: `~/.claude.json`
   - Codex CLI: `~/.codex/config.toml`
-  Creates a timestamped `.bak.<timestamp>` backup before modifying existing files and never overwrites unrelated MCP servers.
+  Changes create owner-only `.bak.<timestamp>-<id>` backups. Keep them private. Codex settings are validated locally with Bun's TOML parser before changes. If the FolioWeave table cannot be separated from the rest of the document, setup stops. Matching generated registrations are left in place.
 - **Space-in-path Node 22 safety**: When Node 22 lives under a path with spaces (such as `Application Support`), `folioweave-setup` generates a `0700` POSIX launcher (`$FOLIOWEAVE_DATA_DIR/bin/folioweave-mcp`) or `/bin/sh` positional `exec` launch spec so Claude and Codex start reliably.
 - **Private local workspace (`0700`)**: Initializes `$FOLIOWEAVE_DATA_DIR` (default `~/.local/share/folioweave`) with owner-only permissions (`0700`), `auto` mode execution authority, and an optional synthetic sample project (`--with-sample`).
-- **Auto local mode by default**: Single-user Mac execution runs with `FOLIOWEAVE_LOCAL_MODE=auto` (zero PINs, zero manual browser pairing). Final publication sign-off (`publicationApproved`, `printReady`) remains strictly human-controlled. Pass `--mode manual` or `--mode read-only` if you explicitly want gated approvals or read-only MCP access.
+- **Auto local mode by default**: Single-user Mac execution runs with `FOLIOWEAVE_LOCAL_MODE=auto` (zero PINs, zero manual browser pairing). Final publication sign-off (`publicationApproved`, `printReady`) remains strictly human-controlled. Pass `--mode manual` or `--mode read-only` for gated approvals or read-only MCP access. A repeat setup without `--mode` preserves each registered client's mode. Repair preserves individual modes and previously assigned inboxes for the same workspace. To change modes deliberately, run `setup --client <client> --mode <mode>`.
 
 ---
 
@@ -101,19 +118,25 @@ See [docs/workflows/clean-mac-onboarding.md](docs/workflows/clean-mac-onboarding
 - **Backup before upgrading**:
   ```bash
   # Stop the FolioWeave server first, then back up your workspace:
-  npm run --silent backup:local -- create-application "$FOLIOWEAVE_DATA_DIR" "$HOME/Backups/folioweave-$(date +%Y%m%d)"
+  DATA_DIR="${FOLIOWEAVE_DATA_DIR:-$HOME/.local/share/folioweave}"
+  npm run --silent backup:local -- create-application "$DATA_DIR" "$HOME/Backups/folioweave-$(date +%Y%m%d-%H%M%S)"
   ```
 - **Upgrade FolioWeave**:
   ```bash
   git pull --ff-only origin main
   bun install --frozen-lockfile
+  bun run build
   bun run folioweave-setup -- doctor --fix
+  bun run folioweave-setup -- doctor --client claude-code,codex --json
   ```
 - **Restore to a clean Mac or new directory**:
   ```bash
-  npm run --silent backup:local -- restore-application "/path/to/folioweave-backup" "$HOME/.local/share/folioweave"
+  RESTORED="$HOME/.local/share/folioweave-restored"
+  npm run --silent backup:local -- restore-application "/path/to/folioweave-backup" "$RESTORED"
+  bun run folioweave-setup -- doctor --data-dir "$RESTORED" --json
   ```
-- **Portable Issue Delivery Packages**: Exported issue ZIP packages bundle the composed `.indd`/`.idml`, linked assets (`Links/`), and SHA-256 manifest so they can be reopened offline on another Mac with the same fonts installed.
+  Choose an unused destination. Review its manifest and project counts before explicitly registering clients against it. Stop writers and keep the old workspace intact for rollback.
+- **Portable Issue Delivery Packages** require a separate integrity check against the trusted digest and a native reopen with links and fonts verified on the destination Mac.
 
 ---
 
@@ -133,7 +156,7 @@ bun run folioweave-setup -- uninstall --dry-run
 # Execute removal while preserving ~/.local/share/folioweave:
 bun run folioweave-setup -- uninstall
 ```
-To permanently delete workspace data as well, pass both `--purge-workspace` and `--confirm-delete-workspace` explicitly.
+Use `--client codex` or `--client claude-code` to limit removal. Locally modified skill files, backups and extra files remain in place. To permanently delete workspace data as well, pass both `--purge-workspace` and `--confirm-delete-workspace` explicitly.
 
 ---
 

@@ -4,10 +4,13 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  isTogglePropertyOn,
   matchesTag,
   type OrderedXmlNode,
   type RelationshipMap,
 } from '../ooxml-traversal.ts';
+
+export const TEXT_BOX_REVIEW_FLAG = 'textBox(w:txbxContent)';
 
 export interface ParagraphExtraction {
   text: string;
@@ -100,16 +103,6 @@ export function createEmptyParagraphExtraction(): ParagraphExtraction {
   };
 }
 
-function isEnabledToggleAttr(node: OrderedXmlNode): boolean {
-  const val = getAttr(node, 'val');
-  return val !== '0' && val !== 'false';
-}
-
-function isEnabledUnderlineAttr(node: OrderedXmlNode): boolean {
-  const val = getAttr(node, 'val');
-  return val !== 'none' && val !== '0' && val !== 'false';
-}
-
 function inspectParagraphDefaultRunProperties(
   rPrNode: OrderedXmlNode,
   acc: ParagraphExtraction,
@@ -117,8 +110,8 @@ function inspectParagraphDefaultRunProperties(
   // Paragraph-level default run properties (<w:pPr><w:rPr>) — NOT inline run formatting!
   for (const rPrChild of getChildren(rPrNode)) {
     const rTag = getTagName(rPrChild);
-    if (matchesTag(rTag, 'b') && isEnabledToggleAttr(rPrChild)) acc.hasParagraphDefaultBold = true;
-    if (matchesTag(rTag, 'i') && isEnabledToggleAttr(rPrChild)) acc.hasParagraphDefaultItalic = true;
+    if (matchesTag(rTag, 'b') && isTogglePropertyOn(rPrChild)) acc.hasParagraphDefaultBold = true;
+    if (matchesTag(rTag, 'i') && isTogglePropertyOn(rPrChild)) acc.hasParagraphDefaultItalic = true;
     if (matchesTag(rTag, 'rPrChange')) {
       acc.hasTrackedChanges = true;
       acc.unsupportedFlags.add('pPr:rPrChange');
@@ -170,9 +163,9 @@ function inspectSingleRunProperty(
   flags: RunFormattingFlags,
 ): void {
   const pTag = getTagName(prop);
-  if (matchesTag(pTag, 'b') && isEnabledToggleAttr(prop)) flags.bold = true;
-  if (matchesTag(pTag, 'i') && isEnabledToggleAttr(prop)) flags.italic = true;
-  if (matchesTag(pTag, 'u') && isEnabledUnderlineAttr(prop)) flags.underline = true;
+  if (matchesTag(pTag, 'b') && isTogglePropertyOn(prop)) flags.bold = true;
+  if (matchesTag(pTag, 'i') && isTogglePropertyOn(prop)) flags.italic = true;
+  if (matchesTag(pTag, 'u') && isTogglePropertyOn(prop)) flags.underline = true;
   if (matchesTag(pTag, 'strike') || matchesTag(pTag, 'dstrike')) {
     acc.unsupportedFlags.add('strikethrough');
     return;

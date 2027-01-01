@@ -78,7 +78,7 @@ export function extractDirectText(nodes: OrderedXmlNode[]): string {
 
 export function isTogglePropertyOn(node: OrderedXmlNode): boolean {
   const value = getAttr(node, 'val');
-  return value !== '0' && value !== 'false' && value !== 'none';
+  return value !== '0' && value !== 'false' && value !== 'off' && value !== 'none';
 }
 
 // A tab stop in paragraph properties configures a position, not a text character.
@@ -353,7 +353,16 @@ export interface RawNoteEntry {
   id: string;
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml';
   paragraphs: OrderedXmlNode[];
+  unmappedContent: boolean;
   rels: RelationshipMap;
+}
+
+// Only direct Word paragraphs are represented by the note ledger. In particular
+// a table between two paragraphs must not silently disappear from the note.
+export function hasUnmappedNoteContent(note: OrderedXmlNode): boolean {
+  return getChildren(note).some(child => '#text' in child
+    ? Boolean(String(child['#text']).trim())
+    : getTagName(child) !== 'w:p');
 }
 
 function isSeparatorOrReservedNote(id: string | null, typeAttr: string | null): boolean {
@@ -388,7 +397,7 @@ export function extractRawNotes(
       const typeAttr = getAttr(note, 'type');
       if (isSeparatorOrReservedNote(id, typeAttr)) continue;
       const paragraphs = getChildren(note).filter((item) => isTag(item, 'p'));
-      output.push({ kind, id: id!, partPath, paragraphs, rels });
+      output.push({ kind, id: id!, partPath, paragraphs, unmappedContent: hasUnmappedNoteContent(note), rels });
     }
   }
   return output;
