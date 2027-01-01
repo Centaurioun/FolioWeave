@@ -114,6 +114,7 @@ async function inspectAndEvaluateExportedPdf(
   if (request.expectedTextParagraphs !== undefined) {
     const editorialPages = separateContentsRows(inspected.pagesText, request.reopenedContents);
     const supplementalStreams = [...(request.expectedTextBoxParagraphGroups ?? [])];
+    if (request.expectedEndnoteParagraphs?.length) supplementalStreams.push(request.expectedEndnoteParagraphs);
     if (request.expectedFootnoteParagraphs?.length) supplementalStreams.push(request.expectedFootnoteParagraphs);
     coverageResult = verifyOrderedPdfTextCoverage({
       pagesText: request.inlineFootnoteAnchors?.length
