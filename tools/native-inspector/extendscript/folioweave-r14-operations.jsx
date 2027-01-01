@@ -941,7 +941,24 @@
     return note;
   }
 
+  function verifyWordNoteStart(doc, note, apply) {
+    if (typeof note.startAt === "undefined") return;
+    if (!rt.isSafeInt(note.startAt) || note.startAt < 1 || note.startAt > 999) throw new Error("invalid-note-start");
+    var end = note.kind === "endnote";
+    var options = end ? doc.endnoteOptions : doc.footnoteOptions;
+    var key = end ? "startEndnoteNumberAt" : "startAt";
+    if (apply && options[key] !== note.startAt) {
+      for (var i=0; i<doc.stories.length; i++) {
+        var story = doc.stories.item(i);
+        if ((end ? story.endnotes : story.footnotes).length) throw new Error("conflicting-note-numbering");
+      }
+      options[key] = note.startAt;
+    }
+    if (options[key] !== note.startAt) throw new Error("note-numbering-mismatch");
+  }
+
   function placeAnchoredFootnote(story, index, note) {
+    verifyWordNoteStart(app.documents.item(0),note,true);
     var point = story.insertionPoints.item(index);
     var item = note.kind === "endnote" ? insertWordEndnote(story, index, point) : point.footnotes.add();
     var noteText = nativeMultilineText(note.text);
@@ -1700,6 +1717,7 @@
 
   function appendExpectedFootnote(state, note, prefix, anchor) {
     var end = note.kind === "endnote";
+    verifyWordNoteStart(state.doc,note,false);
     var nativeNote = end ? state.story.endnotes.item(state.ends) : state.story.footnotes.item(state.notes);
     if (end) prefix = "\u0004" + String(state.doc.endnoteOptions.endnoteSeparatorText);
     var text = nativeMultilineText(note.text);

@@ -39,13 +39,14 @@ async function manuscript() {
     '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Kalın</w:t></w:r><w:r><w:t xml:space="preserve"> ve </w:t></w:r>' +
     '<w:r><w:rPr><w:i/></w:rPr><w:t>italik</w:t><w:endnoteReference w:id="2"/></w:r></w:p>' +
     '<w:p><w:r><w:t>Yeni</w:t><w:endnoteReference w:id="3"/><w:t xml:space="preserve">  </w:t></w:r><w:hyperlink r:id="rId3"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>kaynak</w:t></w:r></w:hyperlink></w:p>' +
-    '<w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>x+y</m:t></m:r></m:oMath></w:p>' +
+    '<w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath></w:p>' +
     '<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Başlık</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr><w:p><w:r><w:t>Hücre</w:t></w:r></w:p>' +
     '<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>İç tablo</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
     '<w:p><w:r><w:t>Alt satır</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr>' +
     '<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc><w:p><w:r><w:t>Deniz</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>', dated);
   doc.file('word/footnotes.xml', '<w:footnotes xmlns:w="' + ns + '"><w:footnote w:id="2">' +
     '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r><w:fldSimple w:instr="HYPERLINK &quot;https://example.org/note&quot;"><w:r><w:t>Web</w:t></w:r></w:fldSimple></w:p></w:footnote></w:footnotes>', dated);
+  doc.file('word/settings.xml','<w:settings xmlns:w="'+ns+'"><w:endnotePr><w:numStart w:val="7"/></w:endnotePr></w:settings>', dated);
   doc.file('word/endnotes.xml', '<w:endnotes xmlns:w="' + ns + '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:endnote w:id="2">' +
     '<w:p><w:r><w:endnoteRef/><w:t>Sonnot.</w:t></w:r></w:p>' +
     '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>İkinci paragraf.</w:t></w:r></w:p></w:endnote>' +
