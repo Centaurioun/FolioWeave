@@ -145,6 +145,7 @@ async function handlePreviewRetouchRevision(
   return bounded({
     ...windowOf(view.edits, { offset, expectedSnapshot }, view.digest),
     retainedDifferences: view.preserved.length,
+    revisionDigest: view.digest,
     next: 'paired-editor-revision',
     nativeLayoutVerified: false,
     overset: 'not-measured',
@@ -440,7 +441,7 @@ function registerRevisionPreviewTools(server: McpServer, read: RepoReader): void
       annotations: readHints,
       inputSchema: LAYOUT_WINDOW_SCHEMA,
       description:
-        'Compare approved revision text with an imported manually retouched IDML. Returns positions only. Conflicts block export. Only the paired editor can download a revised copy.',
+        'Compare approved revision text with an imported manually retouched IDML. Returns positions only. Conflicts block export. Use export_retouch_copy when available or download from the editor.',
     },
     async (input) => {
       try {

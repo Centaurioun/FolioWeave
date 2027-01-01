@@ -39,7 +39,7 @@ async function manuscript() {
     '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Kalın</w:t></w:r><w:r><w:t xml:space="preserve"> ve </w:t></w:r>' +
     '<w:r><w:rPr><w:i/></w:rPr><w:t>italik</w:t></w:r></w:p>' +
     '<w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r></w:p>' +
-    '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Hücre</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>', dated);
+    '<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Başlık</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Hücre</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>', dated);
   doc.file('word/footnotes.xml', '<w:footnotes xmlns:w="' + ns + '"><w:footnote w:id="2">' +
     '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r></w:p></w:footnote></w:footnotes>', dated);
   const relationships = [['_rels/.rels', 'officeDocument', 'word/document.xml'], ['word/_rels/document.xml.rels', 'footnotes', 'footnotes.xml']];

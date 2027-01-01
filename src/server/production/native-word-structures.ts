@@ -129,7 +129,8 @@ function isUnmergedCell(cell: SourceCell, column: number) {
 }
 
 function tableWidth({ table }: SourceTable) {
-  if (table.headerRowIndices?.length) return reviewRequired();
+  const headers=table.headerRowIndices ?? [];
+  if (headers.length>=table.rows.length || headers.some((row,index)=>row!==index)) return reviewRequired();
   const columns = table.rows[0]?.cells.length;
   if (!columns || table.rows.some(row => row.cells.length !== columns)) return reviewRequired();
   return columns;
@@ -167,7 +168,8 @@ function projectTable(block: SourceTable, source: ContentLedgerBlock, ctx: Proje
     if (emphasis.length) cellEmphasis.push({ row, column, emphasis });
     return text;
   }));
-  return { kind: 'table', rows, ...(cellEmphasis.length && { cellEmphasis }) };
+  const headerRows=block.table.headerRowIndices?.length;
+  return { kind: 'table', rows, ...(headerRows && {headerRows}), ...(cellEmphasis.length && { cellEmphasis }) };
 }
 
 function assertNoteContent(note: ContentLedgerNote, ctx: Projection) {

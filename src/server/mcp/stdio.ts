@@ -170,7 +170,7 @@ export async function startStdioMcpServer(
   registerProduction(server, read, workflowSettings, submit, env);
   registerComposition(server, read, submit);
   registerImagePlanning(server, read, submit);
-  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit);
+  if (inbox) await registerInbox(server, inbox, preflight.canonicalDataDir, submit, env, read);
 
   registerProductionGuide(server, workflowSettings, allowedTools, env);
   const transport = resolveStdioTransport(options, allowedTools);
