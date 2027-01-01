@@ -8,6 +8,17 @@ export interface DeliveryInventoryEntry {
   readonly sizeBytes: number;
 }
 
+export interface VerifiedFontLicense {
+  readonly licenseId: string;
+  readonly sha256: string;
+  readonly redistributionVerified: true;
+}
+
+export interface DeliveryInventoryOptions {
+  readonly allowVerifiedFonts?: boolean;
+  readonly verifiedFontLicenses?: ReadonlyMap<string, VerifiedFontLicense>;
+}
+
 export type DeliveryInventoryRejectionCode =
   | 'invalid-list'
   | 'list-limit-exceeded'
@@ -46,7 +57,7 @@ export interface DeliveryInventoryClaims {
   readonly scope: 'inventory-metadata-only';
   readonly archiveRead: false;
   readonly archiveWritten: false;
-  readonly fontsBundled: false;
+  readonly fontsBundled: boolean;
   readonly printReady: false;
   readonly relocationVerified: false;
   readonly nativeSuccessVerified: false;
@@ -130,6 +141,11 @@ const CLAIMS: DeliveryInventoryClaims = Object.freeze({
   nativeSuccessVerified: false,
 });
 
+const CLAIMS_WITH_VERIFIED_FONTS: DeliveryInventoryClaims = Object.freeze({
+  ...CLAIMS,
+  fontsBundled: true,
+});
+
 interface ValidatedSide {
   readonly count: number;
   readonly listRejected: boolean;
@@ -137,7 +153,12 @@ interface ValidatedSide {
   readonly collisionKeyByName: Map<string, string>;
   readonly blockedNames: Set<string>;
   readonly blockedCollisionKeys: Set<string>;
+  readonly verifiedFontCount: number;
 }
+
+type NameValidationResult =
+  | { ok: true; collisionKey: string; isVerifiedFont: boolean }
+  | { ok: false; code: 'malformed-name' | 'unsafe-path' | 'font-binary'; detail: string };
 
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1;
@@ -184,94 +205,37 @@ function isWindowsReservedName(basename: string): boolean {
   return WINDOWS_RESERVED_NAMES.has(stem);
 }
 
-function validatePackageRelativeName(
+function hasVerifiedFontLicense(
   name: string,
-):
-  | { ok: true; collisionKey: string }
-  | { ok: false; code: 'malformed-name' | 'unsafe-path' | 'font-binary'; detail: string } {
-  if (name.length === 0 || name.trim().length === 0) {
-    return { ok: false, code: 'malformed-name', detail: 'Entry name must be a non-empty string.' };
-  }
-  if (/[\uD800-\uDFFF]/u.test(name)) {
-    return { ok: false, code: 'malformed-name', detail: 'Entry name contains unpaired UTF-16 surrogates.' };
-  }
-  if (CONTROL_OR_FORMAT_RE.test(name)) {
-    return {
-      ok: false,
-      code: 'malformed-name',
-      detail: 'Entry name contains control or invisible format characters.',
-    };
-  }
-  if (name.includes('\\')) {
-    return {
-      ok: false,
-      code: 'unsafe-path',
-      detail: 'Backslashes and Windows path separators are not permitted.',
-    };
-  }
-  if (name.startsWith('/') || name.endsWith('/') || name.includes('//')) {
-    return {
-      ok: false,
-      code: 'unsafe-path',
-      detail: 'Absolute paths, trailing slashes, and empty segments are not permitted.',
-    };
-  }
-  if (name.includes(':')) {
-    return { ok: false, code: 'unsafe-path', detail: 'Colons and drive-qualified paths are not permitted.' };
-  }
-
-  return validateRelativeLayout(name);
+  sha256: unknown,
+  options: DeliveryInventoryOptions | undefined,
+): boolean {
+  if (options?.allowVerifiedFonts !== true || !options.verifiedFontLicenses) return false;
+  const license = options.verifiedFontLicenses.get(name);
+  if (!license || license.redistributionVerified !== true || !license.licenseId.trim()) return false;
+  return typeof sha256 === 'string' && license.sha256 === sha256;
 }
-function validateRelativeLayout(name: string): ReturnType<typeof validatePackageRelativeName> {
-  const [first, second, ...rest] = name.split('/');
-  let basename: string;
-  if (first !== undefined && second === undefined) {
-    basename = first;
-    if (buildCollisionKey(basename) === 'links') {
-      return {
-        ok: false,
-        code: 'unsafe-path',
-        detail: 'Plain basename collides with reserved Links directory.',
-      };
-    }
-  } else if (first === 'Links' && rest.length === 0) {
-    basename = second!;
-  } else {
-    return {
-      ok: false,
-      code: 'unsafe-path',
-      detail: 'Only plain derivative basenames or single-level Links/<basename> paths are permitted.',
-    };
-  }
 
-  return validateBasename(name, basename);
-}
-function validateBasename(name: string, basename: string): ReturnType<typeof validatePackageRelativeName> {
-  const nfkcBasename = basename.normalize('NFKC');
+function checkBasenamePunctuation(basename: string, nfkcBasename: string): NameValidationResult | null {
   if (/[/:\\]/.test(nfkcBasename)) {
-    return {
-      ok: false,
-      code: 'unsafe-path',
-      detail: 'Basename normalizes to path separator or drive delimiter characters.',
-    };
+    return { ok: false, code: 'unsafe-path', detail: 'Basename normalizes to path separator or drive delimiter characters.' };
   }
   if (CONTROL_OR_FORMAT_RE.test(nfkcBasename)) {
-    return {
-      ok: false,
-      code: 'malformed-name',
-      detail: 'Basename normalizes to control or invisible format characters.',
-    };
+    return { ok: false, code: 'malformed-name', detail: 'Basename normalizes to control or invisible format characters.' };
   }
   if (nfkcBasename.startsWith('.')) {
     return { ok: false, code: 'unsafe-path', detail: 'Dot segments and hidden filenames are not permitted.' };
   }
-  if ([basename, nfkcBasename].some((value) => /^\s|[\s.]$/.test(value))) {
-    return {
-      ok: false,
-      code: 'malformed-name',
-      detail: 'Basename must not have leading/trailing whitespace or a trailing dot.',
-    };
+  if (/^\s|[\s.]$/.test(basename) || /^\s|[\s.]$/.test(nfkcBasename)) {
+    return { ok: false, code: 'malformed-name', detail: 'Basename must not have leading/trailing whitespace or a trailing dot.' };
   }
+  return null;
+}
+
+function checkBasenameCharsAndLength(basename: string): NameValidationResult | null {
+  const nfkcBasename = basename.normalize('NFKC');
+  const punctuationFailure = checkBasenamePunctuation(basename, nfkcBasename);
+  if (punctuationFailure) return punctuationFailure;
   if (WINDOWS_FORBIDDEN_CHARS_RE.test(basename) || WINDOWS_FORBIDDEN_CHARS_RE.test(nfkcBasename)) {
     return { ok: false, code: 'unsafe-path', detail: 'Basename contains forbidden path characters.' };
   }
@@ -281,11 +245,93 @@ function validateBasename(name: string, basename: string): ReturnType<typeof val
   if (TEXT_ENCODER.encode(basename).length > MAX_BASENAME_UTF8_BYTES) {
     return { ok: false, code: 'malformed-name', detail: 'Basename exceeds 255 UTF-8 bytes.' };
   }
-  if (hasFontExtension(basename)) {
-    return { ok: false, code: 'font-binary', detail: 'Font binaries are prohibited in delivery inventories.' };
-  }
+  return null;
+}
 
-  return { ok: true, collisionKey: buildCollisionKey(name) };
+function validateBasename(params: {
+  name: string;
+  basename: string;
+  sha256: unknown;
+  isFontDirectory: boolean;
+  options: DeliveryInventoryOptions | undefined;
+}): NameValidationResult {
+  const { name, basename, sha256, isFontDirectory, options } = params;
+  const charFailure = checkBasenameCharsAndLength(basename);
+  if (charFailure) return charFailure;
+
+  const isFont = hasFontExtension(basename);
+  if (isFontDirectory && !isFont) {
+    return { ok: false, code: 'unsafe-path', detail: 'Only font files are permitted inside Document fonts.' };
+  }
+  if (isFont) {
+    if (!isFontDirectory || !hasVerifiedFontLicense(name, sha256, options)) {
+      return {
+        ok: false,
+        code: 'font-binary',
+        detail: 'Font binaries are prohibited in delivery inventories without verified redistribution rights.',
+      };
+    }
+    return { ok: true, collisionKey: buildCollisionKey(name), isVerifiedFont: true };
+  }
+  return { ok: true, collisionKey: buildCollisionKey(name), isVerifiedFont: false };
+}
+
+function validateRelativeLayout(params: {
+  name: string;
+  sha256: unknown;
+  options: DeliveryInventoryOptions | undefined;
+}): NameValidationResult {
+  const { name, sha256, options } = params;
+  const [first, second, ...rest] = name.split('/');
+  if (first !== undefined && second === undefined) {
+    const key = buildCollisionKey(first);
+    if (key === 'links' || key === 'document fonts') {
+      return { ok: false, code: 'unsafe-path', detail: 'Plain basename collides with reserved package directory.' };
+    }
+    return validateBasename({ name, basename: first, sha256, isFontDirectory: false, options });
+  }
+  if (first === 'Links' && rest.length === 0) {
+    return validateBasename({ name, basename: second!, sha256, isFontDirectory: false, options });
+  }
+  if (first === 'Document fonts' && rest.length === 0 && options?.allowVerifiedFonts === true) {
+    return validateBasename({ name, basename: second!, sha256, isFontDirectory: true, options });
+  }
+  return {
+    ok: false,
+    code: 'unsafe-path',
+    detail: 'Only plain derivative basenames or single-level Links/<basename> paths are permitted.',
+  };
+}
+
+function checkRelativePathSeparators(name: string): NameValidationResult | null {
+  if (name.includes('\\')) {
+    return { ok: false, code: 'unsafe-path', detail: 'Backslashes and Windows path separators are not permitted.' };
+  }
+  if (name.startsWith('/') || name.endsWith('/') || name.includes('//')) {
+    return { ok: false, code: 'unsafe-path', detail: 'Absolute paths, trailing slashes, and empty segments are not permitted.' };
+  }
+  if (name.includes(':')) {
+    return { ok: false, code: 'unsafe-path', detail: 'Colons and drive-qualified paths are not permitted.' };
+  }
+  return null;
+}
+
+function validatePackageRelativeName(params: {
+  name: string;
+  sha256: unknown;
+  options: DeliveryInventoryOptions | undefined;
+}): NameValidationResult {
+  const { name } = params;
+  if (name.length === 0 || name.trim().length === 0) {
+    return { ok: false, code: 'malformed-name', detail: 'Entry name must be a non-empty string.' };
+  }
+  if (/[\uD800-\uDFFF]/u.test(name)) {
+    return { ok: false, code: 'malformed-name', detail: 'Entry name contains unpaired UTF-16 surrogates.' };
+  }
+  if (CONTROL_OR_FORMAT_RE.test(name)) {
+    return { ok: false, code: 'malformed-name', detail: 'Entry name contains control or invisible format characters.' };
+  }
+  return checkRelativePathSeparators(name) ?? validateRelativeLayout(params);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -300,63 +346,68 @@ function getOwnDataProperty(target: object, key: PropertyKey): unknown {
   return descriptor.value;
 }
 
+function makeRejectedEmptySide(
+  side: DeliveryInventorySide,
+  count: number,
+  code: 'invalid-list' | 'list-limit-exceeded',
+  detail: string,
+  rejections: DeliveryInventoryRejection[],
+): ValidatedSide {
+  rejections.push({ side, code, name: null, index: null, detail });
+  return {
+    count,
+    listRejected: true,
+    validByName: new Map(),
+    collisionKeyByName: new Map(),
+    blockedNames: new Set(),
+    blockedCollisionKeys: new Set(),
+    verifiedFontCount: 0,
+  };
+}
+
 function validateSide(
   side: DeliveryInventorySide,
   rawList: readonly DeliveryInventoryEntry[],
   rejections: DeliveryInventoryRejection[],
+  options: DeliveryInventoryOptions | undefined,
 ): ValidatedSide {
-  const validByName = new Map<string, DeliveryInventoryEntry>();
-  const collisionKeyByName = new Map<string, string>();
-  const blockedNames = new Set<string>();
-  const blockedCollisionKeys = new Set<string>();
-
   if (!Array.isArray(rawList)) {
-    rejections.push({
-      side,
-      code: 'invalid-list',
-      name: null,
-      index: null,
-      detail: `${side} inventory must be an array.`,
-    });
-    return {
-      count: 0,
-      listRejected: true,
-      validByName,
-      collisionKeyByName,
-      blockedNames,
-      blockedCollisionKeys,
-    };
+    return makeRejectedEmptySide(side, 0, 'invalid-list', `${side} inventory must be an array.`, rejections);
   }
-
   const count = rawList.length;
   if (count > MAX_DELIVERY_INVENTORY_ENTRIES) {
-    rejections.push({
+    return makeRejectedEmptySide(
       side,
-      code: 'list-limit-exceeded',
-      name: null,
-      index: null,
-      detail: `${side} inventory has ${count} entries, exceeding maximum of ${MAX_DELIVERY_INVENTORY_ENTRIES}.`,
-    });
-    return { count, listRejected: true, validByName, collisionKeyByName, blockedNames, blockedCollisionKeys };
+      count,
+      'list-limit-exceeded',
+      `${side} inventory has ${count} entries, exceeding maximum of ${MAX_DELIVERY_INVENTORY_ENTRIES}.`,
+      rejections,
+    );
   }
-
-  const exactOccurrences = new Map<string, number[]>();
-  const collisionGroups = new Map<string, Array<{ name: string; index: number }>>();
-
-  const state = {
+  const state: InventoryState = {
     side,
     rejections,
-    validByName,
-    collisionKeyByName,
-    blockedNames,
-    blockedCollisionKeys,
-    exactOccurrences,
-    collisionGroups,
+    validByName: new Map(),
+    collisionKeyByName: new Map(),
+    blockedNames: new Set(),
+    blockedCollisionKeys: new Set(),
+    exactOccurrences: new Map(),
+    collisionGroups: new Map(),
+    verifiedFontCount: 0,
+    options,
   };
   for (let index = 0; index < count; index++) inspectEntry(getOwnDataProperty(rawList, index), index, state);
   rejectDuplicates(state);
   rejectCollisions(state);
-  return { count, listRejected: false, validByName, collisionKeyByName, blockedNames, blockedCollisionKeys };
+  return {
+    count,
+    listRejected: false,
+    validByName: state.validByName,
+    collisionKeyByName: state.collisionKeyByName,
+    blockedNames: state.blockedNames,
+    blockedCollisionKeys: state.blockedCollisionKeys,
+    verifiedFontCount: state.verifiedFontCount,
+  };
 }
 
 type InventoryState = Omit<ValidatedSide, 'count' | 'listRejected'> & {
@@ -364,18 +415,33 @@ type InventoryState = Omit<ValidatedSide, 'count' | 'listRejected'> & {
   rejections: DeliveryInventoryRejection[];
   exactOccurrences: Map<string, number[]>;
   collisionGroups: Map<string, { name: string; index: number }[]>;
+  verifiedFontCount: number;
+  options: DeliveryInventoryOptions | undefined;
 };
+
+function validateEntryFields(params: {
+  rawName: unknown;
+  rawSha256: unknown;
+  rawSize: unknown;
+  index: number;
+  side: DeliveryInventorySide;
+  rejections: DeliveryInventoryRejection[];
+}): void {
+  const { rawName, rawSha256, rawSize, index, side, rejections } = params;
+  const reportName = typeof rawName === 'string' ? rawName : null;
+  if (typeof rawSha256 !== 'string' || !CANONICAL_SHA256_RE.test(rawSha256)) {
+    rejections.push({ side, code: 'invalid-sha256', name: reportName, index, detail: 'SHA-256 digest must be 64 lowercase hexadecimal characters.' });
+  }
+  if (!validSize(rawSize)) {
+    rejections.push({ side, code: 'invalid-size', name: reportName, index, detail: 'Byte size must be a non-negative safe integer.' });
+  }
+}
+
 function inspectEntry(rawEntry: unknown, index: number, state: InventoryState) {
-  const { side, rejections, validByName, collisionKeyByName, blockedNames, exactOccurrences, collisionGroups } =
+  const { side, rejections, validByName, collisionKeyByName, blockedNames, exactOccurrences, collisionGroups, options } =
     state;
   if (!isPlainRecord(rawEntry)) {
-    rejections.push({
-      side,
-      code: 'invalid-entry',
-      name: null,
-      index,
-      detail: 'Inventory entry must be a plain object.',
-    });
+    rejections.push({ side, code: 'invalid-entry', name: null, index, detail: 'Inventory entry must be a plain object.' });
     return;
   }
 
@@ -384,27 +450,8 @@ function inspectEntry(rawEntry: unknown, index: number, state: InventoryState) {
   const rawSize = getOwnDataProperty(rawEntry, 'sizeBytes');
 
   const before = rejections.length;
-  const collisionKey = checkName(rawName, index, side, rejections);
-  const reportName = typeof rawName === 'string' ? rawName : null;
-  if (typeof rawSha256 !== 'string' || !CANONICAL_SHA256_RE.test(rawSha256)) {
-    rejections.push({
-      side,
-      code: 'invalid-sha256',
-      name: reportName,
-      index,
-      detail: 'SHA-256 digest must be 64 lowercase hexadecimal characters.',
-    });
-  }
-
-  if (!validSize(rawSize)) {
-    rejections.push({
-      side,
-      code: 'invalid-size',
-      name: reportName,
-      index,
-      detail: 'Byte size must be a non-negative safe integer.',
-    });
-  }
+  const { collisionKey, isVerifiedFont } = checkName({ rawName, rawSha256, index, side, rejections, options });
+  validateEntryFields({ rawName, rawSha256, rawSize, index, side, rejections });
 
   if (typeof rawName !== 'string' || collisionKey === null) return;
   collisionKeyByName.set(rawName, collisionKey);
@@ -414,45 +461,37 @@ function inspectEntry(rawEntry: unknown, index: number, state: InventoryState) {
     blockedNames.add(rawName);
     return;
   }
+  if (isVerifiedFont) state.verifiedFontCount += 1;
   validByName.set(rawName, { name: rawName, sha256: rawSha256 as string, sizeBytes: Number(rawSize) || 0 });
 }
+
 function append<T>(map: Map<string, T[]>, key: string, value: T) {
   const group = map.get(key) ?? [];
   group.push(value);
   map.set(key, group);
 }
-function checkName(
-  rawName: unknown,
-  index: number,
-  side: DeliveryInventorySide,
-  rejections: DeliveryInventoryRejection[],
-) {
-  let collisionKey: string | null = null;
-  if (typeof rawName !== 'string') {
-    rejections.push({
-      side,
-      code: 'malformed-name',
-      name: null,
-      index,
-      detail: 'Entry name must be a string.',
-    });
-  } else {
-    const nameCheck = validatePackageRelativeName(rawName);
-    if (!nameCheck.ok) {
-      rejections.push({
-        side,
-        code: nameCheck.code,
-        name: rawName,
-        index,
-        detail: nameCheck.detail,
-      });
-    } else {
-      collisionKey = nameCheck.collisionKey;
-    }
-  }
 
-  return collisionKey;
+function checkName(params: {
+  rawName: unknown;
+  rawSha256: unknown;
+  index: number;
+  side: DeliveryInventorySide;
+  rejections: DeliveryInventoryRejection[];
+  options: DeliveryInventoryOptions | undefined;
+}): { collisionKey: string | null; isVerifiedFont: boolean } {
+  const { rawName, rawSha256, index, side, rejections, options } = params;
+  if (typeof rawName !== 'string') {
+    rejections.push({ side, code: 'malformed-name', name: null, index, detail: 'Entry name must be a string.' });
+    return { collisionKey: null, isVerifiedFont: false };
+  }
+  const nameCheck = validatePackageRelativeName({ name: rawName, sha256: rawSha256, options });
+  if (!nameCheck.ok) {
+    rejections.push({ side, code: nameCheck.code, name: rawName, index, detail: nameCheck.detail });
+    return { collisionKey: null, isVerifiedFont: false };
+  }
+  return { collisionKey: nameCheck.collisionKey, isVerifiedFont: nameCheck.isVerifiedFont };
 }
+
 function rejectDuplicates({ exactOccurrences, side, rejections, blockedNames, validByName }: InventoryState) {
   for (const [name, indices] of exactOccurrences) {
     if (indices.length > 1) {
@@ -470,6 +509,7 @@ function rejectDuplicates({ exactOccurrences, side, rejections, blockedNames, va
     }
   }
 }
+
 function rejectCollisions({
   collisionGroups,
   blockedCollisionKeys,
@@ -497,6 +537,7 @@ function rejectCollisions({
     }
   }
 }
+
 function detectCrossListCollisions(
   expectedSide: ValidatedSide,
   observedSide: ValidatedSide,
@@ -555,13 +596,27 @@ function sortRejections(rejections: DeliveryInventoryRejection[]): DeliveryInven
   });
 }
 
+function collectUnexpectedObservedEntries(
+  expectedSide: ValidatedSide,
+  observedSide: ValidatedSide,
+  unexpected: DeliveryInventoryEntry[],
+): void {
+  for (const [name, observedEntry] of observedSide.validByName) {
+    if (isBlockedAcrossSides(name, observedSide, expectedSide)) continue;
+    if (!expectedSide.validByName.has(name)) {
+      unexpected.push({ name: observedEntry.name, sha256: observedEntry.sha256, sizeBytes: observedEntry.sizeBytes });
+    }
+  }
+}
+
 export function compareDeliveryInventory(
   expected: readonly DeliveryInventoryEntry[],
   observed: readonly DeliveryInventoryEntry[],
+  options?: DeliveryInventoryOptions,
 ): DeliveryInventoryComparison {
   const rejections: DeliveryInventoryRejection[] = [];
-  const expectedSide = validateSide('expected', expected, rejections);
-  const observedSide = validateSide('observed', observed, rejections);
+  const expectedSide = validateSide('expected', expected, rejections, options);
+  const observedSide = validateSide('observed', observed, rejections, options);
 
   const missing: DeliveryInventoryEntry[] = [];
   const unexpected: DeliveryInventoryEntry[] = [];
@@ -571,18 +626,8 @@ export function compareDeliveryInventory(
 
   if (!expectedSide.listRejected && !observedSide.listRejected) {
     detectCrossListCollisions(expectedSide, observedSide, rejections);
-
     matchedCount = compareEntries(expectedSide, observedSide, { missing, sizeMismatches, digestMismatches });
-    for (const [name, observedEntry] of observedSide.validByName) {
-      if (isBlockedAcrossSides(name, observedSide, expectedSide)) continue;
-      if (!expectedSide.validByName.has(name)) {
-        unexpected.push({
-          name: observedEntry.name,
-          sha256: observedEntry.sha256,
-          sizeBytes: observedEntry.sizeBytes,
-        });
-      }
-    }
+    collectUnexpectedObservedEntries(expectedSide, observedSide, unexpected);
   }
 
   missing.sort((a, b) => compareStrings(a.name, b.name));
@@ -593,6 +638,7 @@ export function compareDeliveryInventory(
 
   const hasDiffs = [missing, unexpected, sizeMismatches, digestMismatches].some((rows) => rows.length > 0);
   const status = rejections.length > 0 ? 'rejected' : hasDiffs ? 'mismatch' : 'matched';
+  const fontsBundled = expectedSide.verifiedFontCount > 0 || observedSide.verifiedFontCount > 0;
 
   return {
     ok: status === 'matched',
@@ -605,7 +651,7 @@ export function compareDeliveryInventory(
     sizeMismatches,
     digestMismatches,
     rejections,
-    claims: CLAIMS,
+    claims: fontsBundled ? CLAIMS_WITH_VERIFIED_FONTS : CLAIMS,
   };
 }
 
@@ -627,11 +673,7 @@ function compareEntries(
     if (isBlockedAcrossSides(name, expectedSide, observedSide)) continue;
     const observedEntry = observedSide.validByName.get(name);
     if (!observedEntry) {
-      missing.push({
-        name: expectedEntry.name,
-        sha256: expectedEntry.sha256,
-        sizeBytes: expectedEntry.sizeBytes,
-      });
+      missing.push({ name: expectedEntry.name, sha256: expectedEntry.sha256, sizeBytes: expectedEntry.sizeBytes });
       continue;
     }
 
@@ -639,11 +681,7 @@ function compareEntries(
     const digestDiffers = expectedEntry.sha256 !== observedEntry.sha256;
 
     if (sizeDiffers) {
-      sizeMismatches.push({
-        name,
-        expectedSizeBytes: expectedEntry.sizeBytes,
-        observedSizeBytes: observedEntry.sizeBytes,
-      });
+      sizeMismatches.push({ name, expectedSizeBytes: expectedEntry.sizeBytes, observedSizeBytes: observedEntry.sizeBytes });
     }
     if (digestDiffers) {
       digestMismatches.push({
