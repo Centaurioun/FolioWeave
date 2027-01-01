@@ -1,3 +1,4 @@
+import { stampNativeStoryAnchors } from '../../../../packages/idml-core/src/composer/native-story-anchors.ts';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -33,6 +34,7 @@ const OpenTargetDocumentReplySchema = z.object({
 export interface TargetDocumentHandle {
   readonly nativeDocumentId: string;
   readonly filePath: string | null;
+  readonly storyAnchors?: ReadonlyMap<string, string>;
 }
 
 function sha256Hex(bytes: Buffer): string {
@@ -44,13 +46,16 @@ async function ensureMaterializedDerivativeIdml(
   runDir: string,
   artifactId: string,
   expectedSha256: string,
-): Promise<string> {
+  storyIds: readonly string[],
+): Promise<{ filePath: string; storyAnchors: ReadonlyMap<string, string> }> {
   const reader = await LocalArtifactStore.openProductionReader(path.join(root, 'artifacts-v1'));
   const bytes = await reader.read(artifactId);
   if (sha256Hex(bytes) !== expectedSha256) {
     throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
   }
-  const destPath = path.join(runDir, `composed-${expectedSha256.slice(0, 12)}.idml`);
+  const anchored = await stampNativeStoryAnchors(bytes, storyIds);
+  const workingSha256 = sha256Hex(anchored.bytes);
+  const destPath = path.join(runDir, `composed-${workingSha256.slice(0, 12)}.idml`);
   try {
     const handle = await open(
       destPath,
@@ -58,7 +63,7 @@ async function ensureMaterializedDerivativeIdml(
       0o400,
     );
     try {
-      await handle.writeFile(bytes);
+      await handle.writeFile(anchored.bytes);
       await handle.sync();
     } finally {
       await handle.close();
@@ -66,15 +71,15 @@ async function ensureMaterializedDerivativeIdml(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     const existingStat = await verifyAndHashRegularFile(destPath);
-    if (existingStat.sha256 !== expectedSha256) {
+    if (existingStat.sha256 !== workingSha256) {
       throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
     }
   }
   const verified = await verifyAndHashRegularFile(destPath);
-  if (verified.sha256 !== expectedSha256) {
+  if (verified.sha256 !== workingSha256) {
     throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
   }
-  return verified.canonicalPath;
+  return { filePath: verified.canonicalPath, storyAnchors: anchored.anchors };
 }
 
 async function openTargetDocumentInNativeHost(params: {
@@ -107,6 +112,7 @@ async function openTargetDocumentInNativeHost(params: {
 
 export async function resolveOrOpenComposeTargetDocument(
   ctx: NativeStageContext,
+  storyIds: readonly string[],
 ): Promise<TargetDocumentHandle> {
   if (ctx.options.nativeDocumentId !== undefined) {
     const filePath = ctx.options.nativeDocumentPath;
@@ -122,19 +128,21 @@ export async function resolveOrOpenComposeTargetDocument(
   if (!ctx.composition.derivativeArtifactId) {
     throw new IssueError('COMPOSITION_DERIVATIVE_MISSING');
   }
-  const workingIdmlPath = await ensureMaterializedDerivativeIdml(
+  const { filePath, storyAnchors } = await ensureMaterializedDerivativeIdml(
     ctx.root,
     ctx.runDir,
     ctx.composition.derivativeArtifactId,
     ctx.composition.derivativeSha256,
+    storyIds,
   );
-  return openTargetDocumentInNativeHost({
+  const target = await openTargetDocumentInNativeHost({
     runDir: ctx.runDir,
     runner: ctx.runner,
-    filePath: workingIdmlPath,
+    filePath,
     allowUnsaved: true,
     stepName: 'open-composed-idml',
   });
+  return { ...target, storyAnchors };
 }
 
 export async function resolveTargetDocumentForStage(
