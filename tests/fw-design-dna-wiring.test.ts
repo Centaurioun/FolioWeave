@@ -776,6 +776,15 @@ test('4. Extracted Design DNA archetypes expose canonical expectedSlots compatib
   }
 });
 
+function installTokenDocument(testToken: string) {
+  (globalThis as { document?: unknown }).document = {
+    querySelector: (selector: string) =>
+      selector === `meta[name="${LOCAL_API_TOKEN_META_NAME}"]`
+        ? { getAttribute: (name: string) => (name === 'content' ? testToken : null) }
+        : null,
+  };
+}
+
 test('5. Client Design DNA API methods route through apiFetch and attach X-FolioWeave-Local-Token', async () => {
   const originalFetch = globalThis.fetch;
   const originalDocument = (globalThis as { document?: unknown }).document;
@@ -788,13 +797,7 @@ test('5. Client Design DNA API methods route through apiFetch and attach X-Folio
     signal?: AbortSignal | null;
   }> = [];
 
-  (globalThis as { document?: unknown }).document = {
-    querySelector: (selector: string) =>
-      selector === `meta[name="${LOCAL_API_TOKEN_META_NAME}"]`
-        ? { getAttribute: (name: string) => (name === 'content' ? testToken : null) }
-        : null,
-  };
-
+  installTokenDocument(testToken);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
     captured.push({

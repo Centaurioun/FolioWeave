@@ -369,17 +369,24 @@ export async function verifyPersistedApplicationPayloadForPublication(
     errorPrefix: label,
     resolveFilePath: (relPath) => join(payload, ...relPath.split('/')),
   });
-  if (extraRootFiles) {
-    for (const [name, expected] of extraRootFiles) {
-      await verifyPersistedPayloadEntries({
-        expectedFiles: [{ path: name, sizeBytes: expected.sizeBytes, sha256: expected.sha256 }],
-        expectedIdentities: new Map([[name, { dev: expected.dev, ino: expected.ino }]]),
-        expectedTotalBytes: expected.sizeBytes,
-        maxBytes,
-        errorPrefix: label,
-        resolveFilePath: () => join(payload, name),
-      });
-    }
+  if (extraRootFiles) await verifyExtraRootFiles(payload, extraRootFiles, maxBytes, label);
+}
+
+async function verifyExtraRootFiles(
+  payload: string,
+  extraRootFiles: ReadonlyMap<string, VerifiedFileIdentity>,
+  maxBytes: number,
+  label: string,
+) {
+  for (const [name, expected] of extraRootFiles) {
+    await verifyPersistedPayloadEntries({
+      expectedFiles: [{ path: name, sizeBytes: expected.sizeBytes, sha256: expected.sha256 }],
+      expectedIdentities: new Map([[name, { dev: expected.dev, ino: expected.ino }]]),
+      expectedTotalBytes: expected.sizeBytes,
+      maxBytes,
+      errorPrefix: label,
+      resolveFilePath: () => join(payload, name),
+    });
   }
 }
 
