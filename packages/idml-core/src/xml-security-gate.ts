@@ -500,6 +500,13 @@ export function createSafeXmlParser(config: SafeXmlParserConfig = {}): SafeXmlPa
   };
 }
 
+/**
+ * Decodes an XML buffer synchronously (UTF-8, UTF-16LE, UTF-16BE) via the unified XML security gate.
+ */
+export function decodeXmlBuffer(buffer: Buffer, entryPath: string): string {
+  return detectAndDecodeXmlBuffer(buffer, entryPath).text;
+}
+
 export function parseSafeXml<T = unknown>(
   input: SafeXmlInput,
   entryPath: string,

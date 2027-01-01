@@ -69,6 +69,26 @@ function canonical(value: unknown): string {
   }
 }
 
+export const AUTHORITY_STATE_TABLES = [
+  'runs',
+  'approvals',
+  'admissions',
+  'reservations',
+  'dispatch_bindings',
+  'pre_intent_bindings',
+  'recovery_receipts',
+  'retirements',
+  'audit',
+] as const;
+
+export type AuthorityStateTableName = (typeof AUTHORITY_STATE_TABLES)[number];
+
+export interface ExecutionAuthorityInspection {
+  readonly generation: string;
+  readonly tableRowCounts: Readonly<Record<AuthorityStateTableName, number>>;
+  readonly totalStateRows: number;
+}
+
 const SCHEMA = `
 CREATE TABLE identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, root TEXT NOT NULL, root_dev TEXT NOT NULL, root_ino TEXT NOT NULL, db_dev TEXT NOT NULL, db_ino TEXT NOT NULL, generation TEXT NOT NULL);
 CREATE TABLE runs (run_id TEXT PRIMARY KEY, production_run_id TEXT NOT NULL UNIQUE, actor_id TEXT NOT NULL, scope_json TEXT NOT NULL, scope_digest TEXT NOT NULL, state TEXT NOT NULL, retirement_digest TEXT);
@@ -685,6 +705,33 @@ export function openExecutionAuthority(options: {
           requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state) };
       });
     },
+    inspectState(): ExecutionAuthorityInspection {
+      if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+      verifyIdentity();
+      const generation = currentGeneration();
+      const counts = {} as Record<AuthorityStateTableName, number>;
+      let totalStateRows = 0;
+      for (const table of AUTHORITY_STATE_TABLES) {
+        const row = get(`SELECT COUNT(*) AS count FROM ${table}`);
+        const count = Number(row?.count ?? 0);
+        counts[table] = count;
+        totalStateRows += count;
+      }
+      return {
+        generation,
+        tableRowCounts: Object.freeze(counts),
+        totalStateRows,
+      };
+    },
     close() { if (!closed) { db.close(); closed = true; } }
   };
+}
+
+export function inspectExecutionAuthority(dataRoot: string): ExecutionAuthorityInspection {
+  const store = openExecutionAuthority({ dataRoot });
+  try {
+    return store.inspectState();
+  } finally {
+    store.close();
+  }
 }

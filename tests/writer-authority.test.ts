@@ -1075,6 +1075,7 @@ test('read-only facades reject every mutating method across all five auxiliary s
     new NativeDiscoverySessionStore(path.join(root, 'native-discovery-v1', 'journal.json'), {
       enabled: true,
       readOnly: true,
+      fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' },
     }),
   );
 

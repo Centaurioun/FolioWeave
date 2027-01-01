@@ -128,7 +128,10 @@ test('application backup includes durable content and restores uncertain jobs on
   const approvals = new LocalApprovalStore(path.join(dataRoot, 'approval-records-v1.json'));
   await approvals.load();
   await approvals.create({ projectId: project.projectId, documentId: 'synthetic-document', sourceSha256: hash('b'), documentFingerprint: hash('c'), operationDigest: hash('d'), planId: 'plan', planVersion: 1, capabilities: ['mutate'] }, 'synthetic-owner', new Date(Date.now() + 60_000).toISOString());
-  const discovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), { enabled: true });
+  const discovery = new NativeDiscoverySessionStore(path.join(dataRoot, 'native-discovery-v1', 'journal.json'), {
+    enabled: true,
+    fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' },
+  });
   await discovery.load();
   const ticket = await discovery.activate('21.6.0.57', '8.0.0');
   const materializations = path.join(dataRoot, 'native-materializations');
@@ -1500,4 +1503,34 @@ test('application restore succeeds when all workspace files are blobless unsuppo
   await reopened.ensureInitialized();
   assert.equal(reopened.getFile(unsupported.file.fileId)?.status, 'unsupported');
   await releaseLeasedTestProjectRepository(reopened);
+});
+
+test('restored approval marker accepts enriched fingerprints and rejects malformed optional fields', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'folioweave-restore-marker-enriched-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const marker = path.join(root, 'application-restore-state-v1.json');
+  const approvalStoreId = '22222222-2222-4222-8222-222222222222';
+  await writeFile(marker, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId,
+    authorizationResetRequired: true,
+    restoredAt: '2026-12-31T00:00:00.000Z',
+    priorApprovalKeySha256: 'a'.repeat(64),
+    priorAuthorityGeneration: '33333333-3333-4333-8333-333333333333',
+  }), { mode: 0o600 });
+  assert.equal(
+    resolveApprovalStorePath(root, path.join(root, '..', 'old-approvals.json')),
+    path.join(root, `approval-records-restored-${approvalStoreId}.json`),
+  );
+
+  await rm(marker);
+  await writeFile(marker, JSON.stringify({
+    schemaVersion: 1,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId,
+    authorizationResetRequired: true,
+    priorApprovalKeySha256: 'not-a-sha256',
+  }), { mode: 0o600 });
+  assert.throws(() => resolveApprovalStorePath(root, path.join(root, '..', 'old-approvals.json')), /marker is invalid/i);
 });

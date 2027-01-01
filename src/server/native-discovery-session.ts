@@ -3,7 +3,7 @@ import { constants, type Stats } from 'node:fs';
 import { lstat, mkdir, open, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertWriterFencePolicy, isProjectWriterAuthorityError, type WriterFencePolicy } from './writer-authority.ts';
 import { parseUniqueJsonObject } from './strict-json-object.ts';
 import { createHostDiscoveryTicket, HostDiscoveryTicketSchema, hostDiscoveryCredentialDigest, UxpRuntimeVersionSchema, validateHostDiscoveryReport, type HostDiscoveryTicket } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 
@@ -161,9 +161,9 @@ export class NativeDiscoverySessionStore {
       now?: () => number;
       enabled?: boolean;
       fault?: (point: string) => void;
-      fenceToken?: WriterFenceToken;
+      fencePolicy: WriterFencePolicy;
       readOnly?: boolean;
-    } = {},
+    },
   ) {
     if (!path.isAbsolute(journalPath)) throw new Error('Discovery journal path must be absolute');
   }
@@ -176,7 +176,7 @@ export class NativeDiscoverySessionStore {
   async load(): Promise<void> {
     await this.lock(async () => {
       if (this.ready) return;
-      assertWriterFenceToken(this.options.fenceToken);
+      assertWriterFencePolicy(this.options.fencePolicy);
       try {
         const parsed = await this.readInitialJournal();
         for (const item of parsed.records) {
@@ -201,7 +201,7 @@ export class NativeDiscoverySessionStore {
     }
   }
   async activate(expectedHostVersion: string, expectedUxpVersion: string): Promise<HostDiscoveryTicket> {
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     return this.lock(async () => this.withActivationFileLock(async () => {
       if (!this.enabled) throw new Error('discovery-disabled-or-journal-unavailable');
       await this.reloadJournalForActivation();
@@ -215,12 +215,16 @@ export class NativeDiscoverySessionStore {
         credentialDigest: hostDiscoveryCredentialDigest(ticket.credential), issuedAt: ticket.issuedAt, expiresAt: ticket.expiresAt,
         expectedHostVersion: ticket.expectedHostVersion, expectedUxpVersion: ticket.expectedUxpVersion, state: 'active',
       });
-      try { await this.persist(); } catch { this.journal.records.pop(); this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+      try { await this.persist(); } catch (error) {
+        this.journal.records.pop(); this.blocked = true;
+        if (isProjectWriterAuthorityError(error)) throw error;
+        throw new Error('discovery-journal-write-failed');
+      }
       return ticket;
     }));
   }
   async accept(credential: unknown, raw: Buffer, rateKey = 'loopback'): Promise<DiscoveryAccept> {
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     try {
       return await this.lock(async () => this.acceptLocked(credential, raw, rateKey));
     } catch {
@@ -257,7 +261,7 @@ export class NativeDiscoverySessionStore {
     return { status: 'accepted-untrusted', sessionId: record.sessionId, classification: 'uxp-transport-discovery-untrusted-v1', nativeInspectionAvailable: false, nativeMutationEnabled: false, nativeProofAllowed: false };
   }
   async rejectInput(credential: unknown, uncertain = false, rateKey = 'loopback'): Promise<void> {
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     try { await this.lock(() => this.rejectInputLocked(credential, uncertain, rateKey)); }
     catch { /* bounded queue refusal is safe; persistence failures poison the store above */ }
   }
@@ -271,7 +275,7 @@ export class NativeDiscoverySessionStore {
     await this.tryPersistRecordOrMarkUncertain(record);
   }
   async revoke(sessionId: string): Promise<boolean> {
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     return this.lock(async () => {
       if (!this.enabled) return false;
       await this.reloadJournalForActivation();
@@ -311,11 +315,10 @@ export class NativeDiscoverySessionStore {
       await this.reloadJournalForActivation();
       const record = this.journal.records.find((item) => item.sessionId === sessionId);
       if (!record) return null;
-      if (record.state === 'active' && this.now() >= Date.parse(record.expiresAt)) {
-        record.state = 'expired';
-        await this.tryPersistRecordOrMarkUncertain(record);
-      }
-      return { sessionId: record.sessionId, state: record.state, expiresAt: record.expiresAt };
+      const state: DiscoveryState = record.state === 'active' && this.now() >= Date.parse(record.expiresAt)
+        ? 'expired'
+        : record.state;
+      return { sessionId: record.sessionId, state, expiresAt: record.expiresAt };
     });
   }
   /** Safe owner-console recovery view. Never exposes ticket credentials, digests, report data, or version claims. */
@@ -324,15 +327,27 @@ export class NativeDiscoverySessionStore {
     return this.lock(async () => {
       if (!this.ready || this.blocked) throw new Error('discovery-session-store-unavailable');
       await this.reloadJournalForActivation();
-      if (this.pruneExpired()) await this.persistOrBlock();
-      return this.journal.records.map(({ sessionId, state, expiresAt }) => ({ sessionId, state, expiresAt }));
+      const now = this.now();
+      const cutoff = now - 60_000;
+      return this.journal.records
+        .map((record) => {
+          let state: DiscoveryState = record.state;
+          if (state === 'active' && now >= Date.parse(record.expiresAt)) state = 'expired';
+          else if (state === 'request-dispatched' && now >= Date.parse(record.expiresAt)) state = 'reconciliation-required';
+          return { sessionId: record.sessionId, state, expiresAt: record.expiresAt };
+        })
+        .filter((record) => record.state === 'reconciliation-required' || Date.parse(record.expiresAt) > cutoff);
     });
   }
   private hasUnresolvedRecords(): boolean {
     return this.journal.records.some((r) => r.state === 'active' || r.state === 'request-dispatched' || r.state === 'reconciliation-required');
   }
   private async persistOrBlock(): Promise<void> {
-    try { await this.persist(); } catch { this.blocked = true; throw new Error('discovery-journal-write-failed'); }
+    try { await this.persist(); } catch (error) {
+      this.blocked = true;
+      if (isProjectWriterAuthorityError(error)) throw error;
+      throw new Error('discovery-journal-write-failed');
+    }
   }
   private async tryPersistRecordOrMarkUncertain(record: DurableRecord): Promise<boolean> {
     try { await this.persist(); return true; }
@@ -359,7 +374,7 @@ export class NativeDiscoverySessionStore {
     try { await this.persist(); return refused(reason); } catch { this.blocked = true; return refused('discovery-outcome-uncertain'); }
   }
   private async persist(): Promise<void> {
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     const dir = path.dirname(this.journalPath); await mkdir(dir, { recursive: true, mode: 0o700 });
     const dirStat = await lstat(dir);
     if (!isOwnedPrivateEntry(dirStat, 'dir')) throw new Error('journal-directory-permissions-invalid');
@@ -369,7 +384,7 @@ export class NativeDiscoverySessionStore {
       tempPath: temp,
       content: JSON.stringify(this.journal),
       directoryPath: dir,
-      fenceToken: this.options.fenceToken,
+      fencePolicy: this.options.fencePolicy,
       onBeforeRename: () => { this.options.fault?.('before-journal-rename'); },
       onAfterRename: () => { this.options.fault?.('after-journal-rename'); },
     });
@@ -394,6 +409,7 @@ export class NativeDiscoverySessionStore {
     }
   }
   private async withActivationFileLock<T>(fn: () => Promise<T>): Promise<T> {
+    assertWriterFencePolicy(this.options.fencePolicy);
     const lockPath = `${this.journalPath}.activation-lock`;
     const nonce = await acquireActivationLockHandle(lockPath);
     try {

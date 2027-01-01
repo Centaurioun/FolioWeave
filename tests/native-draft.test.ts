@@ -68,7 +68,7 @@ async function fixture(t: TestContext, revision = false) {
     ledger.stages.native_proof_render = proof;
   }
   const resolved = {
-    ledger: await writeNativeStageLedger(root, ledger),
+    ledger: await writeNativeStageLedger(root, ledger, { mode: 'explicit-unfenced', reason: 'unit-test' }),
     plan: { projectId: selection.projectId, planId: ledger.planId, version: ledger.planVersion,
       ...(revision && { derivedFrom: { purpose: 'manuscript-revision' } }) },
     composition: { compositionId: ledger.compositionId, derivativeSha256: ledger.derivativeSha256, jobId: 'job-1' },
@@ -112,7 +112,7 @@ test('draft rejects stale proof hashes, revisions missing their own proof and re
     /NATIVE_DRAFT_CHANGED/);
   const updated = structuredClone(f.resolved.ledger!);
   delete updated.stages.three_way_revision!.proofPages;
-  await writeNativeStageLedger(f.root, updated);
+  await writeNativeStageLedger(f.root, updated, { mode: 'explicit-unfenced', reason: 'unit-test' });
   await assert.rejects(f.verify(), /NATIVE_DRAFT_CHANGED/);
   f.resolved.ledger = updated;
   await assert.rejects(f.verify(), /NATIVE_DRAFT_UNAVAILABLE/);
@@ -130,7 +130,7 @@ test('draft rejects noncanonical attempts, mismatched pages and unverified reope
     { proofPages: original.proofPages!.map(page => ({ ...page, widthPx: 99 })) },
   ]) {
     f.resolved.ledger!.stages.native_proof_render = { ...original, ...patch };
-    await writeNativeStageLedger(f.root, f.resolved.ledger!);
+    await writeNativeStageLedger(f.root, f.resolved.ledger!, { mode: 'explicit-unfenced', reason: 'unit-test' });
     await assert.rejects(f.verify(), /NATIVE_DRAFT_/);
   }
 });

@@ -291,6 +291,40 @@ test('retains strict fail-closed rejection for unsupported rich markup (Table, F
   );
 });
 
+test('unified unsupported-tag guard blocks TextVariableInstance, Oval, Polygon, GraphicLine, Group, CrossReferenceSource and rewriteStoryXml emits single-escaped style IDs', () => {
+  const newRichTags = [
+    '<TextVariableInstance Self="tvi1"/>',
+    '<Oval Self="ov1"/>',
+    '<Polygon Self="pg1"/>',
+    '<GraphicLine Self="gl1"/>',
+    '<Group Self="gr1"/>',
+    '<CrossReferenceSource Self="xr1"/>',
+  ];
+
+  for (const snippet of newRichTags) {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="u201"><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Baslik_Ana"><CharacterStyleRange><Content>Ok</Content>${snippet}</CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>`;
+    const guard = inspectStoryRichObjectGuards(xml);
+    assert.equal(guard.safeToCompose, false);
+    assert.equal(guard.unsupportedEntries.length, 1);
+    assert.throws(
+      () => rewriteStoryXml(xml, [{ text: 'Blocked', paragraphStyleId: 'ParagraphStyle/Baslik_Ana' }]),
+      /unsupported|ambiguous/i,
+    );
+  }
+
+  const cleanXml = `<?xml version="1.0" encoding="UTF-8"?><idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="u201"><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Q&amp;A"><CharacterStyleRange><Content>&#x130;stanbul &amp; Ankara</Content></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>`;
+  const rewritten = rewriteStoryXml(cleanXml, [
+    {
+      text: 'İstanbul & Ankara',
+      paragraphStyleId: 'ParagraphStyle/Q&A',
+      characterStyleId: 'CharacterStyle/Vurgu&1',
+    },
+  ]);
+  assert.ok(rewritten.includes('AppliedParagraphStyle="ParagraphStyle/Q&amp;A"'));
+  assert.ok(rewritten.includes('AppliedCharacterStyle="CharacterStyle/Vurgu&amp;1"'));
+  assert.equal(rewritten.includes('Q&amp;amp;A'), false);
+});
+
 test('inspectIdmlBuffer and composer guards agree on XML-wrapped stories, rich constructs, and anchored shapes', async () => {
   const base = await buildSyntheticIdmlBuffer('minimal-valid');
 

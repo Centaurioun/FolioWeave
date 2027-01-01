@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import multer from 'multer';
 import { z } from 'zod';
+import {
+  PROJECT_NAME_MAX_LENGTH,
+  PUBLICATION_TITLE_MAX_LENGTH,
+} from '../packages/contracts/src/index.ts';
 import { evaluateLiveNativeBridgeStatus } from '../packages/native-bridge/src/live-bridge-status.ts';
 import { getAIProviderStatus } from '../packages/ai-provider/src/index.ts';
 import { sanitizeFilename } from '../src/server/repository.ts';
@@ -149,11 +153,23 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   registerRoute('post', '/api/projects', { readOnly: false }, (req, res) => {
     try {
       const { name, publicationTitle, issnOrCode } = req.body ?? {};
-      if (!isNonBlankString(name)) return res.status(400).json({ error: 'Proje adı (name) zorunludur.' });
-      if (!isNonBlankString(publicationTitle)) {
+      const trimmedName = typeof name === 'string' ? name.trim() : '';
+      if (!trimmedName) return res.status(400).json({ error: 'Proje adı (name) zorunludur.' });
+      if (trimmedName.length > PROJECT_NAME_MAX_LENGTH) {
+        return res.status(400).json({ error: `Proje adı (name) en fazla ${PROJECT_NAME_MAX_LENGTH} karakter olabilir.` });
+      }
+      const trimmedPublicationTitle = typeof publicationTitle === 'string' ? publicationTitle.trim() : '';
+      if (!trimmedPublicationTitle) {
         return res.status(400).json({ error: 'Yayın/dergi adı (publicationTitle) zorunludur.' });
       }
-      const created = repository.createProject({ name, publicationTitle, issnOrCode });
+      if (trimmedPublicationTitle.length > PUBLICATION_TITLE_MAX_LENGTH) {
+        return res.status(400).json({ error: `Yayın/dergi adı (publicationTitle) en fazla ${PUBLICATION_TITLE_MAX_LENGTH} karakter olabilir.` });
+      }
+      const created = repository.createProject({
+        name: trimmedName,
+        publicationTitle: trimmedPublicationTitle,
+        issnOrCode,
+      });
       return res.status(201).json({ project: created });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
@@ -273,6 +289,9 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   );
 
   if (agentProposalsEnabled) {
+    if (!ctx.writerFenceToken) {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    }
     registerProposalRoutes(
       app,
       repository,
@@ -281,6 +300,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       persistCommittedSourceArtifact,
       issueCompositionService,
       (req) => localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId,
+      { mode: 'fenced', token: ctx.writerFenceToken },
     );
   }
 
@@ -388,6 +408,9 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   registerRoute('get', '/api/artifacts/:artifactId/download', { readOnly: true }, async (req, res) => {
+    if (!isSupportedDownloadRequest(req)) {
+      return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+    }
     try {
       const metadata = await artifactStore.get(req.params.artifactId);
       if (!metadata) return res.status(404).json({ error: 'Üretim çıktısı bulunamadı.' });

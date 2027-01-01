@@ -9,6 +9,7 @@ import {
   type NativeInspectionExtension,
 } from '../../../renderer-contracts/src/native-inspection.ts';
 import { normalizeNativeInspectorReport } from '../../../renderer-contracts/src/native-inspector-report-normalizer.ts';
+import { COORDINATED_HOST_LOCK_PATH, withDurableHostLock } from '../durable-host-lock.ts';
 import { validateModalObservation } from '../modal-observation.ts';
 import { resolveNativeTarget, type TrustedTargetEvidence } from '../target-resolver.ts';
 import type {
@@ -28,6 +29,7 @@ export interface GoalATask02ExperimentOptions {
   readonly hostRuntimeJsxPath?: string;
   readonly runner?: AppleEventScriptRunner;
   readonly runId?: string;
+  readonly lockFilePath?: string;
 }
 
 export interface GoalATask02ExperimentResult {
@@ -602,62 +604,79 @@ export async function runGoalATask02NativeExperiment(
   const hostRuntimeJsxPath = path.resolve(options?.hostRuntimeJsxPath ?? defaults.defaultHostRuntimeJsxPath);
   const sourceGeneratorBefore = await verifyAndHashRegularFile(hostRuntimeJsxPath);
   const runner = options?.runner ?? defaults.createDefaultRunner({ hostRuntimeJsxPath: sourceGeneratorBefore.canonicalPath });
+  const lockFilePath = options?.lockFilePath ?? COORDINATED_HOST_LOCK_PATH;
 
-  // 1. Non-destructive host preflight
-  const { dispatch: preflightDispatch, hostInfo } = await runHostPreflightStep(runner, outputDir);
+  return withDurableHostLock(
+    `goal-a-task-02-${runId}`,
+    async (lock) => {
+      // 1. Non-destructive host preflight
+      const { dispatch: preflightDispatch, hostInfo } = await runHostPreflightStep(runner, outputDir);
 
-  // 2. Create and save disposable synthetic INDD fixture
-  const { dispatch: createDispatch, savedInddPath, receipt } = await createSyntheticFixtureStep(runner, outputDir, runId);
+      // 2. Create and save disposable synthetic INDD fixture
+      await lock.transitionState('dispatched', {
+        runId,
+        step: '02-create-fixture',
+        operation: 'create-synthetic-fixture',
+      });
+      const { dispatch: createDispatch, savedInddPath, receipt } = await createSyntheticFixtureStep(runner, outputDir, runId);
 
-  // 3. Independent external pre-inspection hash & file verification
-  const derivativeBefore = await verifyAndHashRegularFile(savedInddPath);
+      // 3. Independent external pre-inspection hash & file verification
+      const derivativeBefore = await verifyAndHashRegularFile(savedInddPath);
 
-  // 4. Construct FolioWeave A4 Native Inspection Request & Target Binding
-  const ids = buildExperimentIdentifiers(runId);
-  const { inspectionRequest, panelTarget } = buildInspectionRequestAndTarget({
-    ids,
-    sourceGeneratorBefore,
-    derivativeBefore,
-    documentId: receipt.documentId,
-  });
+      // 4. Construct FolioWeave A4 Native Inspection Request & Target Binding
+      const ids = buildExperimentIdentifiers(runId);
+      const { inspectionRequest, panelTarget } = buildInspectionRequestAndTarget({
+        ids,
+        sourceGeneratorBefore,
+        derivativeBefore,
+        documentId: receipt.documentId,
+      });
 
-  const inspectDispatch = await inspectSyntheticTargetOrCleanup({
-    runner,
-    outputDir,
-    panelTarget,
-    expectedPath: derivativeBefore.canonicalPath,
-    documentId: receipt.documentId,
-  });
+      const inspectDispatch = await inspectSyntheticTargetOrCleanup({
+        runner,
+        outputDir,
+        panelTarget,
+        expectedPath: derivativeBefore.canonicalPath,
+        documentId: receipt.documentId,
+      });
 
-  // 5. Independent external post-inspection hash & immutability verification
-  const derivativeAfter = await verifyAndHashRegularFile(savedInddPath);
-  const sourceGeneratorAfter = await verifyAndHashRegularFile(hostRuntimeJsxPath);
-  assertImmutableArtifactsAfterInspection(sourceGeneratorBefore, sourceGeneratorAfter, derivativeBefore, derivativeAfter);
+      // 5. Independent external post-inspection hash & immutability verification
+      const derivativeAfter = await verifyAndHashRegularFile(savedInddPath);
+      const sourceGeneratorAfter = await verifyAndHashRegularFile(hostRuntimeJsxPath);
+      assertImmutableArtifactsAfterInspection(sourceGeneratorBefore, sourceGeneratorAfter, derivativeBefore, derivativeAfter);
 
-  // 6-7. Validate with Trusted Target Resolver and close synthetic fixture
-  const closeDispatch = await resolveAndCloseSyntheticFixture({
-    runId,
-    ids,
-    outputDir,
-    runner,
-    documentId: receipt.documentId,
-    sourceGeneratorBefore,
-    derivativeBefore,
-  });
+      // 6-7. Validate with Trusted Target Resolver and close synthetic fixture
+      const closeDispatch = await resolveAndCloseSyntheticFixture({
+        runId,
+        ids,
+        outputDir,
+        runner,
+        documentId: receipt.documentId,
+        sourceGeneratorBefore,
+        derivativeBefore,
+      });
+      await lock.transitionState('response-received', {
+        runId,
+        step: '04-close-fixture',
+        status: 'complete',
+      });
 
-  // 8-9. Validate raw report through Normalizer & A4 Contracts, then persist evidence
-  return validateAndPersistExperimentEvidence({
-    runId,
-    outputDir,
-    hostInfo,
-    receipt,
-    sourceGeneratorBefore,
-    derivativeBefore,
-    derivativeAfter,
-    preflightDispatch,
-    createDispatch,
-    inspectDispatch,
-    closeDispatch,
-    inspectionRequest,
-  });
+      // 8-9. Validate raw report through Normalizer & A4 Contracts, then persist evidence
+      return validateAndPersistExperimentEvidence({
+        runId,
+        outputDir,
+        hostInfo,
+        receipt,
+        sourceGeneratorBefore,
+        derivativeBefore,
+        derivativeAfter,
+        preflightDispatch,
+        createDispatch,
+        inspectDispatch,
+        closeDispatch,
+        inspectionRequest,
+      });
+    },
+    { workspaceRoot, lockFilePath },
+  );
 }

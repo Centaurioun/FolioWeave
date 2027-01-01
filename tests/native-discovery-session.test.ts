@@ -7,10 +7,12 @@ import { HOST_DISCOVERY_CLASSIFICATION } from '../packages/native-bridge/src/hos
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeChannelSessionManager } from '../src/server/native-channel-session.ts';
 
+const UNIT_TEST_FENCE = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
+
 async function setup(t: import('node:test').TestContext) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'journal.json'); let now = Date.now();
-  const store = new NativeDiscoverySessionStore(file, { enabled: true, now: () => now }); await store.load();
+  const store = new NativeDiscoverySessionStore(file, { enabled: true, now: () => now, fencePolicy: UNIT_TEST_FENCE }); await store.load();
   return { file, store, now: () => now, advance: (ms: number) => { now += ms; } };
 }
 function body(ticket: { protocolVersion: string; capability: string; sessionId: string; requestId: string; issuedAt: string }) {
@@ -28,7 +30,7 @@ test('discovery credential is digest-only and one-use', async (t) => {
 });
 test('restart converts an active credential to reconciliation-required', async (t) => {
   const f = await setup(t); const ticket = await f.store.activate('21.0.0', '8.0.0');
-  const restarted = new NativeDiscoverySessionStore(f.file, { enabled: true }); await restarted.load();
+  const restarted = new NativeDiscoverySessionStore(f.file, { enabled: true, fencePolicy: UNIT_TEST_FENCE }); await restarted.load();
   assert.equal((await restarted.status(ticket.sessionId))?.state, 'reconciliation-required');
   await assert.rejects(restarted.activate('21.0.0', '8.0.0'), /unresolved/i);
   assert.equal((await restarted.accept(ticket.credential, body(ticket))).status, 'refused');
@@ -38,24 +40,24 @@ test('restart preserves the exact raw UXP runtime claim in a durable discovery r
   const ticket = await f.store.activate('21.6.0', rawVersion);
   const durable = JSON.parse(await readFile(f.file, 'utf8')) as { records: Array<{ expectedUxpVersion: string }> };
   assert.equal(durable.records[0]?.expectedUxpVersion, rawVersion);
-  const restarted = new NativeDiscoverySessionStore(f.file, { enabled: true }); await restarted.load();
+  const restarted = new NativeDiscoverySessionStore(f.file, { enabled: true, fencePolicy: UNIT_TEST_FENCE }); await restarted.load();
   assert.equal((await restarted.status(ticket.sessionId))?.state, 'reconciliation-required');
 });
 test('disabled or corrupt journal cannot activate or accept', async (t) => {
-  const f = await setup(t); const disabled = new NativeDiscoverySessionStore(path.join(path.dirname(f.file), 'off.json'));
+  const f = await setup(t); const disabled = new NativeDiscoverySessionStore(path.join(path.dirname(f.file), 'off.json'), { fencePolicy: UNIT_TEST_FENCE });
   await disabled.load(); await assert.rejects(disabled.activate('21.0.0', '8.0.0'), /disabled/i);
   await (await import('node:fs/promises')).writeFile(f.file, '{broken');
-  const corrupt = new NativeDiscoverySessionStore(f.file, { enabled: true }); await corrupt.load();
+  const corrupt = new NativeDiscoverySessionStore(f.file, { enabled: true, fencePolicy: UNIT_TEST_FENCE }); await corrupt.load();
   await assert.rejects(corrupt.activate('21.0.0', '8.0.0'));
   await (await import('node:fs/promises')).writeFile(f.file, '{"version":1,"version":1,"records":[]}');
-  const duplicate = new NativeDiscoverySessionStore(f.file, { enabled: true }); await duplicate.load();
+  const duplicate = new NativeDiscoverySessionStore(f.file, { enabled: true, fencePolicy: UNIT_TEST_FENCE }); await duplicate.load();
   await assert.rejects(duplicate.activate('21.0.0', '8.0.0'));
 });
 test('symlinked discovery journal fails closed', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-link-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const target = path.join(dir, 'target.json'); const link = path.join(dir, 'journal.json');
   const { writeFile, symlink } = await import('node:fs/promises'); await writeFile(target, '{"version":1,"records":[]}', { mode: 0o600 }); await symlink(target, link);
-  const store = new NativeDiscoverySessionStore(link, { enabled: true }); await store.load(); await assert.rejects(store.activate('21.0.0', '8.0.0'));
+  const store = new NativeDiscoverySessionStore(link, { enabled: true, fencePolicy: UNIT_TEST_FENCE }); await store.load(); await assert.rejects(store.activate('21.0.0', '8.0.0'));
 });
 test('Stage 1 bearer cannot activate Stage 0, and Stage 0 bearer is unknown to Stage 1', async (t) => {
   const f = await setup(t); const discovery = await f.store.activate('21.0.0', '8.0.0');
@@ -99,7 +101,7 @@ test('activation is single-flight and owner listing never returns bearer materia
 
 test('separate store instances sharing one journal cannot issue concurrent active tickets', async (t) => {
   const f = await setup(t);
-  const second = new NativeDiscoverySessionStore(f.file, { enabled: true, now: f.now }); await second.load();
+  const second = new NativeDiscoverySessionStore(f.file, { enabled: true, now: f.now, fencePolicy: UNIT_TEST_FENCE }); await second.load();
   const outcomes = await Promise.allSettled([f.store.activate('21.0.0', '8.0.0'), second.activate('21.0.0', '8.0.0')]);
   assert.equal(outcomes.filter((item) => item.status === 'fulfilled').length, 1);
   const ticket = outcomes.find((item): item is PromiseFulfilledResult<Awaited<ReturnType<typeof f.store.activate>>> => item.status === 'fulfilled')!.value;
@@ -137,10 +139,10 @@ test('expiry and owner revocation both refuse one-use tokens', async (t) => {
 test('uncertain journal write blocks acceptance and restart reconciles the pending request', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'fw-discovery-uncertain-')); t.after(() => rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'journal.json'); let writes = 0;
-  const store = new NativeDiscoverySessionStore(file, { enabled: true, fault: (point) => { if (point === 'before-journal-rename' && ++writes === 2) throw new Error('simulated-disk-failure'); } });
+  const store = new NativeDiscoverySessionStore(file, { enabled: true, fencePolicy: UNIT_TEST_FENCE, fault: (point) => { if (point === 'before-journal-rename' && ++writes === 2) throw new Error('simulated-disk-failure'); } });
   await store.load(); const ticket = await store.activate('21.0.0', '8.0.0');
   assert.equal((await store.accept(ticket.credential, body(ticket))).status, 'refused');
-  const restarted = new NativeDiscoverySessionStore(file, { enabled: true }); await restarted.load();
+  const restarted = new NativeDiscoverySessionStore(file, { enabled: true, fencePolicy: UNIT_TEST_FENCE }); await restarted.load();
   assert.equal((await restarted.status(ticket.sessionId))?.state, 'reconciliation-required');
 });
 test('conflicting report after accepted completion cannot alter terminal state', async (t) => {

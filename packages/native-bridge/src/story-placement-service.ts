@@ -9,7 +9,9 @@ import {
   buildDocxContentLedger,
   parseDocxBuffer,
   projectDocxLedgerParagraphs,
+  type ContentLedgerBlock,
   type DocxContentLedger,
+  type DocxLedgerProjectionResult,
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
 import {
@@ -297,6 +299,7 @@ async function extractDocxPlacementBlocks(
 ): Promise<{
   readonly placementBlocks: readonly DocxPlacementBlock[];
   readonly expectedCanonicalText: string;
+  readonly projection: DocxLedgerProjectionResult;
 }> {
   const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
     articleId: `art-${targetStoryId}`,
@@ -317,14 +320,15 @@ async function extractDocxPlacementBlocks(
     );
   }
 
-  const nonParagraphCount = contentLedger.blocks.filter((b) => b.kind !== 'paragraph').length;
   if (contentLedger.blocks.length === 0) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
   }
-  if (nonParagraphCount > 0) {
+
+  const nonParagraphBlocks = contentLedger.blocks.filter((b) => b.kind !== 'paragraph');
+  if (nonParagraphBlocks.length > 0) {
     throw new DocxPlacementError(
-      'ICERIK_KAYBI',
-      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but ${nonParagraphCount} non-paragraph block(s) could not be placed. Silent loss is forbidden.`,
+      'DESTEKLENMEYEN_ICERIK',
+      `DOCX contains non-paragraph blocks (${nonParagraphBlocks.length}); direct native story placement requires pure paragraph blocks.`,
     );
   }
 
@@ -333,17 +337,28 @@ async function extractDocxPlacementBlocks(
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
   }
 
+  const ledgerBlockById = new Map<string, ContentLedgerBlock>(
+    contentLedger.blocks.map((block) => [block.id, block]),
+  );
+
+  // Extract projected placement blocks preserving exact source order, text, and run formatting
   const placementBlocks: DocxPlacementBlock[] = [];
   const expectedTextSegments: string[] = [];
 
   for (const projected of projection.blocks) {
-    const rawBlock = contentLedger.blocks[projected.ledgerSourceOrder];
+    const rawBlock = ledgerBlockById.get(projected.ledgerBlockId);
+    if (!rawBlock || rawBlock.kind !== 'paragraph') {
+      throw new DocxPlacementError(
+        'ICERIK_KAYBI',
+        `Projected block "${projected.ledgerBlockId}" could not be mapped back to a source paragraph block.`,
+      );
+    }
     placementBlocks.push({
       sourceOrder: projected.orderIndex,
       sourceBlockId: projected.ledgerBlockId,
       text: projected.text,
-      styleName: projected.styleName,
-      runs: (rawBlock?.runs ?? []).map((r) => ({
+      styleName: rawBlock.styleName,
+      runs: rawBlock.runs.map((r) => ({
         text: r.text,
         bold: r.formatting.bold,
         italic: r.formatting.italic,
@@ -353,9 +368,17 @@ async function extractDocxPlacementBlocks(
     expectedTextSegments.push(projected.text);
   }
 
+  if (placementBlocks.length + projection.omittedEmptyParagraphCount !== contentLedger.blocks.length) {
+    throw new DocxPlacementError(
+      'ICERIK_KAYBI',
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), omitted ${projection.omittedEmptyParagraphCount} empty spacer paragraph(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
+    );
+  }
+
   return {
     placementBlocks,
     expectedCanonicalText: expectedTextSegments.join('\r'),
+    projection,
   };
 }
 
@@ -376,23 +399,17 @@ export async function validateDirectDocxOverflowPreDispatch(input: {
     return null;
   }
 
-  const { placementBlocks } = await extractDocxPlacementBlocks(
+  const { projection } = await extractDocxPlacementBlocks(
     docxBuffer,
     docxSha256,
     targetStoryId,
   );
 
-  const expectedSourceTextHash = computeOverflowSourceTextHash(
-    placementBlocks.map((b) => ({
-      sourceBlockId: b.sourceBlockId,
-      orderIndex: b.sourceOrder,
-      text: b.text,
-    })),
-  );
+  const expectedSourceTextHash = computeOverflowSourceTextHash(projection.flowBlocks);
 
   const preflight = validateOverflowLayoutBeforePlacement(guards.overflowLayout, {
     ...(targetStoryId !== 'auto' ? { expectedStoryId: targetStoryId } : {}),
-    expectedBlockCount: placementBlocks.length,
+    expectedBlockCount: projection.blocks.length,
     expectedSourceDocumentSha256: docxSha256,
     expectedSourceTextHash,
     expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.expectedVersion,
@@ -446,9 +463,15 @@ export async function placeDocxIntoNativeStory(
 
   try {
     validateStoryTarget(op, request.semanticContext);
-  } catch (err: any) {
-    if (err?.message && String(err.message).includes('ONAY_GEREKLI')) {
-      throw new DocxPlacementError('ONAY_GEREKLI', String(err.message));
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message?: unknown }).message ?? '')
+          : '';
+    if (message.includes('ONAY_GEREKLI')) {
+      throw new DocxPlacementError('ONAY_GEREKLI', message);
     }
     throw err;
   }
@@ -460,7 +483,7 @@ export async function placeDocxIntoNativeStory(
     fileName: 'article.docx',
   });
 
-  const { placementBlocks, expectedCanonicalText } = await extractDocxPlacementBlocks(
+  const { placementBlocks, expectedCanonicalText, projection } = await extractDocxPlacementBlocks(
     request.docxBuffer,
     request.docxSha256,
     request.targetStoryId,
@@ -470,16 +493,10 @@ export async function placeDocxIntoNativeStory(
 
   // 3b. Optional backward-compatible overflow-layout pre-flight guard (R10-04)
   if (request.overflowLayout !== undefined) {
-    const expectedSourceTextHash = computeOverflowSourceTextHash(
-      placementBlocks.map((b) => ({
-        sourceBlockId: b.sourceBlockId,
-        orderIndex: b.sourceOrder,
-        text: b.text,
-      })),
-    );
+    const expectedSourceTextHash = computeOverflowSourceTextHash(projection.flowBlocks);
     const preflight = validateOverflowLayoutBeforePlacement(request.overflowLayout, {
       expectedStoryId: request.targetStoryId,
-      expectedBlockCount: placementBlocks.length,
+      expectedBlockCount: projection.blocks.length,
       expectedSourceDocumentSha256: request.docxSha256,
       expectedSourceTextHash,
       expectedPlanRevision: request.expectedOverflowPlanRevision ?? request.expectedVersion,
