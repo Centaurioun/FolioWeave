@@ -1,3 +1,4 @@
+import { proofParagraphs } from '../word-proof.ts';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath } from 'node:fs/promises';
@@ -521,10 +522,10 @@ async function runNativeProofRenderStage(
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
   const articles = revisionArticles ?? await compileComposeArticlePayloads(ctx);
-  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
-    block.kind === 'table' ? (block.rows ?? []).flat() : [block.text ?? ''])).filter(text => text.trim());
-  const expectedFootnoteParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
-    (block.footnotes ?? []).map(note => note.text)));
+  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(proofParagraphs)).filter(text => text.trim());
+  const notes = articles.flatMap(({ blocks }) => blocks.flatMap(block => block.footnotes ?? []));
+  const expectedFootnoteParagraphs = notes.filter(n => !n.kind).map(n => n.text);
+  const expectedEndnoteParagraphs = notes.filter(n => n.kind === 'endnote').map(n => n.text);
   const expectedTextBoxParagraphGroups = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
     (block.textBoxes ?? []).map(box => box.paragraphs.filter(text => text.trim())))).filter(group => group.length);
   if (!expectedTextParagraphs.some(text => text.trim())) {
@@ -575,7 +576,8 @@ async function runNativeProofRenderStage(
     expectedTextParagraphs,
     ...(reopenedContents ? { reopenedContents } : {}),
     ...(expectedTextBoxParagraphGroups.length ? { expectedTextBoxParagraphGroups } : {}),
-    ...(expectedFootnoteParagraphs.length ? {
+    ...(notes.length ? {
+      expectedEndnoteParagraphs,
       expectedFootnoteParagraphs,
       inlineFootnoteAnchors: articles.flatMap(({ blocks }) => blocks.flatMap(block =>
         block.footnotes?.length ? [{ text: block.text ?? '', anchorsUtf16: block.footnotes.map(note => note.anchorUtf16) }] : [])),

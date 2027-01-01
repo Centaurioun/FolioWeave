@@ -465,7 +465,12 @@ function inspectNativeRun(run: OrderedXmlNode, state: TransferInspectionState): 
   for (const part of parts) {
     switch (getTagName(part)) {
       case 'w:rPr': inspectNativeRunProperties(part, state); break;
+      case 'w:endnoteReference':
       case 'w:footnoteReference':
+        if (getAttr(part, 'w:customMarkFollows') !== null) refuseTransfer();
+        assertLeaf(part);
+        break;
+      case 'w:endnoteRef':
       case 'w:footnoteRef': assertLeaf(part); break;
       case 'w:drawing':
       case 'mc:AlternateContent': break;
@@ -479,7 +484,7 @@ function inspectTableTypography(node: OrderedXmlNode, state: TransferInspectionS
   for (const child of childElements(node)) {
     const tag = getTagName(child);
     if (tag === 'w:p') inspectNativeParagraph(child, state);
-    if (tag === 'w:tr' || tag === 'w:tc') inspectTableTypography(child, state);
+    if (tag === 'w:tr' || tag === 'w:tc' || tag === 'w:tbl') inspectTableTypography(child, state);
   }
 }
 
@@ -497,14 +502,28 @@ function inspectBodyTypography(body: OrderedXmlNode, state: TransferInspectionSt
   return bodyText;
 }
 
+// Adobe generates the label at the start of the note. A displaced or
+// repeated marker cannot be represented by that native label.
+function assertNoteLabel(paragraphs: OrderedXmlNode[], kind: string) {
+  const first = paragraphs[0];
+  if (!first) refuseTransfer();
+  const parts = childElements(first).filter(node => getTagName(node) === 'w:r')
+    .flatMap(childElements).filter(part => getTagName(part) !== 'w:rPr');
+  if (!parts.length || getTagName(parts[0]) !== 'w:' + kind + 'Ref') refuseTransfer();
+}
+
 export async function inspectNativeTypography(bytes: Buffer) {
   const { body, entries } = await openTransferXml(bytes, true);
   const state: TransferInspectionState = { allowed: new Set(), properties: new Set(), paragraphs: [] };
   const bodyText = inspectBodyTypography(body, state);
   const noteParagraphs = new Map<string, string[]>();
-  for (const note of extractRawNotes(entries, 'word/footnotes.xml', 'footnote')) {
-    if (noteParagraphs.has(note.id)) refuseTransfer();
-    noteParagraphs.set(note.id, note.paragraphs.map(p => inspectNativeParagraph(p, state)));
+  for (const kind of ['footnote','endnote'] as const) {
+    for (const note of extractRawNotes(entries, `word/${kind}s.xml`, kind)) {
+      const key = kind + ':' + note.id;
+      if (note.unmappedContent || noteParagraphs.has(key)) refuseTransfer();
+      assertNoteLabel(note.paragraphs, kind);
+      noteParagraphs.set(key, note.paragraphs.map(p => inspectNativeParagraph(p, state)));
+    }
   }
   verifyTransferMetadata(state, entries);
   return { bodyText, noteParagraphs, allowed: state.allowed, properties: [...state.properties].sort() };

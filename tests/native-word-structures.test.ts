@@ -1,3 +1,4 @@
+import { proofParagraphs } from '../src/server/production/word-proof.ts';
 import { normalizeRenderedFootnoteLabels, verifyOrderedPdfTextCoverage } from '../packages/native-bridge/src/r05/pdf-text-coverage.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -169,4 +170,25 @@ test('Word repeating header rows retain their cell order and require a body',asy
   assert.equal(table.headerRows,1);
   assert.deepEqual(table.rows,[['Başlık'],['Metin']]);
   await assert.rejects(projectSource('<w:tbl>'+row+head+'</w:tbl>'),/REQUIRES_REVIEW/);
+});
+
+test('endnote identity includes its kind and preserves paragraph breaks at a UTF-16 anchor', async () => {
+  const body = paragraph('Ö🙂</w:t><w:endnoteReference w:id="2"/><w:t>sonra');
+  const notes = '<w:endnotes xmlns:w="' + namespace + '"><w:endnote w:id="2">' +
+    '<w:p><w:r><w:endnoteRef/><w:t>Veri</w:t></w:r></w:p>' + paragraph('Devam') + '</w:endnote></w:endnotes>';
+  const [block] = await projectSource(body, { 'word/endnotes.xml': notes });
+  const displaced = notes.replace('<w:endnoteRef/><w:t>Veri</w:t>', '<w:t>Veri</w:t><w:endnoteRef/>');
+  await assert.rejects(projectSource(body, { 'word/endnotes.xml': displaced }), /REQUIRES_REVIEW/);
+  const custom = body.replace('w:id="2"', 'w:id="2" w:customMarkFollows="1"');
+  await assert.rejects(projectSource(custom, { 'word/endnotes.xml': notes }), /REQUIRES_REVIEW/);
+  assert.deepEqual(block.footnotes, [{ kind: 'endnote', text: 'Veri\nDevam', anchorUtf16: 3 }]);
+  await assert.rejects(projectSource(body, { 'word/endnotes.xml': notes.replace('w:id="2"', 'w:id="9"') }), /REQUIRES_REVIEW/);
+});
+
+test('nested tables preserve interleaved text and siblings in the PDF expectation', async () => {
+  const table = (inner: string) => '<w:tbl><w:tr><w:tc>' + inner + '</w:tc></w:tr></w:tbl>';
+  const [block] = await projectSource(table(paragraph('A') + table(paragraph('B')) +
+    paragraph('C') + table(paragraph('D') + table(paragraph('E')) + paragraph('F')) + paragraph('G')));
+  assert.deepEqual(block.nested?.map(child => child.anchorUtf16), [2, 5]);
+  assert.deepEqual(proofParagraphs(block), ['A\nB\nC\nD\nE\nF\nG']);
 });
