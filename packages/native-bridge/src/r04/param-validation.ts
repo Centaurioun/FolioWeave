@@ -4,6 +4,7 @@ import { access, lstat, open, realpath, type FileHandle } from 'node:fs/promises
 import path from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import type { DurableHostLockHandle } from '../durable-host-lock.ts';
+import { escapeExtendScriptLineSeparators } from '../extendscript-serialization.ts';
 import {
   MAX_APPLEEVENT_TIMEOUT_MS,
   MAX_PARAMS_BYTES,
@@ -153,7 +154,7 @@ export function validateAndSerializeParams(params: unknown): string {
     throw new RunnerSandboxError('RUNNER_INVALID_INPUT', 'Dispatch params must be a plain object.');
   }
   validateParamsValue(params, 0, new Set());
-  const serialized = `${JSON.stringify(params, null, 2)}\n`;
+  const serialized = `${escapeExtendScriptLineSeparators(JSON.stringify(params, null, 2))}\n`;
   if (Buffer.byteLength(serialized, 'utf8') > MAX_PARAMS_BYTES) {
     throw new RunnerSandboxError('RUNNER_INVALID_INPUT', `Dispatch params exceed ${MAX_PARAMS_BYTES} bytes.`);
   }

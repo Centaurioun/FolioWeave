@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -356,6 +356,145 @@ test('executeGoalATask02NativeExperiment refuses output directories outside .loc
   }
 });
 
+test('createOsascriptAppleEventRunner serializes U+2028/U+2029 params that parse cleanly in ES3 host runtime without JSON global', async () => {
+  const base = realpathSync(mkdtempSync(path.join(tmpdir(), 'fw-es3-host-')));
+  const runDir = path.join(base, 'run');
+  const binDir = path.join(base, 'bin');
+  const stubBin = path.join(binDir, 'stub-osascript');
+  await mkdir(runDir, { mode: 0o700 });
+  await mkdir(binDir, { mode: 0o700 });
+  await writeFile(stubBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await chmod(stubBin, 0o755);
+
+  const host = createMockExtendScriptHost();
+
+  const stubSpawn = (() => {
+    const child = new EventEmitter() as EventEmitter & {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      stderr: PassThrough;
+      pid: number;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      kill: () => boolean;
+    };
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.pid = 54321;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.kill = () => true;
+
+    setImmediate(async () => {
+      child.emit('spawn');
+      try {
+        const bootstrapPath = path.join(runDir, '01-es3-preflight-bootstrap.jsx');
+        const bootstrapText = await readFile(bootstrapPath, 'utf8');
+        let runtimeStdout = '';
+
+        class DiskFile {
+          readonly fsName: string;
+          encoding = 'UTF-8';
+          lineFeed = 'Unix';
+          constructor(inputPath: string | DiskFile) {
+            this.fsName = typeof inputPath === 'string' ? inputPath : inputPath.fsName;
+          }
+          get exists(): boolean {
+            try {
+              readFileSync(this.fsName);
+              return true;
+            } catch {
+              return false;
+            }
+          }
+          open(): boolean {
+            return true;
+          }
+          read(): string {
+            return readFileSync(this.fsName, 'utf8');
+          }
+          write(content: string): void {
+            writeFileSync(this.fsName, content, 'utf8');
+          }
+          close(): void {
+            // no-op
+          }
+        }
+
+        const sandbox: Record<string, unknown> = {
+          JSON: undefined,
+          app: host.app,
+          File: DiskFile,
+          $: {
+            evalFile(fileObj: DiskFile) {
+              const code = readFileSync(fileObj.fsName, 'utf8');
+              runtimeStdout = String(runInNewContext(code, sandbox, { timeout: 2000 }));
+            },
+          },
+          UserInteractionLevels: { NEVER_INTERACT: 'NEVER_INTERACT' },
+          MeasurementUnits: { POINTS: 'POINTS' },
+          SaveOptions: { NO: 'NO' },
+          NothingEnum: { NOTHING: Symbol('NOTHING') },
+          Date,
+          Math,
+          String,
+          Number,
+          Boolean,
+          Array,
+          Object,
+          RegExp,
+          Error,
+          isNaN,
+          isFinite,
+        };
+
+        runInNewContext(bootstrapText, sandbox, { timeout: 2000 });
+        child.stdout.end(`${runtimeStdout}\n`);
+        child.stderr.end();
+        child.exitCode = 0;
+        child.emit('close', 0, null);
+      } catch (err) {
+        child.stderr.end(String(err));
+        child.exitCode = 1;
+        child.emit('close', 1, null);
+      }
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  try {
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: stubBin,
+      allowedBinaries: [stubBin],
+      hostRuntimeJsxPath: DEFAULT_HOST_RUNTIME_JSX_PATH,
+      spawn: stubSpawn,
+    });
+
+    const out = await runner({
+      runDir,
+      stepName: '01-es3-preflight',
+      params: {
+        operation: 'preflight-host',
+        editorialNote: 'Örnek\u2028satır\u2029sonu İstanbul',
+      },
+      timeoutMs: 2500,
+    });
+
+    assert.equal(out.parsedResult.ok, true);
+    assert.equal(out.parsedResult.operation, 'preflight-host');
+
+    const paramsOnDisk = await readFile(out.paramsPath, 'utf8');
+    assert.equal(paramsOnDisk.includes('\u2028'), false);
+    assert.equal(paramsOnDisk.includes('\u2029'), false);
+    assert.equal(paramsOnDisk.includes('\\u2028'), true);
+    assert.equal(paramsOnDisk.includes('\\u2029'), true);
+  } finally {
+    host.cleanup();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 async function createPostDispatchRunnerFixture(prefix: string) {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), prefix)));
   const runDir = path.join(base, 'run');
@@ -457,6 +596,62 @@ test('createOsascriptAppleEventRunner wraps malformed post-dispatch result JSON 
     await assert.rejects(() => lock.release(), HostLockStateError);
     const onDisk = JSON.parse(await readFile(lockPath, 'utf8')) as HostLockPayload;
     assert.equal(onDisk.state, 'unknown-outcome');
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('createOsascriptAppleEventRunner wraps missing IPC result file after exit 0 as RUNNER_PROCESS_FAILED and never emits refused', async () => {
+  const fx = await createPostDispatchRunnerFixture('fw-runner-missing-result-');
+  try {
+    const lockPath = path.join(fx.base, 'host.lock');
+    const lock = await acquireDurableHostLock('job-missing-result', {
+      lockFilePath: lockPath,
+      heartbeatIntervalMs: 0,
+    });
+    const events: RunnerLifecycleEvent[] = [];
+
+    const stubSpawn = (() => {
+      const child = fx.makeChild(71003);
+      setImmediate(async () => {
+        child.emit('spawn');
+        const resultPath = path.join(fx.runDir, '02-missing-result.json');
+        await unlink(resultPath);
+        child.stdout.end('OK\n');
+        child.stderr.end();
+        child.exitCode = 0;
+        child.emit('close', 0, null);
+      });
+      return child;
+    }) as unknown as typeof import('node:child_process').spawn;
+
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      durableLock: lock,
+      spawn: stubSpawn,
+      onLifecycle: (ev) => {
+        events.push(ev);
+      },
+    });
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '02-missing', params: { operation: 'preflight-host' }, timeoutMs: 2500 }),
+      (err: unknown) => {
+        assert(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_PROCESS_FAILED');
+        assert.match(err.message, /Failed to verify IPC result file/);
+        return true;
+      },
+    );
+
+    const states = events.map((e) => e.state);
+    assert.deepEqual(states, ['preflight-validated', 'locked', 'dispatched', 'unknown-outcome']);
+    assert.equal(states.includes('refused'), false, 'post-dispatch missing result must never emit refused');
+    assert.equal(lock.state, 'unknown-outcome');
+    assert.equal(lock.isReleased, false);
   } finally {
     await fx.cleanup();
   }

@@ -497,6 +497,9 @@ export async function runComposedIdmlPreDispatchGate(input: {
     maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
     maxEntries: 1500,
     maxCompressionRatio: 120,
+  }, {
+    entryFilter: (entry) => entry.path === targetStory.filePath,
+    copyStoreEntries: false,
   });
   const storyEntry = entries.get(targetStory.filePath);
   if (!storyEntry) throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);

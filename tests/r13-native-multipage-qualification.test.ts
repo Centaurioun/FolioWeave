@@ -68,6 +68,7 @@ import {
   createMockExtendScriptHost,
   type MockExtendScriptFaultInjection,
 } from './helpers/extendscript-vm-harness.ts';
+import { createFakePopplerBinaries } from './helpers/fake-poppler-binaries.ts';
 
 
 // Validation-only cases receive a runner that fails closed if reached.
@@ -595,7 +596,7 @@ test('R13 M5 Test 1: buildTurkishMultiPageSyntheticPair determinism, 3-page layo
     u201Flow.orderedFrameIds,
     pair1.overflowLayout.frameAssignments.map((a) => a.frameId),
   );
-  assert.deepEqual(u201Flow.orderedFrameIds, ['tf_article_1', 'cont-frame-1', 'cont-frame-2']);
+  assert.deepEqual(u201Flow.orderedFrameIds, ['tf_article_1', 'cont-u201-frame-1', 'cont-u201-frame-2']);
 
   // Fonts.xml & Preferences.xml registration + Georgia/Arial only
   const zip = await JSZip.loadAsync(pair1.composedIdmlBuffer);
@@ -818,7 +819,7 @@ test('R13 M5 Test 2: Full 12-step Ruling 13 workflow via HTTP admission -> CLI -
     assert.equal(mapping.frameMappings.length, 3);
     assert.deepEqual(
       mapping.frameMappings.map((m) => m.idmlFrameId),
-      ['tf_article_1', 'cont-frame-1', 'cont-frame-2'],
+      ['tf_article_1', 'cont-u201-frame-1', 'cont-u201-frame-2'],
     );
     assert.deepEqual(
       mapping.frameMappings.map((m) => m.nativePageIndex),
@@ -2375,23 +2376,15 @@ test('R15 Case 1: forged custom inspector or untrusted popplerSearchDirs claimin
 
   // 1d. Custom popplerSearchDirs pointing to fake pdfinfo/pdftotext binaries exiting 0 ALSO withholds AUTHENTICATED_POPPLER_BRAND
   const fakeBinDir = path.join(h.root, 'fake-poppler-ok');
-  await mkdir(fakeBinDir, { recursive: true, mode: 0o700 });
-  const fakePagesTxtPath = path.join(h.root, 'fake-pages.txt');
-  await writeFile(
-    fakePagesTxtPath,
-    [
+  await createFakePopplerBinaries({
+    binDir: fakeBinDir,
+    pagesJsonPath: path.join(h.root, 'fake-pages.json'),
+    pagesText: [
       expectedParagraphs.slice(0, 7).join('\n'),
       expectedParagraphs.slice(7, 14).join('\n'),
       expectedParagraphs.slice(14).join('\n'),
-    ].join('\f'),
-    'utf8',
-  );
-  const fakePdfInfo = path.join(fakeBinDir, 'pdfinfo');
-  const fakePdfToText = path.join(fakeBinDir, 'pdftotext');
-  await writeFile(fakePdfInfo, '#!/bin/sh\necho "Pages:          3"\nexit 0\n', 'utf8');
-  await writeFile(fakePdfToText, `#!/bin/sh\ncat "${fakePagesTxtPath}"\nexit 0\n`, 'utf8');
-  await chmod(fakePdfInfo, 0o755);
-  await chmod(fakePdfToText, 0o755);
+    ],
+  });
 
   const untrustedDirReceipt = await exportNativePdfProof({
     runDir: tmpRunDir,

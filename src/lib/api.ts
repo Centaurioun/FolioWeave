@@ -100,11 +100,95 @@ export interface HealthResponse {
   }>;
 }
 
+export interface TurkishTypographyDiagnosticSummary {
+  code:
+    | 'NON_NFC_TURKISH_DIACRITIC'
+    | 'TURKISH_CASE_FOLD_SENSITIVITY_DETECTED'
+    | 'CONSECUTIVE_SOFT_HYPHENS'
+    | 'MISPLACED_SOFT_HYPHEN_BOUNDARY'
+    | 'APOSTROPHE_HYPHEN_SEQUENCE';
+  severity: 'warning' | 'info';
+  detail: string;
+  offset?: number;
+}
+
+export interface TurkishTypographyAuditSummary {
+  schemaVersion: string;
+  locale: 'tr-TR';
+  sourceSha256: string;
+  isNfcNormalized: boolean;
+  nonNfcSequenceCount: number;
+  diacriticCounts: {
+    ç: number;
+    ğ: number;
+    ı: number;
+    İ: number;
+    ö: number;
+    ş: number;
+    ü: number;
+  };
+  caseFolding: {
+    turkishLowerDiffersFromDefault: boolean;
+    turkishUpperDiffersFromDefault: boolean;
+    trRoundTripPreserved: boolean;
+  };
+  hyphenation: {
+    softHyphenCount: number;
+    consecutiveSoftHyphenCount: number;
+    boundarySoftHyphenCount: number;
+    hardHyphenCount: number;
+  };
+  diagnostics: TurkishTypographyDiagnosticSummary[];
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+}
+
+export interface ScriptDirectionDiagnosticSummary {
+  code:
+    | 'RTL_CONTENT_WITHOUT_EXPLICIT_DIRECTION'
+    | 'MIXED_SCRIPT_BIDI_REVIEW_REQUIRED'
+    | 'DIRECTION_MISMATCH_DECLARED_LTR_DETECTED_RTL'
+    | 'DIRECTION_MISMATCH_DECLARED_RTL_DETECTED_LTR';
+  severity: 'warning' | 'info';
+  detail: string;
+}
+
+export interface ScriptDirectionalitySummary {
+  schemaVersion: string;
+  declaredDirection: 'ltr' | 'rtl' | 'auto' | 'mixed' | null;
+  detectedDirection: 'ltr' | 'rtl' | 'mixed' | 'neutral';
+  resolvedDirection: 'ltr' | 'rtl' | 'mixed';
+  counts: {
+    latinChars: number;
+    turkishSpecificChars: number;
+    arabicChars: number;
+    hebrewChars: number;
+    rtlTotalChars: number;
+  };
+  requiresExplicitDirectionMetadata: boolean;
+  reviewRequired: boolean;
+  diagnostics: ScriptDirectionDiagnosticSummary[];
+  proseUnchanged: true;
+  nativeLayoutVerified: false;
+}
+
+export interface ArticleTypographyDirectionAudit {
+  articleId: string;
+  sourceFileId: string;
+  sourceSha256: string;
+  turkishTypography: TurkishTypographyAuditSummary;
+  scriptDirectionality: ScriptDirectionalitySummary;
+  proseUnchanged: true;
+  nativeHyphenationVerified: false;
+  nativeLayoutVerified: false;
+}
+
 export interface WorkspaceSnapshot {
   project: ProjectRecord;
   files: UploadedFileRecord[];
   idmlReports: Record<string, IdmlInspectionReport>;
   articles: StructuredArticle[];
+  articleTypographyAudits?: Record<string, ArticleTypographyDirectionAudit>;
   issuePlans: VersionedIssuePlan[];
   issueCompositions: IssueCompositionRecord[];
   designProfile: DesignProfile;
@@ -337,6 +421,7 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
     artifact?: { artifactId: string; sha256: string; sizeBytes: number } | null;
     artifactStorage?:
       | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
@@ -356,6 +441,7 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        typographyAudit?: ArticleTypographyDirectionAudit;
         artifact?: { artifactId: string; sha256: string; sizeBytes: number } | null;
         artifactStorage?:
           | { status: 'stored'; artifactId: string; alreadyPresent?: boolean }
@@ -399,6 +485,7 @@ export const api = {
     file: UploadedFileRecord;
     idmlReport?: IdmlInspectionReport;
     article?: StructuredArticle;
+    typographyAudit?: ArticleTypographyDirectionAudit;
   }> {
     return apiFetch(`/api/projects/${encodeURIComponent(projectId)}/fixtures`, {
       method: 'POST',
@@ -409,6 +496,7 @@ export const api = {
         file: UploadedFileRecord;
         idmlReport?: IdmlInspectionReport;
         article?: StructuredArticle;
+        typographyAudit?: ArticleTypographyDirectionAudit;
       }>(r)
     );
   },
