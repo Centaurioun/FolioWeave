@@ -1,7 +1,9 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {join} from 'node:path';
-import {mkdtemp,realpath,writeFile,rm,rename} from 'node:fs/promises';
+import {homedir} from 'node:os';
+import {join,resolve,sep} from 'node:path';
+import type {Stats} from 'node:fs';
+import {lstat,mkdtemp,realpath,writeFile,rm,rename} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {z} from 'zod';
 import {inspectExportedPdfFile,hasAuthenticatedPopplerBrand} from '../../../packages/native-bridge/src/r05/pdf-inspector.ts';
@@ -10,6 +12,45 @@ import {printSource} from './word-print-source.ts';
 const execute=promisify(execFile);
 const limit=128*1024*1024;
 const schema=z.object({path:z.string().min(1),sourceSha256:z.string().regex(/^[a-f0-9]{64}$/),outputDirectory:z.string().min(1)}).strict();
+
+function isSafeOutputDirectoryStat(stat:Stats):boolean {
+  if(!stat.isDirectory()||stat.isSymbolicLink()) return false;
+  if((stat.mode&0o022)!==0) return false;
+  return process.getuid===undefined||stat.uid===process.getuid();
+}
+
+function pathsOverlap(first:string,second:string):boolean {
+  if(first===second) return true;
+  const firstPrefix=first.endsWith(sep)?first:first+sep;
+  const secondPrefix=second.endsWith(sep)?second:second+sep;
+  return first.startsWith(secondPrefix)||second.startsWith(firstPrefix);
+}
+
+async function resolveRootPath(target:string):Promise<string> {
+  const absolute=resolve(target);
+  try {
+    return await realpath(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+async function workspaceDataRoots():Promise<string[]> {
+  const candidates=[join(homedir(),'.local','share','folioweave')];
+  const configured=process.env.FOLIOWEAVE_DATA_DIR?.trim();
+  if(configured) candidates.push(configured);
+  return Promise.all(candidates.map(resolveRootPath));
+}
+
+async function validateOutputDirectory(outputDirectory:string):Promise<string> {
+  if(outputDirectory.includes('\0')) throw Error('WORD_PRINT_OUTPUT_DIRECTORY');
+  const stat=await lstat(outputDirectory).catch(()=>null);
+  if(!stat||!isSafeOutputDirectoryStat(stat)) throw Error('WORD_PRINT_OUTPUT_DIRECTORY');
+  const canonical=await realpath(outputDirectory);
+  const roots=await workspaceDataRoots();
+  if(roots.some(root=>pathsOverlap(canonical,root))) throw Error('WORD_PRINT_OUTPUT_DIRECTORY');
+  return canonical;
+}
 
 async function render(dir:string, source:Buffer) {
   const file=join(dir,'source.docx');
@@ -39,10 +80,11 @@ async function pageRecord(dir:string,page:number,expected:string) {
 // Every rendered page is a review candidate, never native composition evidence.
 export async function wordPrint(input:unknown) {
   const spec=schema.parse(input);
+  const outputRoot=await validateOutputDirectory(spec.outputDirectory);
   const original=await readBounded({path:spec.path,limit:25*1024*1024});
   if(sha256Hex(original)!==spec.sourceSha256) throw Error('WORD_PRINT_SOURCE_CHANGED');
   const {bytes,audit}=await printSource(original);
-  const root=await mkdtemp(join(await realpath(spec.outputDirectory),'word-pages-'));
+  const root=await mkdtemp(join(outputRoot,'word-pages-'));
   const dir=await mkdtemp(join(root,'.render-'));
   try {
     const checked=await render(dir,bytes);
