@@ -19,6 +19,8 @@ import {
 interface ManuscriptLibraryViewProps {
   projectId?: string | null;
   onImportFolder?: ImportFolder;
+  focusFolder?: boolean;
+  onReviewImport?: () => void;
   articles: StructuredArticle[];
   selectedArticleId: string | null;
   onSelectArticle: (articleId: string) => void;
@@ -34,6 +36,8 @@ interface ManuscriptLibraryViewProps {
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   projectId,
   onImportFolder,
+  focusFolder,
+  onReviewImport,
   articles,
   selectedArticleId,
   onSelectArticle,
@@ -77,13 +81,13 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>
           <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
-            04. İçerik Kütüphanesi ve DOCX Kaynak Blok Denetimi
+            04. İçerik Kütüphanesi
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
-            Makale Yazmaları ve Kayıp Muhasebesi (Loss Accounting)
+            Yazılar ve kaynak dosyalar
           </h1>
           <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
-            Word (<code className="font-mono text-xs">.docx</code>) belgelerinden paragraf sırası ve kaynak blok kimlikleri (<code className="font-mono text-xs">block-1</code>, <code className="font-mono text-xs">block-2</code>) korunarak ayrıştırılan gerçek içerik. Kaynak metin asla sessizce yeniden yazılmaz.
+            Klasörü veya tek bir Word belgesini seçin. Dizgiden önce eksik içerik ve biçim uyarılarını inceleyin.
           </p>
         </div>
 
@@ -107,7 +111,8 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
       </div>
 
       {projectId && onImportFolder && (
-        <IssueFolderImport key={projectId} projectId={projectId} onImport={onImportFolder} disabled={isBusy} />
+        <IssueFolderImport key={projectId} projectId={projectId} onImport={onImportFolder} disabled={isBusy}
+          focusFolder={focusFolder} onReviewImport={onReviewImport} />
       )}
 
       {projectId && currentArticle && (

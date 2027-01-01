@@ -9,7 +9,7 @@ import {
   type VerifiedFileIdentity,
 } from '../backup-verifier.ts';
 import {
-  APP_STORE_ROOTS,
+  applicationStoreRoots,
   RESTORED_AUDIT_ARCHIVE_DIR,
   SOURCES,
   WORKSPACE,
@@ -243,13 +243,13 @@ export async function sealStagedLocalRestore(
 }
 
 async function scanApplicationStorePaths(params: {
+  stores: readonly string[];
   rootDir: string;
-  storeRoots: readonly string[];
   maxFiles: number;
   validatePath: (relativePath: string) => void;
   label: string;
 }): Promise<Set<string>> {
-  const { rootDir, storeRoots, maxFiles, validatePath, label } = params;
+  const { rootDir, stores, maxFiles, validatePath, label } = params;
   const paths = new Set<string>();
 
   async function visit(currentPath: string, relativePath: string): Promise<void> {
@@ -270,7 +270,7 @@ async function scanApplicationStorePaths(params: {
     }
   }
 
-  for (const storeRoot of storeRoots) {
+  for (const storeRoot of stores) {
     await visit(join(rootDir, storeRoot), storeRoot);
   }
   return paths;
@@ -344,19 +344,16 @@ export async function sealStagedApplicationRestore(
   const hasRestoredAudit = request.expectedFiles.some(
     (entry) => entry.path.startsWith(`${RESTORED_AUDIT_ARCHIVE_DIR}/`),
   );
-  const storeRoots = hasRestoredAudit
-    ? [...APP_STORE_ROOTS, RESTORED_AUDIT_ARCHIVE_DIR]
-    : [...APP_STORE_ROOTS];
-  const expectedRootEntries = request.restoreState
-    ? [...storeRoots, request.restoreState.relativePath]
-    : [...storeRoots];
+  const baseStores = applicationStoreRoots(request.expectedFiles);
+  const stores = hasRestoredAudit ? [...baseStores, RESTORED_AUDIT_ARCHIVE_DIR] : baseStores;
+  const expectedRootEntries = request.restoreState ? [...stores, request.restoreState.relativePath] : stores;
   if (!hasExactSortedEntries(await readdir(request.rootDir), expectedRootEntries)) {
     throw new Error(`${errorPrefix}: unexpected or missing root entries`);
   }
 
   const onDiskPaths = await scanApplicationStorePaths({
+    stores,
     rootDir: request.rootDir,
-    storeRoots,
     maxFiles: request.maxFiles,
     validatePath: request.validatePath,
     label,
@@ -449,11 +446,11 @@ export function collectSealedIdentities(
   anchorPaths: readonly string[],
 ): SealedRestoreAnchor[] {
   const anchors: SealedRestoreAnchor[] = [];
+  const present = new Set(files.map(file => file.path));
   for (const relPath of anchorPaths) {
-    const file = files.find((entry) => entry.path === relPath);
     const identity = expectedIdentities.get(relPath);
     const digest = verifiedDigests.get(relPath);
-    if (!file || !identity || !digest) continue;
+    if (!present.has(relPath) || !identity || !digest) continue;
     anchors.push({
       relativePath: relPath,
       expected: {

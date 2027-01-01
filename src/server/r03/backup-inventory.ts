@@ -6,14 +6,14 @@ import {
   type ClassifiedSourceBlobEntries,
 } from '../project-store-contract.ts';
 import {
-  APP_DISPOSITIONS,
-  APP_STORE_ROOTS,
+  applicationDispositions,
+  applicationStoreRoots,
   APPLICATION_MANIFEST,
   ApplicationManifestSchema,
   AUDIT_ARCHIVE_DIR,
   BACKUP_MANIFEST,
   BackupManifestSchema,
-  LEGACY_APP_DISPOSITIONS,
+  legacyApplicationDispositions,
   MAX_MANIFEST_BYTES,
   SOURCES,
   WORKSPACE,
@@ -190,17 +190,16 @@ export async function validateLocalBackupInventory(
   return manifest;
 }
 
-async function verifyApplicationPayloadDirectories(payload: string): Promise<void> {
+async function verifyApplicationPayloadDirectories(payload: string, manifest: ApplicationManifest): Promise<void> {
+  const roots = applicationStoreRoots(manifest.files);
   await requirePrivateDirectory(payload, 'application backup payload');
   const entries = (await readdir(payload)).sort();
   const hasAuditArchive = entries.includes(AUDIT_ARCHIVE_DIR);
-  const expectedDirs = hasAuditArchive
-    ? [...APP_STORE_ROOTS, AUDIT_ARCHIVE_DIR]
-    : [...APP_STORE_ROOTS];
+  const expectedDirs = hasAuditArchive ? [...roots, AUDIT_ARCHIVE_DIR] : [...roots];
   if (!hasExactSortedEntries(entries, expectedDirs)) {
     throw new Error('Application backup payload has missing or unexpected store roots');
   }
-  for (const storeRoot of APP_STORE_ROOTS) {
+  for (const storeRoot of roots) {
     await requirePrivateDirectory(join(payload, storeRoot), `${storeRoot} backup store`);
   }
   if (hasAuditArchive) {
@@ -210,10 +209,10 @@ async function verifyApplicationPayloadDirectories(payload: string): Promise<voi
 
 function isSupportedDispositionSet(manifest: ApplicationManifest): boolean {
   const serialized = JSON.stringify(manifest.stores);
-  if (serialized === JSON.stringify(APP_DISPOSITIONS)) return true;
+  if (serialized === JSON.stringify(applicationDispositions(manifest.productionRecovery))) return true;
   const hasAuditFiles = manifest.files.some((file) => file.path.startsWith(`${AUDIT_ARCHIVE_DIR}/`));
   if (hasAuditFiles) return false;
-  return serialized === JSON.stringify(LEGACY_APP_DISPOSITIONS);
+  return serialized === JSON.stringify(legacyApplicationDispositions(manifest.productionRecovery));
 }
 
 function assertValidApplicationManifest(request: {
@@ -264,7 +263,7 @@ export async function validateApplicationBackupInventory(
     throw new Error('Application backup has inconsistent size metadata');
   }
   const payload = join(backup, 'payload');
-  await verifyApplicationPayloadDirectories(payload);
+  await verifyApplicationPayloadDirectories(payload, manifest);
   const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
   if (!hasExactManifestPathParity({ onDiskPaths, manifestedPaths: seen, expectedCount: manifest.files.length })) {
     throw new Error('Application backup payload is incomplete or contains unmanifested files');

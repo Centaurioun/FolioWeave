@@ -11,13 +11,14 @@ import {
   AUDIT_ARCHIVE_DIR,
   AUDIT_ARCHIVE_FILES,
   HASH,
+  PRODUCTION_RECOVERY,
   RESTORED_AUDIT_ARCHIVE_DIR,
   SOURCE_ID,
   SOURCES,
   WORKSPACE,
 } from './backup-contracts.ts';
 
-const APP_STORE_ROOT_SET: ReadonlySet<string> = new Set(APP_STORE_ROOTS);
+const APP_STORE_ROOT_SET: ReadonlySet<string> = new Set([...APP_STORE_ROOTS, PRODUCTION_RECOVERY]);
 const AUDIT_ARCHIVE_FILE_SET: ReadonlySet<string> = new Set(AUDIT_ARCHIVE_FILES);
 const ARTIFACT_OBJECT_KINDS = new Set(['source', 'derivative', 'report']);
 const ARTIFACT_BLOB_PATTERN = /^art_[a-f0-9-]{36}\.blob$/;
@@ -75,10 +76,15 @@ function isValidAuditArchiveFilePath(parts: string[]): boolean {
   return parts.length === 1 && AUDIT_ARCHIVE_FILE_SET.has(parts[0]!);
 }
 
+function isValidProductionRecoveryFilePath(parts: string[]): boolean {
+  return parts.length === 1 && /^[a-f0-9]{64}\.(?:history\.json|blob)$/.test(parts[0]!);
+}
+
 const APPLICATION_STORE_VALIDATORS: ReadonlyMap<string, (parts: string[]) => boolean> = new Map([
   ['projects-v1', isValidProjectsFilePath],
   ['artifacts-v1', isValidArtifactsFilePath],
   ['native-jobs-v1', isValidNativeJobsFilePath],
+  [PRODUCTION_RECOVERY, isValidProductionRecoveryFilePath],
   [AUDIT_ARCHIVE_DIR, isValidAuditArchiveFilePath],
 ]);
 
@@ -86,6 +92,7 @@ const RESTORED_STORE_VALIDATORS: ReadonlyMap<string, (parts: string[]) => boolea
   ['projects-v1', isValidProjectsFilePath],
   ['artifacts-v1', isValidArtifactsFilePath],
   ['native-jobs-v1', isValidNativeJobsFilePath],
+  [PRODUCTION_RECOVERY, isValidProductionRecoveryFilePath],
   [RESTORED_AUDIT_ARCHIVE_DIR, isValidAuditArchiveFilePath],
 ]);
 

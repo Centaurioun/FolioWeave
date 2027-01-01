@@ -24,6 +24,28 @@ export const AUDIT_ARCHIVE_FILES = [
   APPROVAL_CLAIMS_AUDIT_FILE,
 ] as const;
 
+export const PRODUCTION_RECOVERY = 'production-recovery-v1';
+
+export function applicationStoreRoots(files: readonly BackupPayloadFileEntry[]): readonly string[] {
+  return files.some(file => file.path.startsWith(PRODUCTION_RECOVERY + '/'))
+    ? [...APP_STORE_ROOTS, PRODUCTION_RECOVERY] : APP_STORE_ROOTS;
+}
+
+const ProductionRecoverySchema = z.object({
+  validationStatus: z.literal('inventory-verified'),
+  scope: z.literal('recipes-stage-history-and-ledger-bound-drafts'),
+  replayAllowed: z.literal(false),
+  nativeReopenRequired: z.literal(true),
+  recipes: z.number().int().positive().max(DEFAULT_MAX_FILES),
+  stageLedgers: z.number().int().nonnegative().max(DEFAULT_MAX_FILES),
+  interruptedRuns: z.number().int().nonnegative().max(DEFAULT_MAX_FILES),
+  historicalPlanVersions: z.number().int().nonnegative().max(DEFAULT_MAX_FILES),
+  draftBlobs: z.number().int().nonnegative().max(DEFAULT_MAX_FILES),
+  workspaceSha256: z.string().regex(HASH),
+  inventorySha256: z.string().regex(HASH),
+}).strict();
+export type ProductionRecovery = z.infer<typeof ProductionRecoverySchema>;
+
 export const LEGACY_APP_DISPOSITIONS = [
   { id: 'projects', disposition: 'included-and-validated' },
   { id: 'artifacts', disposition: 'included-and-validated' },
@@ -52,6 +74,18 @@ export const APP_DISPOSITIONS = [
   { id: 'external-configured-stores', disposition: 'excluded-not-under-data-root' },
   { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
 ] as const;
+
+export function applicationDispositions(recovery?: ProductionRecovery) {
+  return recovery
+    ? [...APP_DISPOSITIONS, { id: PRODUCTION_RECOVERY, disposition: 'included-history-only-no-replay' }]
+    : APP_DISPOSITIONS;
+}
+
+export function legacyApplicationDispositions(recovery?: ProductionRecovery) {
+  return recovery
+    ? [...LEGACY_APP_DISPOSITIONS, { id: PRODUCTION_RECOVERY, disposition: 'included-history-only-no-replay' }]
+    : LEGACY_APP_DISPOSITIONS;
+}
 
 export const ExecutionAuthorityAuditRunSchema = z.object({
   runId: z.string().min(1).max(200),
@@ -151,11 +185,16 @@ export const ApplicationManifestSchema = z.object({
   createdAt: z.string().datetime(),
   fileCount: z.number().int().positive().max(DEFAULT_MAX_FILES),
   totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
+  productionRecovery: ProductionRecoverySchema.optional(),
   stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict())
     .min(LEGACY_APP_DISPOSITIONS.length)
-    .max(APP_DISPOSITIONS.length),
+    .max(APP_DISPOSITIONS.length + 1),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
-}).strict();
+}).strict().refine((manifest) => {
+  const currentLength = applicationDispositions(manifest.productionRecovery).length;
+  const legacyLength = legacyApplicationDispositions(manifest.productionRecovery).length;
+  return manifest.stores.length === currentLength || manifest.stores.length === legacyLength;
+});
 
 export type BackupManifest = z.infer<typeof BackupManifestSchema>;
 export type ApplicationManifest = z.infer<typeof ApplicationManifestSchema>;
@@ -169,6 +208,8 @@ export type RestoreFaultPoint =
   | 'after-publish-rename-before-parent-sync';
 
 export interface LocalBackupOptions {
+  /** Cancellation is observed between transfers and before manifest publication or restore rename. */
+  signal?: AbortSignal;
   maxBytes?: number;
   maxFiles?: number;
   now?: () => Date;
@@ -181,11 +222,29 @@ export interface LocalBackupOptions {
   fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
 
+export function checkTransferCancellation(options: LocalBackupOptions): void {
+  options.signal?.throwIfAborted();
+}
+
+export function withTransferCancellation<T extends LocalBackupOptions>(options: T): T {
+  const { signal, onFileHashed } = options;
+  if (!signal) return options;
+  signal.throwIfAborted();
+  return {
+    ...options,
+    onFileHashed(event: Parameters<NonNullable<LocalBackupOptions['onFileHashed']>>[0]) {
+      onFileHashed?.(event);
+      signal.throwIfAborted();
+    },
+  };
+}
+
 export interface LocalBackupResult {
   backupId: string;
   fileCount: number;
   totalBytes: number;
   manifestPath: string;
+  productionRecovery?: ProductionRecovery;
   /** Present for restores; records source-byte verification separately from repository-load validation. */
   projectStoreVerification?: {
     verifiedBlobTotalBytes: number;
