@@ -867,7 +867,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
         <IssuePlanCandidateReviewDrawer
           isOpen={isCandidateDrawerOpen}
           preview={optimizationPreview}
-          currentPlanVersion={plan.version}
+          savedPlan={plan}
           externalPlanChanged={externalPlanChanged}
           previewInputKey={previewInputKey}
           currentInputKey={currentPreviewInputKey}

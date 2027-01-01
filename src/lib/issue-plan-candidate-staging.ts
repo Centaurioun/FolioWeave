@@ -2,7 +2,9 @@ import type {
   AlternativeIssuePlanProposal,
   IssuePlanArticleItem,
   IssueSectionConstraint,
+  VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
+import { collectAffectedSectionIds } from './issue-plan-section-membership.ts';
 
 export interface OptimizePreviewDraftInputs {
   issueTitle: string;
@@ -84,15 +86,22 @@ export function serializeOptimizePreviewInputs(inputs: OptimizePreviewDraftInput
   );
 }
 
-function findMissingLockedArticles(
+function checkLockedArticles(
   currentItems: ReadonlyArray<IssuePlanArticleItem>,
-  keptArticleIds: ReadonlySet<string>
+  candidateArticles: ReadonlyArray<IssuePlanArticleItem>
 ): { missingLockedArticleIds: string[]; issues: string[] } {
   const missingLockedArticleIds: string[] = [];
   const issues: string[] = [];
 
+  const keptArticleIds = new Set(candidateArticles.map((item) => item.articleId));
   for (const currentItem of currentItems) {
-    if (!currentItem.locked || keptArticleIds.has(currentItem.articleId)) {
+    if (!currentItem.locked) continue;
+    if (keptArticleIds.has(currentItem.articleId)) {
+      // Staging assigns ordinals by array order, independently of the declared position.
+      const atPosition = candidateArticles[currentItem.position - 1];
+      if (atPosition?.articleId !== currentItem.articleId || !atPosition.locked) {
+        issues.push(`Kilitli makale "${currentItem.articleId}" için ${currentItem.position}. sıra ve kilit korunmalıdır.`);
+      }
       continue;
     }
     missingLockedArticleIds.push(currentItem.articleId);
@@ -175,6 +184,25 @@ function collectPreservedBindings(
   return preservedBindings;
 }
 
+function findTransitionIssues(
+  savedPlan: Pick<VersionedIssuePlan, 'articles' | 'sectionConstraints'>,
+  sectionConstraints: ReadonlyArray<IssueSectionConstraint>,
+  candidateArticles: ReadonlyArray<IssuePlanArticleItem>
+): string[] {
+  const savedSections = savedPlan.sectionConstraints ?? [];
+  // The drawer only stages a normal save. Acknowledging a heuristic is not a reviewed transition.
+  const affectedIds = collectAffectedSectionIds(
+    savedSections, sectionConstraints, savedPlan.articles, candidateArticles
+  );
+  return affectedIds.map((id) => {
+    const saved = savedSections.find((section) => section.sectionId === id)!;
+    const draft = sectionConstraints.find((section) => section.sectionId === id);
+    return saved.locked || draft?.locked
+      ? `"${saved.sectionLabel}" bölümünün kilidini açıp kaydedin. Üyelik değişikliğini ayrıca inceleyin.`
+      : `"${saved.sectionLabel}" bölümündeki üyelik değişikliğini önce bölüm incelemesinde onaylayıp kaydedin. Ardından önizlemeyi yenileyin.`;
+  });
+}
+
 /**
  * Evaluates whether staging a candidate plan preserves section constraints and reports
  * existing IDML story bindings that will be preserved on kept articles.
@@ -182,13 +210,13 @@ function collectPreservedBindings(
 export function evaluateCandidateSectionCompatibility(
   candidate: AlternativeIssuePlanProposal,
   currentItems: ReadonlyArray<IssuePlanArticleItem>,
-  sectionConstraints: ReadonlyArray<IssueSectionConstraint>
+  sectionConstraints: ReadonlyArray<IssueSectionConstraint>,
+  savedPlan: Pick<VersionedIssuePlan, 'articles' | 'sectionConstraints'>
 ): CandidateSectionCompatibilityReport {
   const currentByArticleId = new Map(currentItems.map((item) => [item.articleId, item]));
-  const keptArticleIds = new Set(candidate.plan.articles.map((item) => item.articleId));
   const constraintIds = new Set(sectionConstraints.map((section) => section.sectionId));
 
-  const missingLocked = findMissingLockedArticles(currentItems, keptArticleIds);
+  const missingLocked = checkLockedArticles(currentItems, candidate.plan.articles);
   const unknownSections = findUnknownSections(candidate.plan.articles, constraintIds);
   const emptySections = findEmptySections(candidate.plan.articles, sectionConstraints);
   const preservedBindings = collectPreservedBindings(candidate.plan.articles, currentByArticleId);
@@ -197,6 +225,7 @@ export function evaluateCandidateSectionCompatibility(
     ...missingLocked.issues,
     ...unknownSections.issues,
     ...emptySections.issues,
+    ...findTransitionIssues(savedPlan, sectionConstraints, candidate.plan.articles),
   ];
 
   return {
@@ -302,10 +331,9 @@ export function stageCandidateIntoDraftItems(
   const currentByArticleId = new Map(currentItems.map((item) => [item.articleId, item]));
 
   return candidate.plan.articles.map((candidateItem, index) => {
-    const resolved = resolveStagedBinding(
-      candidateItem,
-      currentByArticleId.get(candidateItem.articleId)
-    );
+    const existing = currentByArticleId.get(candidateItem.articleId);
+    const resolved = resolveStagedBinding(candidateItem, existing);
+    const notes = existing?.notes ?? candidateItem.notes;
 
     return {
       articleId: candidateItem.articleId,
@@ -321,7 +349,7 @@ export function stageCandidateIntoDraftItems(
       bindingStatus: resolved.bindingStatus,
       locked: candidateItem.locked,
       reviewRequired: candidateItem.reviewRequired,
-      ...(candidateItem.notes !== undefined ? { notes: candidateItem.notes } : {}),
+      ...(notes !== undefined ? { notes } : {}),
     };
   });
 }

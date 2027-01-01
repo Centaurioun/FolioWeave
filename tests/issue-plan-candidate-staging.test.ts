@@ -249,7 +249,8 @@ test('evaluateCandidateSectionCompatibility detects empty persisted sections and
   const badReport = evaluateCandidateSectionCompatibility(
     incompatibleCandidate,
     currentItems,
-    constraints
+    constraints,
+    { articles: currentItems, sectionConstraints: constraints }
   );
   assert.equal(badReport.compatible, false);
   assert.deepEqual(badReport.emptySectionIds, ['sec-2']);
@@ -264,7 +265,8 @@ test('evaluateCandidateSectionCompatibility detects empty persisted sections and
   const okReport = evaluateCandidateSectionCompatibility(
     compatibleCandidate,
     currentItems,
-    constraints
+    constraints,
+    { articles: currentItems, sectionConstraints: constraints }
   );
   assert.equal(okReport.compatible, true);
   assert.deepEqual(okReport.issues, []);
@@ -381,4 +383,59 @@ test('evaluateCandidateStagingGate enforces planVersion, externalPlanChanged, in
   });
   assert.equal(badSection.canStage, false);
   assert.equal(badSection.hasSectionIncompatibility, true);
+});
+
+test('staging keeps exact draft notes by article ID, including a deliberately empty note', () => {
+  const current = [
+    makeArticleItem({ articleId: 'a', notes: '  Editör\nnotu  ' }),
+    makeArticleItem({ articleId: 'b', position: 2, notes: '' }),
+    makeArticleItem({ articleId: 'c', position: 3 }),
+  ];
+  const proposal = makeCandidate([...current].reverse().map((item, index) => ({
+    ...item, position: index + 1, notes: 'Planlayıcı açıklaması',
+  })));
+  assert.deepEqual(stageCandidateIntoDraftItems(proposal, current).map((item) => item.notes),
+    ['Planlayıcı açıklaması', '', '  Editör\nnotu  ']);
+});
+
+test('a deferral cannot silently renumber or unlock a pinned article', () => {
+  const before = makeArticleItem({ articleId: 'a' });
+  const pinned = makeArticleItem({ articleId: 'b', position: 2, locked: true });
+  const after = makeArticleItem({ articleId: 'c', position: 3 });
+  const current = [before, pinned, after];
+  const assess = (articles: IssuePlanArticleItem[], deferredArticleIds: string[]) =>
+    evaluateCandidateSectionCompatibility(
+      makeCandidate(articles, { strategy: 'defer-unlocked-overflow', deferredArticleIds }),
+      current, [], { articles: current }
+    );
+  assert.equal(assess([{ ...pinned, position: 1 }, { ...after, position: 2 }], ['a']).compatible, false);
+  // The staging mapper uses array order, even if a candidate still claims the old ordinal.
+  assert.equal(assess([pinned, after], ['a']).compatible, false);
+  assert.equal(assess([before, { ...pinned, locked: false }], ['c']).compatible, false);
+  assert.equal(assess([before, pinned], ['c']).compatible, true);
+});
+
+test('staging a nonempty persisted section with changed membership requires a separate review', () => {
+  const section = { sectionId: 's', sectionLabel: 'Dosya', locked: false };
+  const first = makeArticleItem({ articleId: 'a', sectionId: 's' });
+  const second = makeArticleItem({ articleId: 'b', sectionId: 's', position: 2 });
+  const current = [first, second];
+  const proposal = makeCandidate([first], { strategy: 'defer-unlocked-overflow', deferredArticleIds: ['b'] });
+  for (const locked of [false, true]) {
+    const saved = { articles: current, sectionConstraints: [{ ...section, locked }] };
+    const report = evaluateCandidateSectionCompatibility(proposal, current, [section], saved);
+    assert.equal(report.compatible, false);
+    assert.match(report.issues.join(' '), locked ? /kilidini açıp kaydedin/ : /üyelik değişikliğini/);
+    assert.equal(evaluateCandidateStagingGate({
+      previewPlanVersion: 2, currentPlanVersion: 2, externalPlanChanged: false,
+      previewInputKey: 'same', currentInputKey: 'same', heuristicAcknowledged: true,
+      sectionCompatibility: report,
+    }).canStage, false);
+  }
+  // A draft-only section can still be saved, and reordering members does not change identity.
+  assert.equal(evaluateCandidateSectionCompatibility(proposal, current, [section], { articles: [] }).compatible, true);
+  const reversed = makeCandidate([{ ...second, position: 1 }, { ...first, position: 2 }]);
+  assert.equal(evaluateCandidateSectionCompatibility(reversed, current, [section], {
+    articles: current, sectionConstraints: [section],
+  }).compatible, true);
 });

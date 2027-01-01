@@ -13,6 +13,7 @@ import type {
   IssuePlanArticleItem,
   IssueSectionConstraint,
   StructuredArticle,
+  VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import type { IssuePlanOptimizePreviewResponse } from '../lib/api.ts';
 import {
@@ -33,7 +34,7 @@ type DrawerStep = 1 | 2 | 3;
 export interface IssuePlanCandidateReviewDrawerProps {
   isOpen: boolean;
   preview: IssuePlanOptimizePreviewResponse;
-  currentPlanVersion: number;
+  savedPlan: VersionedIssuePlan;
   externalPlanChanged: boolean;
   previewInputKey: string | null;
   currentInputKey: string;
@@ -451,17 +452,18 @@ function useCandidateGateEvaluation(
         ? evaluateCandidateSectionCompatibility(
             selectedCandidate,
             props.currentItems,
-            props.sectionConstraints
+            props.sectionConstraints,
+            props.savedPlan
           )
         : EMPTY_SECTION_COMPATIBILITY,
-    [selectedCandidate, props.currentItems, props.sectionConstraints]
+    [selectedCandidate, props.currentItems, props.sectionConstraints, props.savedPlan]
   );
 
   const gate = useMemo(
     () =>
       evaluateCandidateStagingGate({
         previewPlanVersion: props.preview.planVersion,
-        currentPlanVersion: props.currentPlanVersion,
+        currentPlanVersion: props.savedPlan.version,
         externalPlanChanged: props.externalPlanChanged,
         previewInputKey: props.previewInputKey,
         currentInputKey: props.currentInputKey,
@@ -472,7 +474,7 @@ function useCandidateGateEvaluation(
     [
       props.preview.planVersion,
       props.preview.inputDigest,
-      props.currentPlanVersion,
+      props.savedPlan.version,
       props.externalPlanChanged,
       props.previewInputKey,
       props.currentInputKey,
@@ -523,7 +525,7 @@ export const IssuePlanCandidateReviewDrawer: React.FC<IssuePlanCandidateReviewDr
         <DrawerHeader closeButtonRef={closeButtonRef} onClose={props.onClose} />
         <DisclosureStrip
           previewPlanVersion={props.preview.planVersion}
-          currentPlanVersion={props.currentPlanVersion}
+          currentPlanVersion={props.savedPlan.version}
           inputDigest={props.preview.inputDigest}
         />
         <DrawerStepper step={selection.step} onSelectStep={selection.setStep} />
@@ -536,7 +538,7 @@ export const IssuePlanCandidateReviewDrawer: React.FC<IssuePlanCandidateReviewDr
             <FreshnessBlockingBanner
               gate={gate}
               previewPlanVersion={props.preview.planVersion}
-              currentPlanVersion={props.currentPlanVersion}
+              currentPlanVersion={props.savedPlan.version}
               externalPlanChanged={props.externalPlanChanged}
               isPreviewing={props.isPreviewing}
               onRerunPreview={props.onRerunPreview}

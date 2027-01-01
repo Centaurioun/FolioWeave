@@ -265,43 +265,42 @@ export class ProjectRepository {
     this.derivedArchetypeCache.clear();
     const blobsDir = path.join(this.dataRoot, 'source-bytes');
     const manifestPath = path.join(this.dataRoot, 'workspace-v1.json');
-    if (readOnly) {
-      requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
-      requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
-    } else {
-      this.assertWritable();
-      ensureWritablePrivateDirectory(this.dataRoot, 'project persistence root');
-      ensureWritablePrivateDirectory(blobsDir, 'project source storage directory');
-    }
-    try {
-      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
-      this.reconcileSourceStorageDirectory();
-      this.initialized = true;
-      this.rememberCommittedWorkspace(parsed);
-      return;
-    } catch (error) {
-      if (readOnly) {
-        this.resetUninitializedState();
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath)) {
-          throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
-        }
-        throw error;
-      }
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || existsSync(manifestPath)) {
-        this.resetUninitializedState();
-        throw error;
-      }
-    }
-
-    if (readOnly) {
-      this.resetUninitializedState();
-      throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
-    }
+    this.prepareWorkspaceDirectories(blobsDir, readOnly);
+    if (this.tryInitializeFromManifest(blobsDir, manifestPath, readOnly)) return;
 
     this.reconcileSourceStorageDirectory();
     await this.seedDemoWorkspace();
     this.initialized = true;
     this.persist();
+  }
+
+  private prepareWorkspaceDirectories(blobsDir: string, readOnly: boolean): void {
+    if (readOnly) {
+      requireExistingPrivateDirectory(this.dataRoot, 'project persistence root');
+      requireExistingPrivateDirectory(blobsDir, 'project source storage directory');
+      return;
+    }
+    this.assertWritable();
+    ensureWritablePrivateDirectory(this.dataRoot, 'project persistence root');
+    ensureWritablePrivateDirectory(blobsDir, 'project source storage directory');
+  }
+
+  private tryInitializeFromManifest(blobsDir: string, manifestPath: string, readOnly: boolean): boolean {
+    try {
+      const parsed = this.loadPersistedWorkspace(blobsDir, manifestPath);
+      this.reconcileSourceStorageDirectory();
+      this.initialized = true;
+      this.rememberCommittedWorkspace(parsed);
+      return true;
+    } catch (error) {
+      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(manifestPath);
+      if (missing && !readOnly) return false;
+      this.resetUninitializedState();
+      if (missing) {
+        throw new WorkspaceNotInitializedError('WORKSPACE_NOT_INITIALIZED: FolioWeave workspace is not initialized (workspace-v1.json manifest is missing); start the application once before launching MCP.');
+      }
+      throw error;
+    }
   }
 
   private async seedDemoWorkspace(): Promise<void> {
