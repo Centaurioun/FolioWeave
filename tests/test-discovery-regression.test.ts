@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   discoverUnitTestFiles,
+  filterBrowserTestFiles,
   getProcessIsolationFlag,
+  isBrowserTestFile,
   parseConcurrency,
   parseRunnerOptions,
   parseShardSpec,
@@ -328,5 +330,111 @@ test('runDiscoveredTests preserves node --import tsx --test with process isolati
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(emptyRepo, { recursive: true, force: true });
+  }
+});
+
+test('browser filter flags partition discovered unit tests cleanly and reject invalid combinations', () => {
+  const discovered = discoverUnitTestFiles(repositoryRoot);
+  const browserOnly = filterBrowserTestFiles(discovered, 'only');
+  const withoutBrowser = filterBrowserTestFiles(discovered, 'exclude');
+
+  assert.deepEqual(browserOnly, ['tests/file-download-security.test.ts']);
+  assert.equal(isBrowserTestFile('tests/file-download-security.test.ts'), true);
+  assert.equal(isBrowserTestFile('tests/core.test.ts'), false);
+  assert.equal(withoutBrowser.includes('tests/file-download-security.test.ts'), false);
+  assert.equal(withoutBrowser.length + browserOnly.length, discovered.length);
+  assert.deepEqual(sortUniquePaths([...withoutBrowser, ...browserOnly]), discovered);
+  assert.deepEqual(filterBrowserTestFiles(discovered), discovered);
+
+  assert.deepEqual(parseRunnerOptions(['--exclude-browser'], {}), {
+    shard: undefined,
+    concurrency: 1,
+    browserFilter: 'exclude',
+  });
+  assert.deepEqual(parseRunnerOptions(['--', '--browser-only', '--concurrency=2'], {}), {
+    shard: undefined,
+    concurrency: 2,
+    browserFilter: 'only',
+  });
+  assert.deepEqual(parseRunnerOptions(['--exclude-browser', '--shard=2/4', '--concurrency=2'], {}), {
+    shard: { index: 2, total: 4 },
+    concurrency: 2,
+    browserFilter: 'exclude',
+  });
+
+  assert.throws(() => parseRunnerOptions(['--exclude-browser', '--exclude-browser'], {}), /duplicate --exclude-browser/i);
+  assert.throws(() => parseRunnerOptions(['--browser-only', '--browser-only'], {}), /duplicate --browser-only/i);
+  assert.throws(() => parseRunnerOptions(['--exclude-browser', '--browser-only'], {}), /cannot combine --exclude-browser and --browser-only/i);
+  assert.throws(() => parseRunnerOptions(['--browser-only', '--exclude-browser'], {}), /cannot combine --exclude-browser and --browser-only/i);
+
+  const cliConflict = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', 'scripts/run-unit-tests.ts', '--exclude-browser', '--browser-only'],
+    { cwd: repositoryRoot, encoding: 'utf8' },
+  );
+  assert.notEqual(cliConflict.status, 0);
+  assert.match(cliConflict.stderr, /cannot combine --exclude-browser and --browser-only/i);
+});
+
+test('runDiscoveredTests applies browserFilter before sharding, fails closed on empty filter, and never installs Playwright inline', () => {
+  const root = createRepository([
+    'tests/alpha.test.ts',
+    'tests/file-download-security.test.ts',
+    'tests/gamma.test.ts',
+  ]);
+  const nonBrowserOnlyRepo = createRepository(['tests/alpha.test.ts']);
+  const previousGithubActions = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = 'true';
+  try {
+    const excludeInvocations: string[][] = [];
+    const excludeStatus = runDiscoveredTests(
+      root,
+      (_command, args) => {
+        excludeInvocations.push(args);
+        return 0;
+      },
+      { browserFilter: 'exclude', concurrency: 2 },
+    );
+    assert.equal(excludeStatus, 0);
+    assert.equal(excludeInvocations.length, 1);
+    assert.deepEqual(excludeInvocations[0].slice(excludeInvocations[0].indexOf('--test') + 1), [
+      'tests/alpha.test.ts',
+      'tests/gamma.test.ts',
+    ]);
+
+    const browserInvocations: string[][] = [];
+    const browserStatus = runDiscoveredTests(
+      root,
+      (_command, args) => {
+        browserInvocations.push(args);
+        return 0;
+      },
+      { browserFilter: 'only', concurrency: 1 },
+    );
+    assert.equal(browserStatus, 0);
+    assert.equal(browserInvocations.length, 1, 'runner must not invoke inline playwright install before tests');
+    assert.deepEqual(browserInvocations[0].slice(browserInvocations[0].indexOf('--test') + 1), [
+      'tests/file-download-security.test.ts',
+    ]);
+
+    let launchedEmptyFilter = false;
+    const emptyFilterStatus = runDiscoveredTests(
+      nonBrowserOnlyRepo,
+      () => {
+        launchedEmptyFilter = true;
+        return 0;
+      },
+      { browserFilter: 'only' },
+    );
+    assert.equal(emptyFilterStatus, 1);
+    assert.equal(launchedEmptyFilter, false);
+  } finally {
+    if (previousGithubActions === undefined) {
+      delete process.env.GITHUB_ACTIONS;
+    } else {
+      process.env.GITHUB_ACTIONS = previousGithubActions;
+    }
+    rmSync(root, { recursive: true, force: true });
+    rmSync(nonBrowserOnlyRepo, { recursive: true, force: true });
   }
 });
