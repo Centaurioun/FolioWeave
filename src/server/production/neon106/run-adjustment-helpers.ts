@@ -8,7 +8,15 @@ import {
 import { loadLayout } from '../../agent-layout.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { IssueError } from '../issue.ts';
-import { lookupPastStep, RUN_STEPS, type PastStepReceipt, type RunSelectionData, type RunStep } from './run-storage.ts';
+import {
+  lookupPastStep,
+  PROPOSAL_RUN_STEPS,
+  type PastStepReceipt,
+  type ProposalRunStep,
+  type RunSelectionData,
+  type RunStep,
+} from './run-storage.ts';
+import { readNativeStageLedger } from './native-run-stages.ts';
 import type { LayoutRef } from './run-step-helpers.ts';
 
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
@@ -31,7 +39,7 @@ function isTerminalIgnoredState(state: PastStepReceipt['state']): boolean {
   return state === 'declined' || state === 'expired' || state === 'stale';
 }
 
-function isValidPriorAppliedStep(receipt: PastStepReceipt, projectId: string, planId: string, stage: RunStep): receipt is ProposalReceipt {
+function isValidPriorAppliedStep(receipt: PastStepReceipt, projectId: string, planId: string, stage: ProposalRunStep): receipt is ProposalReceipt {
   if (receipt.state !== 'applied' || stage === 'compose_idml') return false;
   return receipt.projectId === projectId && receipt.planId === planId;
 }
@@ -49,7 +57,7 @@ async function replayLayoutChange(root: string, receipt: ProposalReceipt, versio
 
 async function readAppliedAdjustment(
   scope: { root: string; selection: RunSelectionData; planId: string },
-  stage: RunStep,
+  stage: ProposalRunStep,
   history: HistoryEntry[],
 ): Promise<ProposalReceipt | undefined> {
   const receipt = await lookupPastStep(scope.root, scope.selection, stage);
@@ -72,7 +80,7 @@ export async function replayAdjustmentHistory<TImages>(ctx: {
   let { base, version, layout, images } = ctx.initial;
   const history: HistoryEntry[] = [];
 
-  for (const stage of RUN_STEPS) {
+  for (const stage of PROPOSAL_RUN_STEPS) {
     const receipt = await readAppliedAdjustment(ctx, stage, history);
     if (!receipt) continue;
     if (stage === 'create_issue') base = receipt.planId;
@@ -130,6 +138,15 @@ async function checkOutstandingRequests(root: string, projectId: string) {
 
   const interrupted = await interruptedRequests(root, projectId);
   if (interrupted.items.length || interrupted.nextCursor) throw new IssueError('REVIEW_INTERRUPTED_REQUESTS');
+}
+
+export async function assertNoActiveNativeStage(root: string, selection: RunSelectionData): Promise<void> {
+  const ledger = await readNativeStageLedger(root, selection);
+  if (!ledger) return;
+  const blocked = Object.values(ledger.stages).some(
+    (rec) => rec && (rec.status === 'running' || rec.status === 'reconciliation-required'),
+  );
+  if (blocked) throw new IssueError('RECONCILE_NATIVE_STAGE_FIRST');
 }
 
 export function applyLayoutChange(

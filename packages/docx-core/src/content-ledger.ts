@@ -1,6 +1,8 @@
+import { parseDocxDocumentBody } from './document-body.ts';
 import crypto from 'node:crypto';
 import {
   openValidatedZipArchive,
+  scanArchiveXmlEntries,
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import type { DocxFidelityRunFormattingHints } from './compiler/ir-types.ts';
@@ -500,7 +502,7 @@ export function buildDocxContentLedgerFromEntries(
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
   const rels = parseRelationships(entries, partPath);
   const document = (archive.parsedDocumentXml ??
-    parseSafeDocxXml<XmlNode[]>(entries.get(partPath)!.buffer, partPath)) as XmlNode[];
+    parseDocxDocumentBody(scanArchiveXmlEntries(entries))) as XmlNode[];
   const body = findDocumentBody(document);
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
   const unsupported: ContentLedgerUnsupportedEntry[] = [];
@@ -550,9 +552,10 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   const archive = openValidatedZipArchive(buffer, limits);
   try {
     if (!archive.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-    const { entries } = await loadDocxLedgerEntries(archive);
+    const { entries, decodedXmlEntries } = await loadDocxLedgerEntries(archive);
+    const parsedDocumentXml = parseDocxDocumentBody(decodedXmlEntries);
     return buildDocxContentLedgerFromEntries(
-      { entries, sourceBytesSha256: digest(buffer), byteLength: buffer.length },
+      { entries, parsedDocumentXml, sourceBytesSha256: digest(buffer), byteLength: buffer.length },
       options,
     );
   } finally {

@@ -10,7 +10,7 @@ import {
   type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
 import { loadDocxXmlEntries } from './docx-archive-loader.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import { parseDocxDocumentBody } from './document-body.ts';
 import { hasParagraphContent } from './paragraph-projection.ts';
 import {
   getChildren,
@@ -218,8 +218,6 @@ export async function parseDocxBuffer(
     archive.close();
   }
 
-  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
-
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
   const relEntries = parseRelationships(entries, 'word/document.xml');
 
@@ -227,7 +225,7 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap(entries, 'word/footnotes.xml', 'footnote');
   const endnoteDataById = loadNoteMap(entries, 'word/endnotes.xml', 'endnote');
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
+  const docTree = parseDocxDocumentBody(decodedXmlEntries);
   const bodyChildren = extractDocumentBodyChildren(docTree);
 
   const state = createDocxAccountingState(relEntries, footnoteDataById, endnoteDataById);
