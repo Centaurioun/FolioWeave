@@ -7,6 +7,7 @@ import { probeProcessState } from '../../packages/native-bridge/src/durable-host
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
 import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
 import type { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
+import { reloadNativeJobStore, type NativeJobStore } from '../../src/server/native-job-store.js';
 
 type Quiescence = NonNullable<Parameters<typeof reconcileJob>[1]>['operatorQuiescence'];
 type Authority = ReturnType<typeof openExecutionAuthority>;
@@ -50,6 +51,35 @@ export function validateRecoveryAttestation(
   }
 }
 
+function verifiedReconciledProof(
+  binding: RecoveryBinding,
+  record: NonNullable<Awaited<ReturnType<DurableRecoveryStore['getJobRecord']>>> | null,
+) {
+  const proof = record?.reconciliationOutcome;
+  if (!record || record.jobId !== binding.jobId || record.hostLockId !== binding.hostLockId ||
+      record.runDir !== binding.runDir || record.state !== 'RECONCILED' || record.barrierActive ||
+      !proof || !['success-confirmed', 'failure-cleaned'].includes(proof.outcome)) {
+    throw new Error('COORDINATED_RECOVERY_PROOF_MISMATCH');
+  }
+  const { evidenceDigest, ...body } = proof.details;
+  if (typeof evidenceDigest !== 'string' ||
+      createHash('sha256').update(JSON.stringify(body)).digest('hex') !== evidenceDigest ||
+      body.lockId !== binding.hostLockId || body.reconciledAt !== proof.reconciledAt ||
+      body.outcome !== proof.outcome || record.transitions.at(-1)?.timestamp !== proof.reconciledAt ||
+      !Number.isFinite(Date.parse(proof.reconciledAt))) {
+    throw new Error('COORDINATED_RECOVERY_PROOF_MISMATCH');
+  }
+  return proof;
+}
+
+export function projectIdFromRecoveryScope(scope: unknown): string | null {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return null;
+  const approvalScope = (scope as Record<string, unknown>).approvalScope;
+  if (!approvalScope || typeof approvalScope !== 'object' || Array.isArray(approvalScope)) return null;
+  const projectId = (approvalScope as Record<string, unknown>).projectId;
+  return typeof projectId === 'string' && projectId.length > 0 ? projectId : null;
+}
+
 /** Explicit local operator entry point. The trusted host supplies authentication,
  * the real runner, the private receipt configuration and the authority instance.
  * There is deliberately no automatic invocation or command-line key handling.
@@ -61,13 +91,14 @@ export async function reconcileCoordinatedExecution(context: {
   authority: Authority;
   receipts: ReturnType<typeof createCoordinatedRecoveryReceipts>;
   recoveryStore: DurableRecoveryStore;
+  jobStore: NativeJobStore;
   runner: AppleEventScriptRunner;
   /** Must authenticate the operator and independently verify the complete
    * binding against the authority before allowing any native event. */
   authorizeOperator: (binding: RecoveryBinding) => Promise<{ operatorId: string; bindingDigest: string } | null>;
   operatorQuiescence?: Quiescence;
 }) {
-  const { binding: b, authority, receipts, recoveryStore, runner } = context;
+  const { binding: b, authority, receipts, recoveryStore, jobStore, runner } = context;
   const authorization = await context.authorizeOperator(b);
   if (b.lockPath !== COORDINATED_HOST_LOCK_PATH || !authorization?.operatorId ||
       authorization.bindingDigest !== recoveryBindingDigest(b) ||
@@ -81,13 +112,25 @@ export async function reconcileCoordinatedExecution(context: {
   }
   const run = authority.getRun(b.runId, b.actorId);
   const admission = authority.getAdmission(b.runId, b.actorId, b.admissionId);
-  if (run.scopeDigest !== b.scopeDigest || admission.jobId !== b.jobId ||
-      !['dispatching', 'unknown'].includes(run.state) || admission.state !== run.state) {
+  const projectId = projectIdFromRecoveryScope(run.scope);
+  const terminalRecovery = ['succeeded', 'failed'].includes(run.state) && admission.state === run.state;
+  if (!projectId || run.scopeDigest !== b.scopeDigest || admission.jobId !== b.jobId ||
+      (!terminalRecovery && (!['dispatching', 'unknown'].includes(run.state) || admission.state !== run.state))) {
     throw new Error('COORDINATED_RECOVERY_AUTHORITY_MISMATCH');
   }
   const record = await recoveryStore.getJobRecord(b.jobId);
   if (!record || record.jobId !== b.jobId || record.hostLockId !== b.hostLockId || record.runDir !== b.runDir) {
     throw new Error('COORDINATED_RECOVERY_JOB_MISMATCH');
+  }
+  if (terminalRecovery || record.state === 'RECONCILED') {
+    const proof = verifiedReconciledProof(b, record);
+    const completed = await authority.completeRecovery(identity);
+    const expectedOutcome = proof.outcome === 'success-confirmed' ? 'succeeded' : 'failed';
+    if (completed.outcome !== expectedOutcome || (terminalRecovery && completed.outcome !== run.state)) {
+      throw new Error('COORDINATED_RECOVERY_AUTHORITY_MISMATCH');
+    }
+    await synchronizeVerifiedNativeJob(jobStore, b, projectId, completed.outcome);
+    return { ...completed, nativeJobSynchronized: true };
   }
   await validateRecoveryPreclaim(b, record, authorization.operatorId, context.operatorQuiescence);
   // Claim before any native event. A stale marker requires manual investigation.
@@ -100,19 +143,8 @@ export async function reconcileCoordinatedExecution(context: {
     throw new Error('COORDINATED_RECOVERY_RECONCILIATION_BLOCKED');
   }
   const reconciled = await recoveryStore.getJobRecord(b.jobId);
-  const proof = reconciled?.reconciliationOutcome;
-  if (!reconciled || reconciled.state !== 'RECONCILED' || reconciled.barrierActive ||
-      reconciled.hostLockId !== b.hostLockId || reconciled.runDir !== b.runDir ||
-      !proof || !['success-confirmed', 'failure-cleaned'].includes(proof.outcome)) {
-    throw new Error('COORDINATED_RECOVERY_PROOF_MISMATCH');
-  }
-  const { evidenceDigest, ...body } = proof.details;
-  if (typeof evidenceDigest !== 'string' ||
-      createHash('sha256').update(JSON.stringify(body)).digest('hex') !== evidenceDigest ||
-      body.lockId !== b.hostLockId || body.reconciledAt !== proof.reconciledAt ||
-      body.outcome !== proof.outcome || reconciled.transitions.at(-1)?.timestamp !== proof.reconciledAt) {
-    throw new Error('COORDINATED_RECOVERY_PROOF_MISMATCH');
-  }
+  const proof = verifiedReconciledProof(b, reconciled);
+  const evidenceDigest = proof.details.evidenceDigest as string;
   const reconciledAt = Date.parse(proof.reconciledAt);
   if (!Number.isFinite(reconciledAt)) throw new Error('COORDINATED_RECOVERY_PROOF_MISMATCH');
   await receipts.operatorWriter.prepared(b, {
@@ -135,5 +167,60 @@ export async function reconcileCoordinatedExecution(context: {
   }
   // A crash between unlink and this durable authenticated receipt remains blocked.
   await receipts.operatorWriter.released(b, evidenceDigest);
-  return authority.completeRecovery(identity);
+  const completed = await authority.completeRecovery(identity);
+  if (completed.outcome !== (proof.outcome === 'success-confirmed' ? 'succeeded' : 'failed')) {
+    throw new Error('COORDINATED_RECOVERY_AUTHORITY_MISMATCH');
+  }
+  await synchronizeVerifiedNativeJob(jobStore, b, projectId, completed.outcome);
+  return { ...completed, nativeJobSynchronized: true };
+}
+
+/** Project an already verified recovery result into the exact existing job.
+ * Recovery authority is terminal before this write. If the journal append fails,
+ * the signed release receipt and authority result remain durable, so a later
+ * reconciliation invocation can retry this projection without another host call.
+ */
+export async function synchronizeVerifiedNativeJob(
+  jobStore: NativeJobStore,
+  binding: RecoveryBinding,
+  expectedProjectId: string,
+  outcome: 'succeeded' | 'failed',
+): Promise<{ jobId: string; projectId: string; state: 'succeeded' | 'failed'; jobVersion: number }> {
+  try {
+    await reloadNativeJobStore(jobStore, 'reconcile');
+    const current = await jobStore.get(binding.jobId);
+    if (!current || current.jobId !== binding.jobId || current.projectId !== expectedProjectId) {
+      throw new Error('COORDINATED_RECOVERY_JOB_MISMATCH');
+    }
+    if (current.state === outcome) {
+      return { jobId: current.jobId, projectId: current.projectId, state: outcome, jobVersion: current.jobVersion };
+    }
+    if (current.state !== 'running' && current.state !== 'unknown-outcome' && current.state !== 'reconciliation-required') {
+      throw new Error('COORDINATED_RECOVERY_JOB_STATE_MISMATCH');
+    }
+    const projectId = current.projectId;
+    let transitioned;
+    try {
+      transitioned = await jobStore.transition(binding.jobId, outcome);
+    } catch (error) {
+      // A post-append fault can report an error after the journal committed.
+      try {
+        await reloadNativeJobStore(jobStore, 'reconcile');
+      } catch (diagnostic) {
+        throw new Error('COORDINATED_RECOVERY_JOB_SYNC_FAILED', { cause: new AggregateError([error, diagnostic]) });
+      }
+      const committed = await jobStore.get(binding.jobId);
+      if (committed?.jobId === binding.jobId && committed.projectId === projectId && committed.state === outcome) {
+        return { jobId: committed.jobId, projectId, state: outcome, jobVersion: committed.jobVersion };
+      }
+      throw new Error('COORDINATED_RECOVERY_JOB_SYNC_FAILED', { cause: error });
+    }
+    if (transitioned.jobId !== binding.jobId || transitioned.projectId !== projectId || transitioned.state !== outcome) {
+      throw new Error('COORDINATED_RECOVERY_JOB_MISMATCH');
+    }
+    return { jobId: transitioned.jobId, projectId, state: outcome, jobVersion: transitioned.jobVersion };
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('COORDINATED_RECOVERY_')) throw error;
+    throw new Error('COORDINATED_RECOVERY_JOB_SYNC_FAILED', { cause: error });
+  }
 }

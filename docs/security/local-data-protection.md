@@ -17,6 +17,14 @@ The legacy `create` and `restore` operations continue to handle one `ProjectRepo
 
 The running server holds an exclusive process-level lease for its configured data root. Backup and restore acquire that same lease and fail while the server is active. An existing lease is never reclaimed automatically after a crash; an operator must inspect the process and lock before removing a stale lock. This makes the supported workflow intentionally offline-only. The lease is local-filesystem coordination, not a distributed lock for network filesystems or external writers.
 
+## Read-only artifact observation
+
+`tsx tools/local-artifact-observation.ts <absolute-artifacts-v1-root>` performs a strictly read-only observation of the artifact manifest and its source, derivative, and report object directories. It does not acquire the application-data lease, initialize or repair a store, create a manifest, quarantine files, delete objects, or change permissions. Its read-only filesystem port contains only `lstat`, streaming directory enumeration, and read-only `open` operations. The command prints deterministic finding arrays to stdout and exits with status 2 when it cannot establish a stable observation.
+
+The observation compares root, manifest, managed-directory and object identities while it reads. `stable` means the supported checks detected no change during that pass; it does not provide linearizable snapshot isolation. Concurrent writes may still evade detection on portable filesystems. Unstable or incomplete observations must not be used as reliable recovery plans. Any future remediation must independently acquire the applicable authority and repeat manifest-membership and device/inode checks against current state.
+
+This observation command does not change the existing lease requirements for backup, restore, or other write-capable recovery operations. It is not an executable cleanup plan and does not authorize quarantine, replacement, or deletion. OS-managed access-time updates are outside the application's no-write guarantee.
+
 ## Durable-store policy
 
 | Store | Backup behavior | Reason / restore handling |
@@ -32,6 +40,14 @@ The running server holds an exclusive process-level lease for its configured dat
 | Unclassified data-root entries | Excluded | Only the three explicit store roots above are copied. Existing application data remains untouched. |
 
 After restore, review interrupted jobs and reauthorize any action through the normal approval flow. The restore marker intentionally remains until an operator has reviewed the authorization boundary. The marker is schema-validated; malformed or unsafe markers fail closed rather than falling back to an old configured approval file.
+
+## Restore marker and future authority checks
+
+**Current v1 behavior.** The application manifest still uses [schema version 1](../../src/server/r03/backup-contracts.ts). PR #402 added the offline `reprovision-restored` operation. Under an exclusive lease, [completeRestoreReprovision](../../src/server/r03/restore-reprovision.ts) pins the marker, checks for unresolved jobs, opens the authority store, checks the approval key and rejects nonempty local `approval-records-v1.json` grants. It rechecks marker identity before unlinking it and syncing the directory. The [CLI](../../tools/local-backup.ts) only requests initialization of missing material with an explicit flag. These checks alone do not establish that an existing store or key was created for this restore.
+
+**Historical concern.** R117 recorded `FW-BACKUP-FINDING-REPROVISION-004` because removing the marker too early could expose stale external authorization settings. The v1 checks above address part of that sequence.
+
+**Proposed v2 design.** Keep the server stopped and the marker in place through provisioning. Verify fresh authority and key material bound to this restore, exclude stale external overrides, then durably remove the marker. Start last and revalidate the binding at startup. The design still needs evidence of interruption recovery across removal and exclusion of previously usable authority after restart. These are future requirements. This proposal changes no operating instructions and grants no permission to restore, provision, remove a marker or run native operations.
 
 ## Encryption decision and operational limits
 

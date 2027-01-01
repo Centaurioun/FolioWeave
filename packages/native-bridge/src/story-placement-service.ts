@@ -8,6 +8,7 @@ import {
 import {
   buildDocxContentLedger,
   parseDocxBuffer,
+  projectDocxLedgerParagraphs,
   type DocxContentLedger,
 } from '../../docx-core/src/index.ts';
 import type { AppleEventScriptRunner } from './appleevent-runner.ts';
@@ -19,6 +20,20 @@ import {
   type OverflowDiagnostic,
   type OverflowLayoutResult,
 } from '../../story-flow/src/index.ts';
+import type {
+  ExhaustivePlacementGuardFields,
+  PlacementGuardFields,
+} from './placement-guard-builder.ts';
+
+export type {
+  DirectDocxPlacementBase,
+  ExhaustivePlacementGuardFields,
+  PlacementGuardFields,
+} from './placement-guard-builder.ts';
+export {
+  buildDirectDocxPlacementRequest,
+  buildPlacementGuardFields,
+} from './placement-guard-builder.ts';
 
 export interface DocxPlacementBlock {
   readonly sourceOrder: number;
@@ -33,7 +48,7 @@ export interface DocxPlacementBlock {
   }>;
 }
 
-export interface NativeDocxPlacementRequest {
+export interface NativeDocxPlacementRequest extends PlacementGuardFields {
   readonly runDir: string;
   readonly docxBuffer: Buffer;
   readonly docxSha256: string;
@@ -275,6 +290,126 @@ export class DocxPlacementError extends Error {
   }
 }
 
+async function extractDocxPlacementBlocks(
+  docxBuffer: Buffer,
+  docxSha256: string,
+  targetStoryId: string,
+): Promise<{
+  readonly placementBlocks: readonly DocxPlacementBlock[];
+  readonly expectedCanonicalText: string;
+}> {
+  const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
+    articleId: `art-${targetStoryId}`,
+    sourceFileId: `file-${docxSha256.slice(0, 12)}`,
+  });
+
+  // Verify unsupported blocks: fail closed on unhandled loss
+  const unsupportedBlocks = contentLedger.blocks.filter((b) => b.classification === 'unsupported');
+  if (
+    unsupportedBlocks.length > 0 ||
+    contentLedger.accounting.unsupportedBlocks > 0 ||
+    contentLedger.accounting.unsupportedConstructCount > 0 ||
+    contentLedger.unsupportedConstructs.length > 0
+  ) {
+    throw new DocxPlacementError(
+      'DESTEKLENMEYEN_ICERIK',
+      `DOCX contains unsupported block(s) or constructs. Cannot place silently without content loss.`,
+    );
+  }
+
+  const nonParagraphCount = contentLedger.blocks.filter((b) => b.kind !== 'paragraph').length;
+  if (contentLedger.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+  if (nonParagraphCount > 0) {
+    throw new DocxPlacementError(
+      'ICERIK_KAYBI',
+      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but ${nonParagraphCount} non-paragraph block(s) could not be placed. Silent loss is forbidden.`,
+    );
+  }
+
+  const projection = projectDocxLedgerParagraphs(contentLedger.blocks);
+  if (projection.blocks.length === 0) {
+    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
+  }
+
+  const placementBlocks: DocxPlacementBlock[] = [];
+  const expectedTextSegments: string[] = [];
+
+  for (const projected of projection.blocks) {
+    const rawBlock = contentLedger.blocks[projected.ledgerSourceOrder];
+    placementBlocks.push({
+      sourceOrder: projected.orderIndex,
+      sourceBlockId: projected.ledgerBlockId,
+      text: projected.text,
+      styleName: projected.styleName,
+      runs: (rawBlock?.runs ?? []).map((r) => ({
+        text: r.text,
+        bold: r.formatting.bold,
+        italic: r.formatting.italic,
+        underline: r.formatting.underline,
+      })),
+    });
+    expectedTextSegments.push(projected.text);
+  }
+
+  return {
+    placementBlocks,
+    expectedCanonicalText: expectedTextSegments.join('\r'),
+  };
+}
+
+/**
+ * Deterministic pre-dispatch overflow validation for direct DOCX publishing.
+ * Runs before `onBeforeDispatch` and InDesign fixture creation when
+ * `guards.overflowLayout` is supplied, failing closed with
+ * `DocxPlacementError('OVERFLOW_YERLESIM_REDDEDILDI', ...)`.
+ */
+export async function validateDirectDocxOverflowPreDispatch(input: {
+  readonly docxBuffer: Buffer;
+  readonly docxSha256: string;
+  readonly targetStoryId: string;
+  readonly guards: ExhaustivePlacementGuardFields;
+}): Promise<OverflowPlacementValidationResult | null> {
+  const { docxBuffer, docxSha256, targetStoryId, guards } = input;
+  if (guards.overflowLayout === undefined) {
+    return null;
+  }
+
+  const { placementBlocks } = await extractDocxPlacementBlocks(
+    docxBuffer,
+    docxSha256,
+    targetStoryId,
+  );
+
+  const expectedSourceTextHash = computeOverflowSourceTextHash(
+    placementBlocks.map((b) => ({
+      sourceBlockId: b.sourceBlockId,
+      orderIndex: b.sourceOrder,
+      text: b.text,
+    })),
+  );
+
+  const preflight = validateOverflowLayoutBeforePlacement(guards.overflowLayout, {
+    ...(targetStoryId !== 'auto' ? { expectedStoryId: targetStoryId } : {}),
+    expectedBlockCount: placementBlocks.length,
+    expectedSourceDocumentSha256: docxSha256,
+    expectedSourceTextHash,
+    expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.expectedVersion,
+    expectedFrameAssignmentsHash: guards.expectedOverflowFrameAssignmentsHash,
+    requireZeroOverset: true,
+  });
+
+  if (!preflight.ok) {
+    throw new DocxPlacementError(
+      'OVERFLOW_YERLESIM_REDDEDILDI',
+      `Pre-flight overflow layout validation refused placement: ${preflight.reasons.join(' | ')}`,
+    );
+  }
+
+  return preflight;
+}
+
 export async function placeDocxIntoNativeStory(
   request: NativeDocxPlacementRequest,
 ): Promise<NativeDocxPlacementReceipt> {
@@ -319,66 +454,18 @@ export async function placeDocxIntoNativeStory(
   }
 
   // 3. Parse DOCX and verify Content Ledger loss-accounting
-  const structuredArticle = await parseDocxBuffer(request.docxBuffer, {
+  await parseDocxBuffer(request.docxBuffer, {
     articleId: `art-${request.targetStoryId}`,
     sourceFileId: `file-${request.docxSha256.slice(0, 12)}`,
     fileName: 'article.docx',
   });
 
-  const contentLedger: DocxContentLedger = await buildDocxContentLedger(request.docxBuffer, {
-    articleId: `art-${request.targetStoryId}`,
-    sourceFileId: `file-${request.docxSha256.slice(0, 12)}`,
-  });
+  const { placementBlocks, expectedCanonicalText } = await extractDocxPlacementBlocks(
+    request.docxBuffer,
+    request.docxSha256,
+    request.targetStoryId,
+  );
 
-  // Verify unsupported blocks: fail closed on unhandled loss
-  const unsupportedBlocks = contentLedger.blocks.filter((b) => b.classification === 'unsupported');
-  if (
-    unsupportedBlocks.length > 0 ||
-    contentLedger.accounting.unsupportedBlocks > 0 ||
-    contentLedger.accounting.unsupportedConstructCount > 0 ||
-    contentLedger.unsupportedConstructs.length > 0
-  ) {
-    throw new DocxPlacementError(
-      'DESTEKLENMEYEN_ICERIK',
-      `DOCX contains unsupported block(s) or constructs. Cannot place silently without content loss.`,
-    );
-  }
-
-  // Extract placement blocks preserving exact source order and text
-  const placementBlocks: DocxPlacementBlock[] = [];
-  const expectedTextSegments: string[] = [];
-
-  for (let i = 0; i < contentLedger.blocks.length; i += 1) {
-    const block = contentLedger.blocks[i]!;
-    if (block.kind === 'paragraph') {
-      placementBlocks.push({
-        sourceOrder: block.sourceOrder,
-        sourceBlockId: block.id,
-        text: block.text,
-        styleName: block.styleName,
-        runs: block.runs.map((r) => ({
-          text: r.text,
-          bold: r.formatting.bold,
-          italic: r.formatting.italic,
-          underline: r.formatting.underline,
-        })),
-      });
-      expectedTextSegments.push(block.text);
-    }
-  }
-
-  if (placementBlocks.length === 0) {
-    throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks to place.');
-  }
-
-  if (placementBlocks.length !== contentLedger.blocks.length) {
-    throw new DocxPlacementError(
-      'ICERIK_KAYBI',
-      `DOCX content loss detected: parsed ${contentLedger.blocks.length} block(s), but only ${placementBlocks.length} could be placed. Silent loss is forbidden.`,
-    );
-  }
-
-  const expectedCanonicalText = expectedTextSegments.join('\r');
   const sourceTextSha256 = createHash('sha256').update(expectedCanonicalText, 'utf8').digest('hex');
 
   // 3b. Optional backward-compatible overflow-layout pre-flight guard (R10-04)

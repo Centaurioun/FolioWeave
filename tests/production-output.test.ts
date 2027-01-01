@@ -5,7 +5,7 @@ import JSZip from 'jszip';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { buildIssueProductionOutput } from '../src/server/production-output.ts';
+import { buildIssueProductionOutput, normalizeManifestProofKind } from '../src/server/production-output.ts';
 import { SCHEMA_VERSION, UploadedFileRecord, VersionedIssuePlan } from '../packages/contracts/src/index.ts';
 
 const digest = (bytes: Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -82,6 +82,13 @@ test('issue output refuses a layout whose imported bytes do not match the record
   await assert.rejects(() => buildIssueProductionOutput({
     projectId: 'project-1', plan, layoutFile, layoutBytes, layoutReport: report, articles: [],
   }), /hash|digest|fingerprint/i);
+});
+
+test('normalizeManifestProofKind translates approximate-idml-preview to approximate-structural-idml', () => {
+  assert.equal(normalizeManifestProofKind('approximate-idml-preview'), 'approximate-structural-idml');
+  assert.equal(normalizeManifestProofKind('approximate-structural-idml'), 'approximate-structural-idml');
+  assert.equal(normalizeManifestProofKind('source-proof-pdf'), 'source-proof-pdf');
+  assert.equal(normalizeManifestProofKind('none'), 'none');
 });
 
 test('issue output rejects IDML layout records carrying mismatched source-proof-pdf proofKind and normalizes none to approximate-structural-idml', async () => {
