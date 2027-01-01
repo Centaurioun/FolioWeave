@@ -19,6 +19,12 @@ function verifySourceFile(
   if (['rejected', 'unsupported'].includes(file.status)) throw new Error('PRODUCTION_RECOVERY_SOURCE_CHANGED');
 }
 
+type SourceCheck = (fileId: string, sha256: string, kind: string) => void;
+
+function verifySourceList(rows: readonly {fileId: string; sourceSha256: string}[] | undefined, kind: string, check: SourceCheck) {
+  for (const row of rows ?? []) check(row.fileId, row.sourceSha256, kind);
+}
+
 function verifySources(workspace: ValidatedPersistedWorkspace, recipe: History['recipe']) {
   const { source, layout } = recipe;
   if (workspace.projectsById.get(source.projectId)?.isSampleData !== false) {
@@ -28,10 +34,10 @@ function verifySources(workspace: ValidatedPersistedWorkspace, recipe: History['
     verifySourceFile(workspace, { projectId: source.projectId, fileId, sha256, kind });
   if (!layout && !recipe.references) throw new Error('PRODUCTION_RECOVERY_LAYOUT_MISSING');
   if (layout) check(layout.layoutFileId, layout.layoutSha256, 'idml');
-  if (source.kind === 'new') for (const row of source.manuscripts) check(row.fileId, row.sourceSha256, 'docx');
-  for (const row of recipe.references ?? []) check(row.fileId, row.sourceSha256, 'idml');
-  for (const row of recipe.images?.sources ?? []) check(row.fileId, row.sourceSha256, 'image');
-  for (const row of recipe.policy?.fixedPageAssets ?? []) check(row.fileId, row.sourceSha256, 'pdf');
+  if (source.kind === 'new') verifySourceList(source.manuscripts, 'docx', check);
+  verifySourceList(recipe.references, 'idml', check);
+  verifySourceList(recipe.images?.sources, 'image', check);
+  verifySourceList(recipe.policy?.fixedPageAssets, 'pdf', check);
   if (recipe.styleProfile && recipe.styleProfile.layoutSha256 !== layout?.layoutSha256) {
     throw new Error('PRODUCTION_RECOVERY_PROFILE_CHANGED');
   }
@@ -69,7 +75,11 @@ function verifyManagedArtifacts(artifacts: RecoveryScope['artifacts'], output: I
   if (qc?.kind !== 'report' || qc.sourceArtifactId !== derivative.sourceArtifactId) {
     throw new Error('PRODUCTION_RECOVERY_REPORT_CHANGED');
   }
-  for (const item of [derivative, qc]) {
+  verifyArtifactJobs(output, [derivative, qc]);
+}
+
+function verifyArtifactJobs(output: IssueCompositionRecordV2, items: readonly { jobId?: string; projectId: string }[]) {
+  for (const item of items) {
     if (item.jobId !== output.jobId || item.projectId !== output.projectId) throw new Error('PRODUCTION_RECOVERY_JOB_CHANGED');
   }
 }

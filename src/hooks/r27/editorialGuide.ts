@@ -13,6 +13,36 @@ function positions(rows: number[]) {
   return 'Yazı sıraları · ' + rows.slice(0, 12).join(', ') + (rows.length > 12 ? ' …' : '');
 }
 
+type PlanItem = VersionedIssuePlan['articles'][number];
+type GuideLayout = WorkspaceSnapshot['idmlReports'][string];
+
+function hasVisibleStory(layout: GuideLayout, storyId: string) {
+  const story = layout.stories.find(s => s.storyId === storyId);
+  if (!story?.isActive || story.storyContext !== 'document-active') return false;
+  if (story.editSafety !== 'safe-editable' || story.unsupportedConstructs.length) return false;
+  return layout.textFrames.some(frame => frame.parentStoryId === storyId && frame.parentStoryResolved &&
+    frame.isVisible && frame.spreadType === 'document-spread');
+}
+
+function hasCurrentTarget(snapshot: WorkspaceSnapshot, files: WorkspaceSnapshot['files'], item: PlanItem) {
+  if (!item.targetIssueFileId || !item.targetStoryId || item.bindingStatus !== 'confirmed') return false;
+  const layout = snapshot.idmlReports[item.targetIssueFileId];
+  if (layout?.status !== 'parsed' || layout.fileId !== item.targetIssueFileId) return false;
+  const current = files.some(f => f.kind === 'idml' && f.fileId === layout.fileId && f.sha256 === layout.sha256);
+  return current && hasVisibleStory(layout, item.targetStoryId);
+}
+
+function markSharedTarget(item: PlanItem, linked: Map<string, number>, unresolved: Set<number>) {
+  if (!item.targetIssueFileId || !item.targetStoryId) return;
+  const key = JSON.stringify([item.targetIssueFileId, item.targetStoryId]);
+  const previous = linked.get(key);
+  if (previous !== undefined) {
+    unresolved.add(previous);
+    unresolved.add(item.position);
+  }
+  linked.set(key, item.position);
+}
+
 function reviewBindings(snapshot: WorkspaceSnapshot, plan: VersionedIssuePlan, files: WorkspaceSnapshot['files']) {
   const articles = new Map(snapshot.articles.filter(a => !a.isSampleData).map(a => [a.articleId, a]));
   const linked = new Map<string, number>();
@@ -22,22 +52,8 @@ function reviewBindings(snapshot: WorkspaceSnapshot, plan: VersionedIssuePlan, f
     const article = articles.get(item.articleId);
     if (!article || !files.some(f => f.kind === 'docx' && f.fileId === article.sourceFileId &&
         f.sha256 === article.sourceSha256)) missing.push(item.position);
-    const layout = item.targetIssueFileId && snapshot.idmlReports[item.targetIssueFileId];
-    if (!layout || layout.status !== 'parsed' || layout.fileId !== item.targetIssueFileId ||
-        !files.some(f => f.kind === 'idml' && f.fileId === layout.fileId && f.sha256 === layout.sha256) ||
-        item.bindingStatus !== 'confirmed' || !item.targetStoryId ||
-        !layout.stories.some(s => s.storyId === item.targetStoryId && s.isActive && s.storyContext === 'document-active' &&
-          s.editSafety === 'safe-editable' && !s.unsupportedConstructs.length) ||
-        !layout.textFrames.some(frame => frame.parentStoryId === item.targetStoryId && frame.parentStoryResolved &&
-          frame.isVisible && frame.spreadType === 'document-spread')) unresolved.add(item.position);
-    if (!item.targetIssueFileId || !item.targetStoryId) continue;
-    const key = JSON.stringify([item.targetIssueFileId, item.targetStoryId]);
-    const previous = linked.get(key);
-    if (previous !== undefined) {
-      unresolved.add(previous);
-      unresolved.add(item.position);
-    }
-    linked.set(key, item.position);
+    if (!hasCurrentTarget(snapshot, files, item)) unresolved.add(item.position);
+    markSharedTarget(item, linked, unresolved);
   }
   return { missing, unresolved: [...unresolved].sort((a, b) => a - b) };
 }

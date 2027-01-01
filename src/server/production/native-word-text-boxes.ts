@@ -143,6 +143,10 @@ function assertBoxEvidence(
     if (!content || fragment.part !== 'body' || fragment.position !== row.bodyPosition ||
         fragment.text !== content.paragraphs.join('\n') + '\n') reviewBox(row, 'EVIDENCE_MISMATCH');
   }
+  verifyBoxCounts(coverage, counts);
+}
+
+function verifyBoxCounts(coverage: CompiledArticleArtifact['coverage'], counts: ReadonlyMap<string, number>) {
   for (const kind of ['text_box', 'drawing', 'legacy_graphic', 'alternate_content']) {
     const expected = counts.get(kind) ?? 0;
     if (!expected) continue;

@@ -47,7 +47,7 @@ function plainParagraphs(nodes: Node[]): string[] {
   return nodes.map(node => paragraphParts(node).parts.map(content).join(''));
 }
 
-function verifyTable(node: Node, block: Block) {
+function tableCells(node: Node) {
   const cells = new Map<string, string>();
   for (const part of children(node, 'Table')) {
     if ('Row' in part || 'Column' in part) {
@@ -59,12 +59,43 @@ function verifyTable(node: Node, block: Block) {
     if (['ColumnSpan', 'RowSpan'].some(name => (part[':@']?.['@_' + name] ?? '1') !== '1')) reject();
     cells.set(key, plainParagraphs(children(part, 'Cell')).join('\n'));
   }
+  return cells;
+}
+
+function verifyTable(node: Node, block: Block) {
+  const cells = tableCells(node);
   if (!block.rows?.length) reject();
   block.rows!.forEach((row, r) => row.forEach((text, c) => {
     const key = c + ':' + r;
     if (cells.get(key) !== text || !cells.delete(key)) reject();
   }));
   if (cells.size) reject();
+}
+
+function verifyAnchor(part: Node, anchor: ReturnType<typeof revisionAnchors>[number], readBox: (id: string) => string[]) {
+  if (anchor.kind === 'note') {
+    if (plainParagraphs(children(part, 'Footnote')).join('\n') !== anchor.value.text) reject();
+    return;
+  }
+  const id = part[':@']?.['@_ParentStory'];
+  if (!id || !('TextFrame' in part)) return reject();
+  if (JSON.stringify(readBox(id)) !== JSON.stringify(anchor.value.paragraphs)) reject();
+}
+
+function readAnchoredText(parts: Node[], block: Block, readBox: (id: string) => string[]) {
+  const anchors = revisionAnchors(block);
+  let text = '', index = 0;
+  for (const part of parts) {
+    if ('Content' in part) {
+      text += content(part);
+      continue;
+    }
+    const anchor = anchors[index++];
+    if (!anchor || anchor.value.anchorUtf16 !== text.length) return reject();
+    verifyAnchor(part, anchor, readBox);
+  }
+  if (index !== anchors.length) reject();
+  return { text, anchored: anchors.length > 0 };
 }
 
 function readParagraph(
@@ -77,25 +108,9 @@ function readParagraph(
     verifyTable(parts[0], block);
     return nativeRevisionText(block);
   }
-  const anchors = revisionAnchors(block);
-  let text = '', index = 0;
-  for (const part of parts) {
-    if ('Content' in part) {
-      text += content(part);
-      continue;
-    }
-    const anchor = anchors[index++];
-    if (!anchor || anchor.value.anchorUtf16 !== text.length) return reject();
-    if (anchor.kind === 'note') {
-      if (plainParagraphs(children(part, 'Footnote')).join('\n') !== anchor.value.text) reject();
-    } else {
-      const id = part[':@']?.['@_ParentStory'];
-      if (!id || !('TextFrame' in part)) return reject();
-      if (JSON.stringify(readBox(id)) !== JSON.stringify(anchor.value.paragraphs)) reject();
-    }
-  }
-  if (!anchors.length) return text;
-  if (index !== anchors.length || text !== block.text) reject();
+  const { text, anchored } = readAnchoredText(parts, block, readBox);
+  if (!anchored) return text;
+  if (text !== block.text) reject();
   return nativeRevisionText(block);
 }
 
@@ -105,15 +120,26 @@ type Flow = ReturnType<typeof analyzeStoryFlows>[number];
 // composer as editable, even when all nested content matches the Word ledger.
 function validateReferenceStory(session: ValidatedArchiveSession, storyId: string, flow: Flow | undefined) {
   const story = session.storiesById.get(storyId)?.[0];
-  if (!story?.isActive || story.storyContext !== 'document-active' || !flow?.observedFrameIds.length) return reject();
+  if (!story?.isActive || story.storyContext !== 'document-active') return reject();
+  if (!flow?.observedFrameIds.length) return reject();
   if (flow.status === 'verified-structural-chain') return;
-  if (!story.unsupportedConstructs.length ||
-      story.unsupportedConstructs.some(tag => !['Table', 'Footnote', 'TextFrame'].includes(tag))) reject();
+  requireAnchoredStructure(story.unsupportedConstructs, flow);
+  verifyReferenceFrames(session, storyId, flow);
+}
+
+function requireAnchoredStructure(tags: readonly string[], flow: Flow) {
+  if (!tags.length ||
+      tags.some(tag => !['Table', 'Footnote', 'TextFrame'].includes(tag))) reject();
   if (flow.diagnostics.length !== 1 || flow.diagnostics[0].code !== 'ineligible-story') reject();
+}
+
+function verifyReferenceFrames(session: ValidatedArchiveSession, storyId: string, flow: Flow) {
   const frames = session.report.textFrames.filter(frame => frame.parentStoryId === storyId);
-  if (frames.length !== flow.observedFrameIds.length || frames.some(frame =>
-    !frame.isVisible || !frame.parentStoryResolved || frame.spreadType !== 'document-spread' ||
-    frame.resolutionConfidence === 'ambiguous')) reject();
+  if (frames.length !== flow.observedFrameIds.length) reject();
+  for (const frame of frames) {
+    if (!frame.isVisible || !frame.parentStoryResolved) reject();
+    if (frame.spreadType !== 'document-spread' || frame.resolutionConfidence === 'ambiguous') reject();
+  }
 }
 
 export function readStructuredRevisionReference(params: {

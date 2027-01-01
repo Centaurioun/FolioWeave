@@ -124,6 +124,40 @@ test('a running automatic writer cannot override manual selection or a pairing s
   }
 });
 
+async function verifyModeGuide(
+  t: test.TestContext, root: string, env: Record<string, string>, writable: boolean, automatic: boolean,
+) {
+  const client = await connect(t, root, env);
+  const registered = (await client.listTools()).tools;
+  const names = new Set(registered.map(tool => tool.name));
+  const guide = await call(client, 'get_production_guide');
+  const prompt = await client.getPrompt({ name: 'prepare_magazine_issue' });
+  assert.equal(prompt.messages[0].content.type, "text");
+  assert.equal(prompt.messages[0].content.text, guide.workflow.join('\n'));
+  assert.equal(guide.proposals, writable);
+  assert.equal(guide.localMode, automatic ? 'auto' : 'manual');
+  if (automatic) assert.doesNotMatch(guide.workflow.join('\n'), /pairing|paired editor|await-editor/);
+  const stages = Object.values(guide.stages as Record<string, string[]>).flat();
+  for (const name of stages) assert.ok(names.has(name), 'Unavailable recommendation ' + name);
+  assert.equal(stages.includes('preview_inbox'), false);
+  assert.equal(stages.includes('package_native_draft'), automatic);
+  assert.equal(stages.includes('list_issue_runs'), writable);
+  assert.ok(stages.includes('inspect_native_stages'));
+  for (const [tool, readOnly] of [
+    ['evaluate_joint_issue_plan', true], ['inspect_publication_profile', true],
+    ['export_publication_profile', false], ['import_publication_profile', false],
+  ] as const) {
+    assert.equal(stages.includes(tool), readOnly || writable, tool);
+    const item = registered.find(row => row.name === tool);
+    assert.equal(Boolean(item), readOnly || writable);
+    if (!item) continue;
+    assert.equal(item.annotations?.readOnlyHint, readOnly);
+    assert.equal(item.inputSchema.additionalProperties, false);
+    const reply = await client.callTool({ name: tool, arguments: { path: 'outside', expectedVersion: 0 } });
+    assert.equal(reply.isError, true, tool);
+  }
+}
+
 test('guide, prompt and registration agree on plans and profiles in each mode', async t => {
   const root = await workspace(t);
   const modes: [Record<string, string>, boolean, boolean][] = [
@@ -132,35 +166,7 @@ test('guide, prompt and registration agree on plans and profiles in each mode', 
     [auto, true, true],
   ];
   for (const [env, writable, automatic] of modes) {
-    const client = await connect(t, root, env);
-    const registered = (await client.listTools()).tools;
-    const names = new Set(registered.map(tool => tool.name));
-    const guide = await call(client, 'get_production_guide');
-    const prompt = await client.getPrompt({ name: 'prepare_magazine_issue' });
-    assert.equal(prompt.messages[0].content.type, "text");
-    assert.equal(prompt.messages[0].content.text, guide.workflow.join('\n'));
-    assert.equal(guide.proposals, writable);
-    assert.equal(guide.localMode, automatic ? 'auto' : 'manual');
-    if (automatic) assert.doesNotMatch(guide.workflow.join('\n'), /pairing|paired editor|await-editor/);
-    const stages = Object.values(guide.stages as Record<string, string[]>).flat();
-    for (const name of stages) assert.ok(names.has(name), 'Unavailable recommendation ' + name);
-    assert.equal(stages.includes('preview_inbox'), false);
-    assert.equal(stages.includes('package_native_draft'), automatic);
-    assert.equal(stages.includes('list_issue_runs'), writable);
-    assert.ok(stages.includes('inspect_native_stages'));
-    for (const [tool, readOnly] of [
-      ['evaluate_joint_issue_plan', true], ['inspect_publication_profile', true],
-      ['export_publication_profile', false], ['import_publication_profile', false],
-    ] as const) {
-      assert.equal(stages.includes(tool), readOnly || writable, tool);
-      const item = registered.find(row => row.name === tool);
-      assert.equal(Boolean(item), readOnly || writable);
-      if (!item) continue;
-      assert.equal(item.annotations?.readOnlyHint, readOnly);
-      assert.equal(item.inputSchema.additionalProperties, false);
-      const reply = await client.callTool({ name: tool, arguments: { path: 'outside', expectedVersion: 0 } });
-      assert.equal(reply.isError, true, tool);
-    }
+    await verifyModeGuide(t, root, env, writable, automatic);
   }
 });
 

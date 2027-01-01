@@ -27,7 +27,7 @@ export const TemplateComparison = LayoutSelection.pick({ projectId: true, planId
 
 type TemplateComparisonInput = z.infer<typeof TemplateComparison>;
 type DesignSignalRule = { kind: string; untrustedLabel: string; occurrences: number };
-type AddSignalFn = (kind: string, name: string, metric: unknown) => void;
+type AddSignalFn = (kind: string, name: string, metric: unknown, occurrences?: number) => void;
 type BoundsLike = { left: number; top: number; right: number; bottom: number };
 
 function hasPositiveBounds(bounds: BoundsLike | null | undefined): bounds is BoundsLike {
@@ -75,7 +75,7 @@ function collectTextFrameSignals(report: IdmlInspectionReport, add: AddSignalFn)
   }
 }
 
-function collectLayoutSignals(report: IdmlInspectionReport, add: AddSignalFn) {
+function collectStorySignals(report: IdmlInspectionReport, add: AddSignalFn) {
   const names = new Map(report.styles.map(style => [style.styleId, style.name]));
   const frames = verifiedStoryFrames(report);
   for (const story of report.stories) {
@@ -83,29 +83,32 @@ function collectLayoutSignals(report: IdmlInspectionReport, add: AddSignalFn) {
     if (!chain) continue;
     const styles = story.appliedParagraphStyles.map(id => names.get(id) ?? id.split('/').at(-1)!);
     for (const observation of countEditorialRoleSlots(styles)) {
-      for (let i = 0; i < observation.observationCount; i++) add('editorial-role', observation.role, null);
+      add('editorial-role', observation.role, null, observation.observationCount);
     }
     chain.forEach((frame, index) => add('story-flow', index === 0 ? 'opening' : 'continuation', frame.columnCount));
   }
+}
+
+function collectLayoutSignals(report: IdmlInspectionReport, add: AddSignalFn) {
+  collectStorySignals(report, add);
   for (const { size, box, columns } of bodySamples(1, report)) {
     const margins = [box[0], box[1], size[0] - box[2], size[1] - box[3]].map(Math.round);
     add('body-frame-insets', margins.join(' / ') + ' pt · ' + columns + ' columns', size);
   }
   for (const spread of report.spreads) {
     if (spread.spreadType !== 'document-spread') continue;
-    for (const page of spread.pages) {
-      if (page.appliedMaster) add('parent-page', 'applied', null);
-    }
+    const applied = spread.pages.filter(page => page.appliedMaster).length;
+    if (applied) add('parent-page', 'applied', null, applied);
   }
 }
 
 export function designSignals(report: IdmlInspectionReport) {
   const rules = new Map<string, DesignSignalRule>();
-  const add: AddSignalFn = (kind, name, metric) => {
+  const add: AddSignalFn = (kind, name, metric, occurrences = 1) => {
     const key = fingerprint([kind, name, metric]);
     const existing = rules.get(key);
-    if (existing) existing.occurrences++;
-    else rules.set(key, { kind, untrustedLabel: name.slice(0, 100), occurrences: 1 });
+    if (existing) existing.occurrences += occurrences;
+    else rules.set(key, { kind, untrustedLabel: name.slice(0, 100), occurrences });
   };
   collectActiveStyleSignals(report, add);
   collectDocumentPageSizeSignals(report, add);

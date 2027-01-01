@@ -29,7 +29,7 @@ export interface ReservedContentsInput {
   readonly verifyOnly?: boolean;
 }
 
-export function reservedContentsParams(input: ReservedContentsInput & {
+type ContentsParams = ReservedContentsInput & {
   readonly tocStyleName?: string;
   readonly tocStoryId?: string;
   readonly articleStoryIds?: readonly string[];
@@ -37,14 +37,25 @@ export function reservedContentsParams(input: ReservedContentsInput & {
   readonly expectedEntries?: readonly unknown[];
   readonly allowUnsaved?: boolean;
   readonly targetDocument: { readonly filePath?: string | null };
-}) {
-  if (input.tocStoryAnchor === undefined && input.articleTitles === undefined &&
-      input.previousTocEntries === undefined && input.verifyOnly === undefined) return undefined;
+};
+
+function wantsReservedContents(input: ContentsParams) {
+  return [input.tocStoryAnchor, input.articleTitles, input.previousTocEntries, input.verifyOnly]
+    .some(field => field !== undefined);
+}
+
+function requireReservedTarget(input: ContentsParams) {
+  const conflicting = [input.tocStyleName, input.tocStoryId, input.expectedEntries];
+  if (conflicting.some(field => field !== undefined)) throw new Error('TOC_RESERVED_BINDING_INVALID');
+  if (!input.verifyOnly) return;
+  if (input.allowUnsaved !== false || !input.targetDocument.filePath) throw new Error('TOC_RESERVED_BINDING_INVALID');
+}
+
+export function reservedContentsParams(input: ContentsParams) {
+  if (!wantsReservedContents(input)) return undefined;
+  requireReservedTarget(input);
   const result = ReservedContents.safeParse(input);
-  if (!result.success || input.tocStyleName !== undefined || input.tocStoryId !== undefined ||
-      input.expectedEntries !== undefined || (input.verifyOnly && (input.allowUnsaved !== false || !input.targetDocument.filePath))) {
-    throw new Error('TOC_RESERVED_BINDING_INVALID');
-  }
+  if (!result.success) throw new Error('TOC_RESERVED_BINDING_INVALID');
   return result.data;
 }
 

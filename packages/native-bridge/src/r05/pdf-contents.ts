@@ -19,22 +19,31 @@ export function separateContentsRows(pages: readonly string[], contents?: Reopen
   if (!Number.isSafeInteger(pageIndex) || !pages[pageIndex] || !rows.length || rows.length > 500) mismatch();
   if (rows.some(row => !/^[^\t\r\n]+\t[^\t\r\n]+$/u.test(row))) mismatch();
   const expected = words(rows.join(' '));
+  if (!expected) mismatch();
   const lines = pages[pageIndex]!.split(/\r?\n/);
-  const candidates: [number, number][] = [];
-  for (let start = 0; start < lines.length; start++) {
-    const head = words(lines[start]!);
-    if (!head || !expected.startsWith(head)) continue;
-    let found = head;
-    let end = start;
-    while (found.length < expected.length && end + 1 < lines.length) {
-      const part = words(lines[++end]!);
-      if (part) found += ' ' + part;
-    }
-    if (found === expected) candidates.push([start, end]);
-    if (candidates.length > 1) mismatch();
+  const tokens = lines.map((line, index) => ({ text: words(line), index })).filter(t => t.text);
+  // Require both edges to coincide with a whole line, even if Poppler
+  // placed the folio on its own line. Keep indices for the original page.
+  let cursor = 0;
+  const starts = new Map<number, number>();
+  const ends = new Map<number, number>();
+  for (const token of tokens) {
+    starts.set(cursor, token.index);
+    cursor += token.text.length;
+    ends.set(cursor, token.index);
+    cursor++;
   }
-  if (!candidates.length) mismatch();
-  const [start, end] = candidates[0]!;
+  const stream = tokens.map(token => token.text).join(' ');
+  let start = -1, end = -1;
+  for (let i = stream.indexOf(expected); i >= 0; i = stream.indexOf(expected, i + 1)) {
+    const first = starts.get(i);
+    const last = ends.get(i + expected.length);
+    if (first === undefined || last === undefined) continue;
+    if (start >= 0) mismatch();
+    start = first;
+    end = last;
+  }
+  if (start < 0) mismatch();
   const result = [...pages];
   result[pageIndex] = lines.fill('', start, end + 1).join('\n');
   return result;

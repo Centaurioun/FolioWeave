@@ -6,6 +6,29 @@
   var requireSingleDocTarget = rt.tocHost.requireSingleDocTarget;
   var resolveNativeStoryAnchor = rt.tocHost.resolveNativeStoryAnchor;
 
+  function usable(item) {
+    return !!item && !!item.isValid;
+  }
+
+  function hasText(value) {
+    return typeof value === "string" && /\S/.test(value);
+  }
+
+  function validPageLabel(label) {
+    return hasText(label) && label.length <= 64;
+  }
+
+  function validIndex(index) {
+    return rt.isSafeInt(index) && index >= 0;
+  }
+
+  function anySpecified(params, fields) {
+    for (var i = 0; i < fields.length; i++) {
+      if (params[fields[i]] !== undefined) return true;
+    }
+    return false;
+  }
+
   function matchTocLabelPage(tocEntries, label) {
     var actual = null;
     for (var tei = 0; tei < tocEntries.length; tei++) {
@@ -14,7 +37,7 @@
       var split = tabIdx >= 0 ? tabIdx : tocLine.lastIndexOf(" ");
       if (split < 0 || tocLine.slice(0, split).replace(/\s+$/g, "") !== label) continue;
       var tail = tocLine.slice(split + 1).replace(/^\s+|\s+$/g, "");
-      if (actual !== null || !tail || tail.length > 64) return null;
+      if (actual !== null || !validPageLabel(tail)) return null;
       actual = tail;
     }
     return actual;
@@ -41,13 +64,18 @@
     return result.story;
   }
 
+  function canonicalStoryId(id) {
+    return typeof id === "string" && rt.numericId(Number(id)) === id;
+  }
+
   function validateArticleStoryIds(ids) {
     if (ids === undefined) return [];
-    if (!rt.isArray(ids) || !ids.length || ids.length > 500) throw new Error("toc-invalid-article-story-ids");
+    if (!rt.isArray(ids)) throw new Error("toc-invalid-article-story-ids");
+    if (!ids.length || ids.length > 500) throw new Error("toc-invalid-article-story-ids");
     var seen = {};
     for (var i = 0; i < ids.length; i++) {
       var id = ids[i];
-      if (typeof id !== "string" || rt.numericId(Number(id)) !== id || seen["$" + id]) {
+      if (!canonicalStoryId(id) || seen["$" + id]) {
         throw new Error("toc-invalid-article-story-id:" + i);
       }
       seen["$" + id] = true;
@@ -55,26 +83,40 @@
     return ids;
   }
 
-  function requireArticleStartFrame(story, id) {
+  function firstTextFrame(story, id) {
     var points = story.insertionPoints;
     var point = points && points.item(0);
-    if (!point || !point.isValid || point.index !== 0) throw new Error("toc-article-start-unavailable:" + id);
+    if (!usable(point) || point.index !== 0) throw new Error("toc-article-start-unavailable:" + id);
     var frames = point.parentTextFrames;
     if (!frames || frames.length !== 1) throw new Error("toc-article-start-frame-ambiguous:" + id);
-    var frame = frames[0];
-    if (!frame || !frame.isValid || frame.visible !== true || !frame.itemLayer || frame.itemLayer.visible !== true) {
+    return frames[0];
+  }
+
+  function visibleFrame(frame) {
+    if (!usable(frame) || frame.visible !== true) return false;
+    return frame.itemLayer && frame.itemLayer.visible === true;
+  }
+
+  function requireArticleStartFrame(story, id) {
+    var frame = firstTextFrame(story, id);
+    if (!visibleFrame(frame)) {
       throw new Error("toc-article-start-frame-hidden:" + id);
     }
     if (!frame.parentStory || rt.numericId(frame.parentStory.id) !== id) throw new Error("toc-article-frame-story-mismatch:" + id);
     return frame;
   }
 
+  function samePage(actual, page, index) {
+    if (!usable(actual) || !rt.numericId(page.id)) return false;
+    return actual.id === page.id && actual.documentOffset === index;
+  }
+
   function requireArticlePage(doc, page, id) {
-    if (!page || !page.isValid || isTextFrameOnMaster(page)) throw new Error("toc-article-page-unavailable:" + id);
+    if (!usable(page) || isTextFrameOnMaster(page)) throw new Error("toc-article-page-unavailable:" + id);
     var index = page.documentOffset;
-    if (!rt.isSafeInt(index) || index < 0 || index >= doc.pages.length) throw new Error("toc-article-page-index-invalid:" + id);
+    if (!validIndex(index) || index >= doc.pages.length) throw new Error("toc-article-page-index-invalid:" + id);
     var actual = doc.pages.item(index);
-    if (!actual || !actual.isValid || !rt.numericId(page.id) || actual.id !== page.id || actual.documentOffset !== index) {
+    if (!samePage(actual, page, index)) {
       throw new Error("toc-article-page-identity-mismatch:" + id);
     }
     return actual;
@@ -86,7 +128,7 @@
     var page = requireArticleStartFrame(result.story, id).parentPage;
     var actual = requireArticlePage(doc, page, id);
     var label = page.name;
-    if (typeof label !== "string" || !/\S/.test(label) || label.length > 64 || actual.name !== label) {
+    if (!validPageLabel(label) || actual.name !== label) {
       throw new Error("toc-article-page-label-mismatch:" + id);
     }
     return { storyId: id, pageIndex: actual.documentOffset, pageLabel: label };
@@ -127,22 +169,27 @@
 
   function validateExpectedTocPage(entry) {
     var page = entry.expectedPage;
-    if (typeof page !== "string" || !/\S/.test(page) || page.length > 64) throw new Error("toc-invalid-expected-page");
-    if (entry.pageIndex !== undefined && (!rt.isSafeInt(entry.pageIndex) || entry.pageIndex < 0)) throw new Error("toc-invalid-page-index");
+    if (!validPageLabel(page)) throw new Error("toc-invalid-expected-page");
+    if (entry.pageIndex !== undefined && !validIndex(entry.pageIndex)) throw new Error("toc-invalid-page-index");
+  }
+
+  function hasPageTarget(entry) {
+    if (!entry || !hasText(entry.label)) throw new Error("toc-invalid-label");
+    return entry.expectedPage !== undefined || entry.pageIndex !== undefined;
   }
 
   function validateTocTargets(expectedEntries, tocStoryId) {
     var targets = 0, seen = {};
     for (var i = 0; i < expectedEntries.length; i++) {
       var entry = expectedEntries[i];
-      if (!entry || typeof entry.label !== "string" || !/\S/.test(entry.label)) throw new Error("toc-invalid-label");
-      if (entry.expectedPage === undefined && entry.pageIndex === undefined) continue;
+      if (!hasPageTarget(entry)) continue;
       validateExpectedTocPage(entry);
       if (seen["$" + entry.label]) throw new Error("toc-ambiguous-label");
       seen["$" + entry.label] = true;
       targets++;
     }
-    if ((targets || tocStoryId) && targets !== expectedEntries.length) throw new Error("toc-incomplete-targets");
+    if (!targets && !tocStoryId) return false;
+    if (targets !== expectedEntries.length) throw new Error("toc-incomplete-targets");
     return targets > 0;
   }
 
@@ -171,7 +218,8 @@
   }
 
   function validateReservedTitles(titles, count) {
-    if (!rt.isArray(titles) || !count || titles.length !== count) throw new Error("toc-title-count-mismatch");
+    if (!count) throw new Error("toc-title-count-mismatch");
+    if (!rt.isArray(titles) || titles.length !== count) throw new Error("toc-title-count-mismatch");
     var seen = {};
     for (var i = 0; i < titles.length; i++) {
       if (!validTocField(titles[i], 160) || seen["$" + titles[i]]) throw new Error("toc-invalid-or-duplicate-title");
@@ -179,27 +227,35 @@
     }
   }
 
+  function previousTitle(row) {
+    var fields = typeof row === "string" ? row.split("\t") : [];
+    if (fields.length !== 2 || !validTocField(fields[1], 64)) throw new Error("toc-invalid-previous-row");
+    return fields[0];
+  }
+
   function previousTocText(rows, count) {
     if (rows === undefined) return RESERVED_TOC_MARKER;
     if (!rt.isArray(rows) || rows.length !== count) throw new Error("toc-previous-count-mismatch");
     var titles = [];
     for (var i = 0; i < rows.length; i++) {
-      var fields = typeof rows[i] === "string" ? rows[i].split("\t") : [];
-      if (fields.length !== 2 || !validTocField(fields[1], 64)) throw new Error("toc-invalid-previous-row");
-      titles.push(fields[0]);
+      titles.push(previousTitle(rows[i]));
     }
     validateReservedTitles(titles, count);
     return rows.join("\r");
+  }
+
+  function reservedPage(doc, story, id) {
+    if (!story.textContainers || story.textContainers.length !== 1) throw new Error("toc-frame-count-changed");
+    var frame = requireArticleStartFrame(story, id);
+    if (frame.id !== story.textContainers[0].id) throw new Error("toc-frame-identity-changed");
+    return requireArticlePage(doc, frame.parentPage, id);
   }
 
   function checkReservedStory(doc, binding) {
     if (resolveNativeStoryAnchor(doc, binding.anchor) !== binding.id) throw new Error("toc-anchor-changed");
     var story = requireTocStory(doc, binding.id);
     if (rt.numericId(story.id) !== binding.id) throw new Error("toc-story-identity-mismatch");
-    if (!story.textContainers || story.textContainers.length !== 1) throw new Error("toc-frame-count-changed");
-    var frame = requireArticleStartFrame(story, binding.id);
-    if (frame.id !== story.textContainers[0].id) throw new Error("toc-frame-identity-changed");
-    requireArticlePage(doc, frame.parentPage, binding.id);
+    reservedPage(doc, story, binding.id);
     if (!binding.verifyOnly && story.contents !== binding.previous) throw new Error("toc-content-mismatch");
     return story;
   }
@@ -211,19 +267,23 @@
     }
   }
 
+  function savedReadback(doc, params) {
+    if (params.previousTocEntries !== undefined) return false;
+    if (params.allowUnsaved !== false || !params.expectedPath) return false;
+    return doc.saved === true && doc.modified === false;
+  }
+
   function validateReservedMode(doc, params) {
-    if (params.tocStyleName !== undefined || params.tocStoryId !== undefined || params.expectedEntries !== undefined) {
+    if (anySpecified(params, ["tocStyleName", "tocStoryId", "expectedEntries"])) {
       throw new Error("toc-conflicting-targets");
     }
     if (params.verifyOnly !== undefined && typeof params.verifyOnly !== "boolean") throw new Error("toc-invalid-mode");
     if (!params.verifyOnly) return;
-    if (params.previousTocEntries !== undefined || params.allowUnsaved !== false || !params.expectedPath ||
-        doc.saved !== true || doc.modified !== false) throw new Error("toc-reopened-saved-target-required");
+    if (!savedReadback(doc, params)) throw new Error("toc-reopened-saved-target-required");
   }
 
   function bindReservedToc(doc, params, ids) {
-    if (params.tocStoryAnchor === undefined && params.articleTitles === undefined &&
-        params.verifyOnly === undefined && params.previousTocEntries === undefined) return null;
+    if (!anySpecified(params, ["tocStoryAnchor", "articleTitles", "verifyOnly", "previousTocEntries"])) return null;
     validateReservedMode(doc, params);
     validateReservedTitles(params.articleTitles, ids.length);
     var id = resolveNativeStoryAnchor(doc, params.tocStoryAnchor);
@@ -270,14 +330,21 @@
     return { stats: pageStats, starts: starts, targets: targets };
   }
 
+  function confirmTocText(binding, story, content, targets) {
+    if (!binding) return true;
+    if (story.contents !== content) throw new Error("toc-content-mismatch");
+    var matches = content === reservedTocText(targets);
+    if (binding.verifyOnly && !matches) throw new Error("toc-content-mismatch");
+    return matches;
+  }
+
   function evaluateTocIteration(doc, session, layout) {
     var pageStats = layout.stats, tocStory = null;
     if (session.binding) tocStory = checkReservedStory(doc, session.binding);
     else if (session.storyId) tocStory = requireTocStory(doc, session.storyId);
     var tocEntries = collectTocLines(tocStory);
     var content = tocEntries.join("\r");
-    if (session.binding && (tocStory.contents !== content ||
-        (session.binding.verifyOnly && content !== reservedTocText(layout.targets)))) throw new Error("toc-content-mismatch");
+    var matches = confirmTocText(session.binding, tocStory, content, layout.targets);
     var mismatches = collectMismatchedFolios(layout.targets, pageStats, tocEntries);
     return {
       pagesOut: pageStats.pagesOut,
@@ -285,8 +352,7 @@
       blankUnexpectedPages: pageStats.blankUnexpectedPages,
       tocEntries: tocEntries,
       mismatchedFolios: mismatches,
-      verified: layout.targets.length > 0 && layout.targets.length === tocEntries.length && mismatches.length === 0 &&
-        (!session.binding || content === reservedTocText(layout.targets)),
+      verified: matches && layout.targets.length > 0 && layout.targets.length === tocEntries.length && mismatches.length === 0,
       layoutSignature: pageStats.pageSigParts.join("|"),
       contentSignature: content
     };
@@ -333,6 +399,11 @@
     return measureTocLayout(doc, session);
   }
 
+  function confirmedRows(layout, session, snapshot) {
+    if (layout.targets.length && !snapshot.verified) return false;
+    return !session.storyId || snapshot.tocEntries.length > 0;
+  }
+
   function handleUpdateTocAndFolios(params, heartbeatPath) {
     var doc = requireSingleDocTarget(params, "missing-toc-params");
     var maxIterations = resolveTocMaxIterations(params.maxIterations);
@@ -349,7 +420,7 @@
       snapshot = evaluateTocIteration(doc, session, layout);
       layoutConverged = previous !== null && snapshot.pagesOut.length > 0 && previous.layoutSignature === snapshot.layoutSignature;
       converged = layoutConverged && previous.contentSignature === snapshot.contentSignature &&
-        (!layout.targets.length || snapshot.verified) && (!session.storyId || snapshot.tocEntries.length > 0);
+        confirmedRows(layout, session, snapshot);
       if (converged) break;
       previous = snapshot;
     }
@@ -375,8 +446,7 @@
       result.tocStoryAnchor = session.binding.anchor;
       result.tocStoryId = session.binding.id;
       var target = requireTocStory(doc, session.binding.id);
-      var page = requireArticleStartFrame(target, session.binding.id).parentPage;
-      result.tocPageIndex = requireArticlePage(doc, page, session.binding.id).documentOffset;
+      result.tocPageIndex = reservedPage(doc, target, session.binding.id).documentOffset;
       result.verifyOnly = session.binding.verifyOnly;
     }
     return result;

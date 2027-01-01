@@ -74,7 +74,7 @@ function assertStoryBindingReusable(ctx: {
   return ref;
 }
 
-function collectArticleImageReuse(ctx: {
+type ImageReuse = {
   repo: ProjectRepository;
   plan: IssuePlan;
   prior: IssuePlan;
@@ -84,22 +84,29 @@ function collectArticleImageReuse(ctx: {
   originalSha256: string;
   revisedSha256: string;
   images: ImageAssignment[];
-}): number {
-  const { repo, plan, prior, report, previous, article, originalSha256, revisedSha256, images } = ctx;
-  const priorImages = prior.plannedImages?.filter((i) => i.articleId === previous.articleId) ?? [];
+};
+
+type PreviousImage = NonNullable<IssuePlan['plannedImages']>[number];
+
+function alreadyRebound(ctx: ImageReuse, image: PreviousImage) {
+  const { repo, plan, prior, report, article, originalSha256, revisedSha256 } = ctx;
+  const retained = plan.plannedImages?.find(item => item.frameRef === image.frameRef);
+  if (!retained || !imagePlanState(prior, report, image) || image.manuscriptSha256 !== originalSha256) {
+    throw new IssueError('MANUAL_IMAGE_REVIEW_REQUIRED');
+  }
+  const revised = retained.articleId === article.articleId && retained.manuscriptSha256 === revisedSha256;
+  const expected = revised ? { ...image, articleId: article.articleId, manuscriptSha256: revisedSha256 } : image;
+  if (fingerprint(retained) !== fingerprint(expected)) throw new IssueError('IMAGE_CHOICE_CHANGED');
+  plannedImageSource(repo, plan.projectId, retained.fileId, retained.sourceSha256);
+  return revised;
+}
+
+function collectArticleImageReuse(ctx: ImageReuse): number {
+  const { prior, previous, article, images } = ctx;
+  const priorImages = prior.plannedImages?.filter(i => i.articleId === previous.articleId) ?? [];
   let pendingImages = 0;
   for (const image of priorImages) {
-    const retained = plan.plannedImages?.find((i) => i.frameRef === image.frameRef);
-    const validPrior = Boolean(retained) && Boolean(imagePlanState(prior, report, image)) && image.manuscriptSha256 === originalSha256;
-    if (!validPrior || !retained) throw new IssueError('MANUAL_IMAGE_REVIEW_REQUIRED');
-    if (retained.articleId === article.articleId && retained.manuscriptSha256 === revisedSha256) {
-      const expected = { ...image, articleId: article.articleId, manuscriptSha256: revisedSha256 };
-      if (fingerprint(retained) !== fingerprint(expected)) throw new IssueError('IMAGE_CHOICE_CHANGED');
-      plannedImageSource(repo, plan.projectId, retained.fileId, retained.sourceSha256);
-      continue;
-    }
-    if (fingerprint(image) !== fingerprint(retained)) throw new IssueError('IMAGE_CHOICE_CHANGED');
-    plannedImageSource(repo, plan.projectId, image.fileId, image.sourceSha256);
+    if (alreadyRebound(ctx, image)) continue;
     images.push({
       position: article.position,
       frameRef: image.frameRef,
