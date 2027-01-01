@@ -35,6 +35,7 @@ export interface ValidatedRunnerPreflight {
   readonly verifiedExecutable: string;
   readonly verifiedJsx: FileDigestAndStat;
   readonly verifiedR14Jsx?: FileDigestAndStat;
+  readonly verifiedImageJsx?: FileDigestAndStat;
   readonly safeRunDir: string;
 }
 
@@ -446,7 +447,12 @@ export async function validateRunnerPreflight(
   );
   const verifiedJsx = await verifyHostRuntimeScript(config.rawHostRuntimeJsxPath, config.rawAllowedScriptRoot);
   let verifiedR14Jsx: FileDigestAndStat | undefined;
+  let verifiedImageJsx: FileDigestAndStat | undefined;
   if (path.basename(verifiedJsx.canonicalPath) === 'folioweave-host-runtime.jsx') {
+    if (input.params.operation === 'issue-images') {
+      const imageModule = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-issue-images.jsx');
+      verifiedImageJsx = await verifyHostRuntimeScript(imageModule, config.rawAllowedScriptRoot);
+    }
     const candidateR14 = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-r14-operations.jsx');
     if (existsSync(candidateR14)) {
       verifiedR14Jsx = await verifyHostRuntimeScript(candidateR14, config.rawAllowedScriptRoot);
@@ -467,6 +473,7 @@ export async function validateRunnerPreflight(
     verifiedExecutable,
     verifiedJsx,
     ...(verifiedR14Jsx ? { verifiedR14Jsx } : {}),
+    ...(verifiedImageJsx ? { verifiedImageJsx } : {}),
     safeRunDir,
   };
 }
