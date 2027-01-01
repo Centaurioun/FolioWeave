@@ -5,9 +5,32 @@ import {
   type ReadKind, type ReadQueryClient, type ReadRequest, type ReadResult,
 } from './read-contract.ts';
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  openWorldHint: false,
+} as const;
+
+/** Enforce structurally that a read-only MCP host only registers read-only, non-destructive tools. */
+export function enforceReadOnlyRegistrations(server: McpServer): void {
+  const originalRegisterTool = server.registerTool.bind(server);
+  (server as unknown as { registerTool: typeof server.registerTool }).registerTool = ((
+    name: string,
+    config: { annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } },
+    callback: unknown,
+  ) => {
+    const annotations = config?.annotations;
+    if (annotations?.readOnlyHint !== true || annotations?.destructiveHint === true) {
+      throw new Error(`READ_IPC_WRITE_TOOL_FORBIDDEN:${name}`);
+    }
+    return originalRegisterTool(name, config as never, callback as never);
+  }) as typeof server.registerTool;
+}
+
 /** A transport facade over a trusted query client. Identity never comes from tool arguments. */
 export function createReadOnlyMcpServer(client: ReadQueryClient): McpServer {
   const server = new McpServer({ name: 'folioweave-read-only', version: '1.0.0' });
+  enforceReadOnlyRegistrations(server);
 
   function failure(code: 'INVALID_INPUT' | 'INVALID_PROJECTION' | 'RESULT_TOO_LARGE' | 'UNAVAILABLE'): ReadResult {
     return {
@@ -59,17 +82,17 @@ export function createReadOnlyMcpServer(client: ReadQueryClient): McpServer {
     return z.object({ result: z.union([success, ReadFailureSchema]) }).strict();
   }
   server.registerTool('system_status', {
-    title: 'System status', description: 'Return read-only service status.', inputSchema: empty, outputSchema: outputSchema('system_status'),
+    title: 'System status', description: 'Return read-only service status.', annotations: READ_ONLY_ANNOTATIONS, inputSchema: empty, outputSchema: outputSchema('system_status'),
   }, async (_args, extra) => query({ kind: 'system_status' }, extra.signal));
   server.registerTool('list_projects', {
-    title: 'List projects', description: 'Return bounded project metadata visible to the current actor.', inputSchema: empty, outputSchema: outputSchema('list_projects'),
+    title: 'List projects', description: 'Return bounded project metadata visible to the current actor.', annotations: READ_ONLY_ANNOTATIONS, inputSchema: empty, outputSchema: outputSchema('list_projects'),
   }, async (_args, extra) => query({ kind: 'list_projects' }, extra.signal));
   server.registerTool('get_project_overview', {
-    title: 'Project overview', description: 'Return bounded structural project metadata.',
+    title: 'Project overview', description: 'Return bounded structural project metadata.', annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: z.object({ projectId: ReadId }).strict(), outputSchema: outputSchema('get_project_overview'),
   }, async ({ projectId }, extra) => query({ kind: 'get_project_overview', projectId }, extra.signal));
   server.registerTool('get_job_status', {
-    title: 'Job status', description: 'Return the authoritative state of a visible job.',
+    title: 'Job status', description: 'Return the authoritative state of a visible job.', annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: z.object({ jobId: ReadId }).strict(), outputSchema: outputSchema('get_job_status'),
   }, async ({ jobId }, extra) => query({ kind: 'get_job_status', jobId }, extra.signal));
   return server;

@@ -1,12 +1,26 @@
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { link, lstat, mkdir, open, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from '../fenced-persistence.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from '../writer-authority.ts';
 
 export const CLAIM_JOURNAL_FILENAME = 'approval-claims.journal';
 export const CLAIM_WRITER_LOCK_FILENAME = 'claims.writer-lock';
+
+const IGNORABLE_DIR_SYNC_CODES = new Set(['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS']);
+
+function isPrivateRegularStat(stat: Stats): boolean {
+  return stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0;
+}
+
+function isPrivateRegularLstat(stat: Stats): boolean {
+  return !stat.isSymbolicLink() && isPrivateRegularStat(stat);
+}
+
+function isSameInode(before: Stats, after: Stats): boolean {
+  return before.dev === after.dev && before.ino === after.ino;
+}
 
 export function isMissingFileError(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
@@ -22,14 +36,13 @@ export async function ensurePrivateJournalRoot(root: string): Promise<void> {
 
 export async function readPrivateClaimJournalFile(filePath: string): Promise<Buffer> {
   const before = await lstat(filePath);
-  if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || (before.mode & 0o077) !== 0) {
+  if (!isPrivateRegularLstat(before)) {
     throw new Error(`Approval claim journal file is not private and regular: ${path.basename(filePath)}`);
   }
   const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || after.nlink !== 1 || (after.mode & 0o077) !== 0 ||
-        before.dev !== after.dev || before.ino !== after.ino) {
+    if (!isPrivateRegularStat(after) || !isSameInode(before, after)) {
       throw new Error(`Approval claim journal file changed during read: ${path.basename(filePath)}`);
     }
     return await handle.readFile();
@@ -45,7 +58,7 @@ export async function syncJournalDirectory(root: string): Promise<void> {
       await dir.sync();
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (!['EINVAL', 'ENOTSUP', 'EISDIR', 'ENOSYS'].includes(String(code))) throw error;
+      if (!IGNORABLE_DIR_SYNC_CODES.has(String(code))) throw error;
     }
   } finally {
     await dir.close();
@@ -96,8 +109,7 @@ export async function quarantineAndTruncateTornTail(params: {
   const handle = await open(params.journalPath, constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const after = await handle.stat();
-    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino ||
-        after.nlink !== 1 || (after.mode & 0o077) !== 0) {
+    if (!isPrivateRegularStat(after) || !isSameInode(before, after)) {
       throw new Error('Approval claim journal changed before torn-tail recovery');
     }
     await handle.truncate(params.completeLength);
@@ -128,54 +140,146 @@ export async function appendClaimJournalLine(params: {
   });
 }
 
-async function acquireClaimWriterLock(lockPath: string, lockTimeoutMs: number) {
+interface PublishedClaimWriterLock {
+  readonly handle: FileHandle;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+type InspectedClaimWriterLock =
+  | { readonly status: 'missing' }
+  | { readonly status: 'unsafe' }
+  | { readonly status: 'unreadable' }
+  | { readonly status: 'present'; readonly rawText: string; readonly dev: number; readonly ino: number };
+
+async function publishClaimWriterLockFile(lockPath: string): Promise<PublishedClaimWriterLock> {
+  const tempPath = path.join(path.dirname(lockPath), `.${path.basename(lockPath)}.tmp.${process.pid}.${randomUUID()}`);
+  let handle: FileHandle | undefined;
+  let published = false;
+  try {
+    handle = await open(
+      tempPath,
+      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    const stat = await handle.stat();
+    if (!isPrivateRegularStat(stat)) {
+      throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
+    }
+    await handle.writeFile(`${process.pid}\n`);
+    await handle.sync();
+    await link(tempPath, lockPath);
+    published = true;
+    return { handle, dev: stat.dev, ino: stat.ino };
+  } catch (error) {
+    if (!published && handle) {
+      await handle.close().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    await unlink(tempPath).catch(() => undefined);
+  }
+}
+
+async function inspectClaimWriterLockFile(lockPath: string): Promise<InspectedClaimWriterLock> {
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      lockPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { status: 'missing' };
+    if (code === 'ELOOP') return { status: 'unsafe' };
+    return { status: 'unreadable' };
+  }
+  try {
+    const stat = await handle.stat();
+    if (stat.nlink === 0) return { status: 'missing' };
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return { status: 'unsafe' };
+    if (stat.nlink > 2) return { status: 'unsafe' };
+    const rawText = await handle.readFile('utf8');
+    return { status: 'present', rawText, dev: stat.dev, ino: stat.ino };
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function unlinkClaimWriterLockIfSameInode(
+  lockPath: string,
+  expected: { readonly dev: number; readonly ino: number },
+): Promise<boolean> {
+  let current: Stats;
+  try {
+    current = await lstat(lockPath);
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
+  }
+  if (!current.isFile() || current.isSymbolicLink()) return false;
+  if (current.dev !== expected.dev || current.ino !== expected.ino) return false;
+  try {
+    await unlink(lockPath);
+    return true;
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
+  }
+}
+
+function parseClaimLockOwnerPid(rawText: string): number {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) return 0;
+  const ownerPid = Number(trimmed);
+  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
+    throw new Error('CLAIM_WRITER_LOCK_INVALID');
+  }
+  return ownerPid;
+}
+
+function isLockOwnerProcessAlive(ownerPid: number): boolean {
+  try {
+    process.kill(ownerPid, 0);
+    return true;
+  } catch (probeError) {
+    if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
+      return false;
+    }
+    throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
+  }
+}
+
+async function tryClearStaleLockFile(lockPath: string): Promise<boolean> {
+  const inspected = await inspectClaimWriterLockFile(lockPath);
+  if (inspected.status === 'missing') return true;
+  if (inspected.status === 'unsafe') throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
+  if (inspected.status === 'unreadable') throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
+  const ownerPid = parseClaimLockOwnerPid(inspected.rawText);
+  if (ownerPid <= 0 || ownerPid === process.pid) return false;
+  if (isLockOwnerProcessAlive(ownerPid)) return false;
+  await unlinkClaimWriterLockIfSameInode(lockPath, inspected).catch(() => false);
+  return true;
+}
+
+async function acquireClaimWriterLock(
+  lockPath: string,
+  lockTimeoutMs: number,
+): Promise<PublishedClaimWriterLock> {
   const deadline = Date.now() + lockTimeoutMs;
   while (true) {
     try {
-      const handle = await open(
-        lockPath,
-        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-        0o600,
-      );
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-        await handle.close().catch(() => undefined);
-        throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-      }
-      await handle.writeFile(`${process.pid}\n`);
-      await handle.sync();
-      return handle;
+      return await publishClaimWriterLockFile(lockPath);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST') {
         if (error instanceof Error && error.message.startsWith('CLAIM_WRITER_LOCK_')) throw error;
         throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
       }
-      const lockInfo = await lstat(lockPath).catch(() => null);
-      if (!lockInfo) continue;
-      if (!lockInfo.isFile() || lockInfo.isSymbolicLink() || lockInfo.nlink !== 1 || (lockInfo.mode & 0o077) !== 0) {
-        throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-      }
-      const rawPid = await readFile(lockPath, 'utf8').catch(() => '');
-      const ownerPid = Number(rawPid.trim());
-      if (rawPid.trim().length > 0 && (!Number.isSafeInteger(ownerPid) || ownerPid <= 0)) {
-        throw new Error('CLAIM_WRITER_LOCK_INVALID');
-      }
-      if (ownerPid > 0 && ownerPid !== process.pid) {
-        let alive = true;
-        try {
-          process.kill(ownerPid, 0);
-        } catch (probeError) {
-          if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-            alive = false;
-          } else {
-            throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
-          }
-        }
-        if (!alive) {
-          await rm(lockPath, { force: true }).catch(() => undefined);
-          continue;
-        }
+      if (await tryClearStaleLockFile(lockPath)) {
+        continue;
       }
       if (Date.now() >= deadline) {
         throw new Error('CLAIM_WRITER_LOCK_HELD');
@@ -195,11 +299,14 @@ export async function withClaimWriterLock<T>(
 ): Promise<T> {
   assertWriterFenceToken(params.fenceToken);
   const lockPath = path.join(params.root, CLAIM_WRITER_LOCK_FILENAME);
-  const lockHandle = await acquireClaimWriterLock(lockPath, params.lockTimeoutMs);
+  const lock = await acquireClaimWriterLock(lockPath, params.lockTimeoutMs);
   try {
     return await action();
   } finally {
-    await lockHandle.close().catch(() => undefined);
-    await rm(lockPath, { force: true }).catch(() => undefined);
+    try {
+      await unlinkClaimWriterLockIfSameInode(lockPath, lock).catch(() => false);
+    } finally {
+      await lock.handle.close().catch(() => undefined);
+    }
   }
 }

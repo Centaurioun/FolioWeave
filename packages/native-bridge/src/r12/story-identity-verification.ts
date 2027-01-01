@@ -27,6 +27,14 @@ export function normalizeNativeStoryContentsToParagraphs(nativeStoryContents: st
     .map((p) => p.replace(/\r\n?|\n/g, '\u2028'));
 }
 
+function normalizeForExpectedParagraphs(contents: string, expected: readonly string[]): string[] {
+  const actual = contents.split('\r').map(paragraph => paragraph.replace(/\n/g, '\u2028'));
+  // InDesign may emit one terminal delimiter. An authored final blank is
+  // also a delimiter, so only discard one when the paragraph count is larger.
+  if (actual.length === expected.length + 1 && actual[actual.length - 1] === '') actual.pop();
+  return actual;
+}
+
 export interface NativeStoryTextFidelityResult {
   readonly ok: true;
   readonly paragraphCount: number;
@@ -47,7 +55,7 @@ export function verifyNativeStoryTextFidelity(input: {
   }
 
   const expectedParagraphs = normalizeStoryTextParagraphs(input.expectedBlocks);
-  const nativeParagraphs = normalizeNativeStoryContentsToParagraphs(input.nativeStoryContents);
+  const nativeParagraphs = normalizeForExpectedParagraphs(input.nativeStoryContents, expectedParagraphs);
 
   if (nativeParagraphs.length !== expectedParagraphs.length) {
     throw new DocxPlacementError(
@@ -185,6 +193,23 @@ function computeIdmlFramePageLocalBoundsPt(
   return null;
 }
 
+function isDocumentActiveIdmlStory(
+  story: IdmlInspectionReport['stories'][number] | undefined,
+): boolean {
+  return Boolean(story && story.isActive && story.storyContext === 'document-active');
+}
+
+function isValidIdmlStoryFrame(
+  idmlFrame: IdmlTextFrameRecord | undefined,
+  expectedStoryId: string,
+): boolean {
+  return Boolean(
+    idmlFrame &&
+      idmlFrame.parentStoryId === expectedStoryId &&
+      idmlFrame.spreadType === 'document-spread',
+  );
+}
+
 function validateIdmlStoryAndFrames(
   idmlReport: IdmlInspectionReport,
   expectedStoryId: string,
@@ -198,7 +223,7 @@ function validateIdmlStoryAndFrames(
   }
 
   const idmlStory = idmlReport.stories.find((s) => s.storyId === expectedStoryId);
-  if (!idmlStory || !idmlStory.isActive || idmlStory.storyContext !== 'document-active') {
+  if (!isDocumentActiveIdmlStory(idmlStory)) {
     throw new ComposedIdmlVerificationError(
       'NATIVE_STORY_IDENTITY_MISMATCH',
       `IDML story "${expectedStoryId}" is missing or not document-active.`,
@@ -207,8 +232,7 @@ function validateIdmlStoryAndFrames(
 
   const idmlFrameById = new Map(idmlReport.textFrames.map((f) => [f.frameId, f]));
   for (const frameId of expectedOrderedFrameIds) {
-    const idmlFrame = idmlFrameById.get(frameId);
-    if (!idmlFrame || idmlFrame.parentStoryId !== expectedStoryId || idmlFrame.spreadType !== 'document-spread') {
+    if (!isValidIdmlStoryFrame(idmlFrameById.get(frameId), expectedStoryId)) {
       throw new ComposedIdmlVerificationError(
         'NATIVE_STORY_IDENTITY_MISMATCH',
         `IDML frame "${frameId}" is missing, belongs to a different story, or is not on a document spread.`,
@@ -225,7 +249,8 @@ function findUniqueMatchingNativeStory(
   expectedFrameCount: number,
   expectedBlocks: readonly { readonly text: string }[],
 ): NativeComposedStory {
-  const expectedCanonicalText = normalizeStoryTextParagraphs(expectedBlocks).join('\r');
+  const expectedParagraphs = normalizeStoryTextParagraphs(expectedBlocks);
+  const expectedCanonicalText = expectedParagraphs.join('\r');
 
   // Deterministic native story match: active story + matching frame count + exact normalized text
   const matchingNativeStories = nativeReport.stories.filter((story) => {
@@ -234,7 +259,7 @@ function findUniqueMatchingNativeStory(
       story.containerFrameIds.length === expectedFrameCount ||
       story.frameIds.length === expectedFrameCount;
     if (!countMatches || story.contents === null) return false;
-    const nativeCanonical = normalizeNativeStoryContentsToParagraphs(story.contents).join('\r');
+    const nativeCanonical = normalizeForExpectedParagraphs(story.contents, expectedParagraphs).join('\r');
     return nativeCanonical === expectedCanonicalText;
   });
 
@@ -246,6 +271,49 @@ function findUniqueMatchingNativeStory(
   }
 
   return matchingNativeStories[0]!;
+}
+
+function resolveNextLinkedNativeFrame(
+  current: NativeComposedTextFrame,
+  nativeFrameById: ReadonlyMap<string, NativeComposedTextFrame>,
+  matchedStoryId: string,
+): NativeComposedTextFrame | undefined {
+  if (current.nextFrameId === null) {
+    return undefined;
+  }
+  const nextFrame = nativeFrameById.get(current.nextFrameId);
+  if (!nextFrame) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_STORY_IDENTITY_MISMATCH',
+      `Broken nextFrameId "${current.nextFrameId}" from native frame "${current.id}" in story "${matchedStoryId}".`,
+    );
+  }
+  if (nextFrame.storyId !== matchedStoryId) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_STORY_IDENTITY_MISMATCH',
+      `Cross-story frame link from "${current.id}" (story "${matchedStoryId}") to "${nextFrame.id}" (story "${String(nextFrame.storyId)}").`,
+    );
+  }
+  return nextFrame;
+}
+
+function assertContainerFrameIdsMatch(
+  matchedStory: NativeComposedStory,
+  nativeOrderedFrames: readonly NativeComposedTextFrame[],
+): void {
+  if (matchedStory.containerFrameIds.length === 0) {
+    return;
+  }
+  const orderedNativeIds = nativeOrderedFrames.map((f) => f.id);
+  const lengthMismatch = matchedStory.containerFrameIds.length !== orderedNativeIds.length;
+  const orderMismatch =
+    !lengthMismatch && matchedStory.containerFrameIds.some((id, idx) => id !== orderedNativeIds[idx]);
+  if (lengthMismatch || orderMismatch) {
+    throw new ComposedIdmlVerificationError(
+      'NATIVE_STORY_IDENTITY_MISMATCH',
+      `Matched native story "${matchedStory.id}" containerFrameIds [${matchedStory.containerFrameIds.join(', ')}] do not match traversed frame chain [${orderedNativeIds.join(', ')}].`,
+    );
+  }
 }
 
 function traverseLinkedNativeFrameChain(
@@ -293,25 +361,7 @@ function traverseLinkedNativeFrameChain(
     visited.add(current.id);
     nativeOrderedFrames.push(current);
     expectedPrevId = current.id;
-
-    if (current.nextFrameId === null) {
-      current = undefined;
-    } else {
-      const nextFrame = nativeFrameById.get(current.nextFrameId);
-      if (!nextFrame) {
-        throw new ComposedIdmlVerificationError(
-          'NATIVE_STORY_IDENTITY_MISMATCH',
-          `Broken nextFrameId "${current.nextFrameId}" from native frame "${current.id}" in story "${matchedStory.id}".`,
-        );
-      }
-      if (nextFrame.storyId !== matchedStory.id) {
-        throw new ComposedIdmlVerificationError(
-          'NATIVE_STORY_IDENTITY_MISMATCH',
-          `Cross-story frame link from "${current.id}" (story "${matchedStory.id}") to "${nextFrame.id}" (story "${String(nextFrame.storyId)}").`,
-        );
-      }
-      current = nextFrame;
-    }
+    current = resolveNextLinkedNativeFrame(current, nativeFrameById, matchedStory.id);
   }
 
   if (nativeOrderedFrames.length !== expectedFrameCount) {
@@ -321,19 +371,7 @@ function traverseLinkedNativeFrameChain(
     );
   }
 
-  if (matchedStory.containerFrameIds.length > 0) {
-    const orderedNativeIds = nativeOrderedFrames.map((f) => f.id);
-    if (
-      matchedStory.containerFrameIds.length !== orderedNativeIds.length ||
-      matchedStory.containerFrameIds.some((id, idx) => id !== orderedNativeIds[idx])
-    ) {
-      throw new ComposedIdmlVerificationError(
-        'NATIVE_STORY_IDENTITY_MISMATCH',
-        `Matched native story "${matchedStory.id}" containerFrameIds [${matchedStory.containerFrameIds.join(', ')}] do not match traversed frame chain [${orderedNativeIds.join(', ')}].`,
-      );
-    }
-  }
-
+  assertContainerFrameIdsMatch(matchedStory, nativeOrderedFrames);
   return nativeOrderedFrames;
 }
 

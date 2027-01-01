@@ -4,10 +4,13 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  isTogglePropertyOn,
   matchesTag,
   type OrderedXmlNode,
   type RelationshipMap,
 } from '../ooxml-traversal.ts';
+
+export const TEXT_BOX_REVIEW_FLAG = 'textBox(w:txbxContent)';
 
 export interface ParagraphExtraction {
   text: string;
@@ -100,78 +103,102 @@ export function createEmptyParagraphExtraction(): ParagraphExtraction {
   };
 }
 
+function inspectParagraphDefaultRunProperties(
+  rPrNode: OrderedXmlNode,
+  acc: ParagraphExtraction,
+): void {
+  // Paragraph-level default run properties (<w:pPr><w:rPr>) — NOT inline run formatting!
+  for (const rPrChild of getChildren(rPrNode)) {
+    const rTag = getTagName(rPrChild);
+    if (matchesTag(rTag, 'b') && isTogglePropertyOn(rPrChild)) acc.hasParagraphDefaultBold = true;
+    if (matchesTag(rTag, 'i') && isTogglePropertyOn(rPrChild)) acc.hasParagraphDefaultItalic = true;
+    if (matchesTag(rTag, 'rPrChange')) {
+      acc.hasTrackedChanges = true;
+      acc.unsupportedFlags.add('pPr:rPrChange');
+    }
+  }
+}
+
+function inspectSingleParagraphProperty(
+  child: OrderedXmlNode,
+  acc: ParagraphExtraction,
+): void {
+  const tag = getTagName(child);
+  const isStyle = matchesTag(tag, 'pStyle');
+  if (isStyle || matchesTag(tag, 'jc')) {
+    const value = getAttr(child, 'val');
+    if (value) acc[isStyle ? 'styleVal' : 'alignment'] = value;
+    return;
+  }
+  if (matchesTag(tag, 'rPr')) {
+    inspectParagraphDefaultRunProperties(child, acc);
+    return;
+  }
+  if (matchesTag(tag, 'pPrChange')) {
+    acc.hasTrackedChanges = true;
+    acc.unsupportedFlags.add('pPrChange');
+    return;
+  }
+  if (matchesTag(tag, 'numPr')) {
+    acc.unsupportedFlags.add('listNumbering(w:numPr)');
+    return;
+  }
+  if (matchesTag(tag, 'framePr')) {
+    acc.unsupportedFlags.add('textFrameProperties(w:framePr)');
+  }
+}
+
 export function inspectParagraphProperties(
   pPrChildren: OrderedXmlNode[],
-  acc: ParagraphExtraction
+  acc: ParagraphExtraction,
 ): void {
   for (const child of pPrChildren) {
-    const tag = getTagName(child);
-    if (matchesTag(tag, 'pStyle')) {
-      const val = getAttr(child, 'val');
-      if (val) acc.styleVal = val;
-    } else if (matchesTag(tag, 'jc')) {
-      const val = getAttr(child, 'val');
-      if (val) acc.alignment = val;
-    } else if (matchesTag(tag, 'rPr')) {
-      // Paragraph-level default run properties (<w:pPr><w:rPr>) — NOT inline run formatting!
-      for (const rPrChild of getChildren(child)) {
-        const rTag = getTagName(rPrChild);
-        if (matchesTag(rTag, 'b')) {
-          const val = getAttr(rPrChild, 'val');
-          if (val !== '0' && val !== 'false') acc.hasParagraphDefaultBold = true;
-        } else if (matchesTag(rTag, 'i')) {
-          const val = getAttr(rPrChild, 'val');
-          if (val !== '0' && val !== 'false') acc.hasParagraphDefaultItalic = true;
-        } else if (matchesTag(rTag, 'rPrChange')) {
-          acc.hasTrackedChanges = true;
-          acc.unsupportedFlags.add('pPr:rPrChange');
-        }
-      }
-    } else if (matchesTag(tag, 'pPrChange')) {
-      acc.hasTrackedChanges = true;
-      acc.unsupportedFlags.add('pPrChange');
-    } else if (matchesTag(tag, 'numPr')) {
-      acc.unsupportedFlags.add('listNumbering(w:numPr)');
-    } else if (matchesTag(tag, 'framePr')) {
-      acc.unsupportedFlags.add('textFrameProperties(w:framePr)');
-    }
+    inspectSingleParagraphProperty(child, acc);
+  }
+}
+
+function inspectSingleRunProperty(
+  prop: OrderedXmlNode,
+  acc: ParagraphExtraction,
+  flags: RunFormattingFlags,
+): void {
+  const pTag = getTagName(prop);
+  if (matchesTag(pTag, 'b') && isTogglePropertyOn(prop)) flags.bold = true;
+  if (matchesTag(pTag, 'i') && isTogglePropertyOn(prop)) flags.italic = true;
+  if (matchesTag(pTag, 'u') && isTogglePropertyOn(prop)) flags.underline = true;
+  if (matchesTag(pTag, 'strike') || matchesTag(pTag, 'dstrike')) {
+    acc.unsupportedFlags.add('strikethrough');
+    return;
+  }
+  if (matchesTag(pTag, 'vertAlign')) {
+    const val = getAttr(prop, 'val');
+    if (val && val !== 'baseline') acc.unsupportedFlags.add(`vertAlign:${val}`);
+    return;
+  }
+  if (matchesTag(pTag, 'highlight') || matchesTag(pTag, 'shd')) {
+    acc.unsupportedFlags.add('runShadingOrHighlight');
+    return;
+  }
+  if (matchesTag(pTag, 'rPrChange')) {
+    acc.hasTrackedChanges = true;
+    acc.unsupportedFlags.add('rPrChange');
   }
 }
 
 export function inspectRunProperties(
   rPrChildren: OrderedXmlNode[],
   acc: ParagraphExtraction,
-  flags: RunFormattingFlags
+  flags: RunFormattingFlags,
 ): void {
   for (const prop of rPrChildren) {
-    const pTag = getTagName(prop);
-    if (matchesTag(pTag, 'b')) {
-      const val = getAttr(prop, 'val');
-      if (val !== '0' && val !== 'false') flags.bold = true;
-    } else if (matchesTag(pTag, 'i')) {
-      const val = getAttr(prop, 'val');
-      if (val !== '0' && val !== 'false') flags.italic = true;
-    } else if (matchesTag(pTag, 'u')) {
-      const val = getAttr(prop, 'val');
-      if (val !== 'none' && val !== '0' && val !== 'false') flags.underline = true;
-    } else if (matchesTag(pTag, 'strike') || matchesTag(pTag, 'dstrike')) {
-      acc.unsupportedFlags.add('strikethrough');
-    } else if (matchesTag(pTag, 'vertAlign')) {
-      const val = getAttr(prop, 'val');
-      if (val && val !== 'baseline') acc.unsupportedFlags.add(`vertAlign:${val}`);
-    } else if (matchesTag(pTag, 'highlight') || matchesTag(pTag, 'shd')) {
-      acc.unsupportedFlags.add('runShadingOrHighlight');
-    } else if (matchesTag(pTag, 'rPrChange')) {
-      acc.hasTrackedChanges = true;
-      acc.unsupportedFlags.add('rPrChange');
-    }
+    inspectSingleRunProperty(prop, acc, flags);
   }
 }
 
 export function captureInlineText(
   text: string,
   acc: ParagraphExtraction,
-  ctx: WalkContext
+  ctx: WalkContext,
 ): string {
   let appendedRunText = '';
   if (!ctx.inDeletion) {
@@ -187,7 +214,7 @@ export function captureInlineText(
 export function captureDeletedText(
   delVal: string,
   acc: ParagraphExtraction,
-  ctx: WalkContext
+  ctx: WalkContext,
 ): void {
   // Tracked deletion text: record in revision buffer ONLY, never merge into clean paragraph text!
   acc.hasTrackedChanges = true;
@@ -203,42 +230,41 @@ export function captureDeletedText(
   }
 }
 
+function recordNoteReference(node: OrderedXmlNode, targetIds: string[]): void {
+  const noteId = getAttr(node, 'id');
+  if (noteId && !targetIds.includes(noteId)) {
+    targetIds.push(noteId);
+  }
+}
+
 export function captureFootnoteReference(
   node: OrderedXmlNode,
-  acc: ParagraphExtraction
+  acc: ParagraphExtraction,
 ): void {
   acc.hasFootnoteRefs = true;
-  const fnId = getAttr(node, 'id');
-  if (fnId && !acc.footnoteIds.includes(fnId)) {
-    acc.footnoteIds.push(fnId);
-  }
+  recordNoteReference(node, acc.footnoteIds);
 }
 
 export function captureEndnoteReference(
   node: OrderedXmlNode,
-  acc: ParagraphExtraction
+  acc: ParagraphExtraction,
 ): void {
   acc.hasEndnoteRefs = true;
-  const enId = getAttr(node, 'id');
-  if (enId && !acc.endnoteIds.includes(enId)) {
-    acc.endnoteIds.push(enId);
-  }
+  recordNoteReference(node, acc.endnoteIds);
   acc.unsupportedFlags.add('endnoteReference');
 }
 
 export function captureSpecialInlineToken(
   node: OrderedXmlNode,
   acc: ParagraphExtraction,
-  ctx: WalkContext
+  ctx: WalkContext,
 ): { matched: boolean; appendedRunText: string } {
   const specialToken = extractSpecialInlineToken(node);
   if (!specialToken) {
     return { matched: false, appendedRunText: '' };
   }
-  let appendedRunText = '';
-  if (specialToken.text.length > 0) {
-    appendedRunText = captureInlineText(specialToken.text, acc, ctx);
-  }
+  const appendedRunText =
+    specialToken.text.length > 0 ? captureInlineText(specialToken.text, acc, ctx) : '';
   if (specialToken.flag) {
     acc.unsupportedFlags.add(specialToken.flag);
   }
@@ -248,19 +274,22 @@ export function captureSpecialInlineToken(
   return { matched: true, appendedRunText };
 }
 
+function hasAnyRunFormatting(flags: RunFormattingFlags): boolean {
+  return flags.bold || flags.italic || flags.underline;
+}
+
 export function finalizeRunFormatting(
   acc: ParagraphExtraction,
   ctx: WalkContext,
   runTextLength: number,
-  flags: RunFormattingFlags
+  flags: RunFormattingFlags,
 ): void {
-  if (!ctx.inDeletion && runTextLength > 0) {
-    acc.totalTextRuns++;
-    if (flags.bold) acc.hasBold = true;
-    if (flags.italic) acc.hasItalic = true;
-    if (flags.underline) acc.hasUnderline = true;
-    if (flags.bold || flags.italic || flags.underline) {
-      acc.formattedTextRuns++;
-    }
+  if (ctx.inDeletion || runTextLength <= 0) return;
+  acc.totalTextRuns++;
+  if (flags.bold) acc.hasBold = true;
+  if (flags.italic) acc.hasItalic = true;
+  if (flags.underline) acc.hasUnderline = true;
+  if (hasAnyRunFormatting(flags)) {
+    acc.formattedTextRuns++;
   }
 }
