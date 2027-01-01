@@ -9,7 +9,7 @@ import {
   type VerifiedFileIdentity,
 } from '../backup-verifier.ts';
 import {
-  APP_STORE_ROOTS,
+  applicationStoreRoots,
   RestorePostPublishSyncError,
   SOURCES,
   WORKSPACE,
@@ -236,6 +236,7 @@ export async function sealStagedLocalRestore(
 }
 
 async function scanApplicationStorePaths(params: {
+  stores: readonly string[];
   rootDir: string;
   maxFiles: number;
   validatePath: (relativePath: string) => void;
@@ -262,7 +263,7 @@ async function scanApplicationStorePaths(params: {
     }
   }
 
-  for (const storeRoot of APP_STORE_ROOTS) {
+  for (const storeRoot of params.stores) {
     await visit(join(rootDir, storeRoot), storeRoot);
   }
   return paths;
@@ -313,14 +314,14 @@ export async function sealStagedApplicationRestore(
   const errorPrefix = `${label} final pre-publication integrity check failed`;
   assertPrivateOwnedDirectoryStat(await lstat(request.rootDir), `${label} root`);
 
-  const expectedRootEntries = request.restoreState
-    ? [...APP_STORE_ROOTS, request.restoreState.relativePath]
-    : [...APP_STORE_ROOTS];
+  const stores = applicationStoreRoots(request.expectedFiles);
+  const expectedRootEntries = request.restoreState ? [...stores, request.restoreState.relativePath] : stores;
   if (!hasExactSortedEntries(await readdir(request.rootDir), expectedRootEntries)) {
     throw new Error(`${errorPrefix}: unexpected or missing root entries`);
   }
 
   const onDiskPaths = await scanApplicationStorePaths({
+    stores,
     rootDir: request.rootDir,
     maxFiles: request.maxFiles,
     validatePath: request.validatePath,
@@ -410,11 +411,11 @@ export function collectSealedIdentities(
   anchorPaths: readonly string[],
 ): SealedRestoreAnchor[] {
   const anchors: SealedRestoreAnchor[] = [];
+  const present = new Set(files.map(file => file.path));
   for (const relPath of anchorPaths) {
-    const file = files.find((entry) => entry.path === relPath);
     const identity = expectedIdentities.get(relPath);
     const digest = verifiedDigests.get(relPath);
-    if (!file || !identity || !digest) continue;
+    if (!present.has(relPath) || !identity || !digest) continue;
     anchors.push({
       relativePath: relPath,
       expected: {

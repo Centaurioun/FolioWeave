@@ -617,7 +617,7 @@ test('Unified OOXML lexical and structural parity: entities, escaped markup, whi
   assert.equal(tableBlock.table.rows[0]!.cells[1]!.nestedTables[0]!.rows[0]!.cells[1]!.text, 'İç-2: "Son"');
 
   // Unsupported-content accounting: mc:AlternateContent + m:oMath
-  const altSeg = article.segments.find((s) => s.text === 'Fallback & Selected');
+  const altSeg = article.segments.find((s) => s.text === 'Fallback & Selectedx < y & z > 0');
   assert.ok(altSeg);
   assert.equal(altSeg.preservationStatus, 'unsupported');
   assert.ok(altSeg.unsupportedFormattingFlags.includes('mc:AlternateContent'));

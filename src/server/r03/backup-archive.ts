@@ -1,3 +1,4 @@
+import {assertBackupReady} from './backup-readiness.ts';
 import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -10,8 +11,11 @@ import {
 } from '../backup-verifier.ts';
 import { projectSourceBlobFileName } from '../project-store-contract.ts';
 import {
-  APP_DISPOSITIONS,
+  applicationDispositions,
+  checkTransferCancellation,
+  withTransferCancellation,
   APP_STORE_ROOTS,
+  PRODUCTION_RECOVERY,
   APPLICATION_FORMAT,
   APPLICATION_MANIFEST,
   ApplicationManifestSchema,
@@ -125,6 +129,29 @@ async function collectApplicationStore(
   }
 }
 
+async function collectApplicationPayload(ctx: {
+  source: string; payload: string; state: ApplicationTransferState;
+  maxBytes: number; maxFiles: number; options: LocalBackupOptions;
+}) {
+  const { source, payload, state, maxBytes, maxFiles, options } = ctx;
+  for (const storeRoot of APP_STORE_ROOTS) {
+    const from = join(source, storeRoot);
+    const to = join(payload, storeRoot);
+    await requirePrivateDirectory(from, `${storeRoot} store`);
+    await collectApplicationStore(from, to, storeRoot, state, maxBytes, maxFiles, options.onFileHashed);
+  }
+  // A previously recovered history stays inert through subsequent backup cycles.
+  const prior = join(source, PRODUCTION_RECOVERY);
+  if (await exists(prior)) {
+    await requirePrivateDirectory(prior, 'production recovery');
+    await collectApplicationStore(prior, join(payload, PRODUCTION_RECOVERY), PRODUCTION_RECOVERY,
+      state, maxBytes, maxFiles, options.onFileHashed);
+  }
+  if (await exists(join(source, 'production-recipes-v1'))) {
+    const { captureProductionHistory } = await import('./production-archive.ts');
+    await captureProductionHistory({ source, payload, state, maxBytes, maxFiles, onFileHashed: options.onFileHashed });
+  }
+}
 async function transferLocalBackupPayload(
   source: string,
   sourceDir: string,
@@ -201,8 +228,7 @@ async function transferLocalBackupPayload(
  *   including before completion-manifest publication, is outside that guarantee; subsequent
  *   restore verification remains responsible for detecting persisted-content mismatches. This
  *   does not claim immunity to sub-atomic kernel TOCTOU during the manifest write itself.
- * - Mid-flight cooperative cancellation (`AbortSignal`) is unsupported; thrown errors fail closed
- *   without creating a completion manifest.
+ * - Cancellation before manifest publication preserves the incomplete directory for inspection.
  */
 async function createLocalBackupUnlocked(
   sourceRoot: string,
@@ -249,12 +275,13 @@ async function createLocalBackupUnlocked(
 
     await syncDirectory(join(target, SOURCES));
     await syncDirectory(target);
+    const createdAt = (options.now ?? (() => new Date()))().toISOString();
     await verifyPersistedLocalPayloadForPublication(target, files, expectedIdentities, totalBytes, maxBytes);
     const manifest = BackupManifestSchema.parse({
       schemaVersion: 1,
       format: 'folioweave-local-backup-v1',
       backupId: randomUUID(),
-      createdAt: (options.now ?? (() => new Date()))().toISOString(),
+      createdAt,
       fileCount: files.length,
       totalBytes,
       files,
@@ -263,6 +290,7 @@ async function createLocalBackupUnlocked(
     if (manifestBytes.length > MAX_MANIFEST_BYTES) {
       throw new Error('Backup manifest exceeds the supported size limit');
     }
+    checkTransferCancellation(options);
     await writePrivateFile(join(target, BACKUP_MANIFEST), manifestBytes);
     await syncDirectory(target);
     return {
@@ -282,6 +310,7 @@ export async function createLocalBackup(
   destination: string,
   options: LocalBackupOptions = {},
 ): Promise<LocalBackupResult> {
+  options = withTransferCancellation(options);
   const source = requireAbsolute(sourceRoot, 'source workspace');
   const lease = await acquireLocalDataLease(dirname(source), { adjustRootPermissions: false });
   try {
@@ -292,7 +321,7 @@ export async function createLocalBackup(
 }
 
 /**
- * Creates a cold, application-wide snapshot of the three authoritative data stores.
+ * Snapshots the three authoritative stores and any production history in a separate inert store.
  *
  * Concurrent-writer threat model & pre-publication boundary:
  * - Single-user local POSIX workstation model coordinated on `dataRoot` via
@@ -305,14 +334,14 @@ export async function createLocalBackup(
  *   manifest entry before writing `application-backup-manifest-v1.json`.
  * - Does not claim immunity to arbitrary hostile same-OS-account mutation after publication
  *   (detected at restore time) or sub-atomic kernel TOCTOU during the manifest write syscall.
- * - Mid-flight cooperative cancellation (`AbortSignal`) is unsupported; failures leave no
- *   completion manifest on disk.
+ * - Cancellation is checked between transfers and before writing the completion manifest.
  */
 export async function createApplicationBackup(
   dataRoot: string,
   destination: string,
   options: LocalBackupOptions = {},
 ): Promise<LocalBackupResult> {
+  options = withTransferCancellation(options);
   const { maxBytes, maxFiles, source, target } = await resolveArchiveEndpoints(dataRoot, destination, options, {
     sourceLabel: 'application data root',
     destinationLabel: 'application backup destination',
@@ -321,23 +350,19 @@ export async function createApplicationBackup(
   });
   const lease = await acquireLocalDataLease(source);
   try {
+    await assertBackupReady(source);
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
     await mkdir(payload, { mode: 0o700 });
     const state: ApplicationTransferState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
-    for (const storeRoot of APP_STORE_ROOTS) {
-      const from = join(source, storeRoot);
-      const to = join(payload, storeRoot);
-      await requirePrivateDirectory(from, `${storeRoot} store`);
-      await collectApplicationStore(from, to, storeRoot, state, maxBytes, maxFiles, options.onFileHashed);
-    }
+    await collectApplicationPayload({ source, payload, state, maxBytes, maxFiles, options });
     if (state.fileMap.size === 0) throw new Error('Application backup has no durable payload');
     if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
       throw new Error('Application backup exceeds configured file or byte limit');
     }
 
-    const { modifiedPaths, addedPaths } = await verifyAndNormalizeApplicationPayload(payload, {
+    const { modifiedPaths, addedPaths, productionRecovery } = await verifyAndNormalizeApplicationPayload(payload, {
       verifiedDigests: state.fileMap,
       maxFileBytes: maxBytes,
       onFileHashed: options.onFileHashed ? (relPath) => options.onFileHashed!({ path: relPath, phase: 'verify' }) : undefined,
@@ -354,6 +379,7 @@ export async function createApplicationBackup(
     // Final callback-free pre-publication seal: bind the completion manifest to the exact
     // persisted bytes and file identities on disk across all files (blobs, manifests,
     // native-job records, normalized files, and added files).
+    const createdAt = (options.now ?? (() => new Date()))().toISOString();
     await verifyPersistedApplicationPayloadForPublication(
       payload,
       normalizedFiles,
@@ -367,12 +393,15 @@ export async function createApplicationBackup(
       schemaVersion: 1,
       format: APPLICATION_FORMAT,
       backupId: randomUUID(),
-      createdAt: (options.now ?? (() => new Date()))().toISOString(),
+      createdAt,
       fileCount: normalizedFiles.length,
       totalBytes: state.totalBytes,
-      stores: APP_DISPOSITIONS,
+      stores: applicationDispositions(productionRecovery),
+      productionRecovery,
       files: normalizedFiles,
     });
+    checkTransferCancellation(options);
+    await assertBackupReady(source);
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);
     return {
@@ -380,6 +409,7 @@ export async function createApplicationBackup(
       fileCount: manifest.fileCount,
       totalBytes: state.totalBytes,
       manifestPath: join(target, APPLICATION_MANIFEST),
+      productionRecovery,
     };
   } finally {
     await lease.release();
