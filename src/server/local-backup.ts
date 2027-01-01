@@ -28,6 +28,9 @@ export {
 export {
   quarantineOrphanArtifacts,
   type QuarantinedArtifactEntry,
+  type QuarantineFaultEvent,
+  type QuarantineFaultHook,
+  type QuarantineFaultPoint,
   type QuarantineOrphanArtifactsOptions,
   type QuarantineOrphanArtifactsResult,
 } from './r03/artifact-quarantine.ts';
