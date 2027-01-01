@@ -40,11 +40,22 @@ function buildOutputs(scripts: Record<string, string>): Set<string> {
   return outputs;
 }
 
+function extractWorkflowVersions(workflowContent: string, key: 'bun-version' | 'node-version'): string[] {
+  const pattern = new RegExp(`^\\s*${key}:\\s*['"]?([^'"\\s#]+)['"]?`, 'gm');
+  const versions = Array.from(workflowContent.matchAll(pattern), (match) => match[1]);
+  assert.ok(versions.length > 0, `Missing ${key} in .github/workflows/ci.yml`);
+  return versions;
+}
+
 function extractWorkflowVersion(workflowContent: string, key: 'bun-version' | 'node-version'): string {
-  const pattern = new RegExp(`^\\s*${key}:\\s*['"]?([^'"\\s#]+)['"]?`, 'm');
-  const match = workflowContent.match(pattern);
-  assert.ok(match?.[1], `Missing ${key} in .github/workflows/ci.yml`);
-  return match[1];
+  const versions = extractWorkflowVersions(workflowContent, key);
+  const uniqueVersions = [...new Set(versions)];
+  assert.equal(
+    uniqueVersions.length,
+    1,
+    `Inconsistent ${key} pins in .github/workflows/ci.yml: ${uniqueVersions.join(', ')}`,
+  );
+  return uniqueVersions[0]!;
 }
 
 test('every file path referenced in package.json scripts exists and stale/retired scripts remain removed', () => {
@@ -104,6 +115,11 @@ test('.node-version, .bun-version, package.json engines/packageManager, and ci.y
   assert.match(nodeVersion, /^\d+\.\d+\.\d+$/, '.node-version must be an exact semver string');
   assert.match(bunVersion, /^\d+\.\d+\.\d+$/, '.bun-version must be an exact semver string');
 
+  const ciNodeVersions = extractWorkflowVersions(ciWorkflow, 'node-version');
+  const ciBunVersions = extractWorkflowVersions(ciWorkflow, 'bun-version');
+  assert.ok(ciNodeVersions.length >= 2, 'ci.yml must pin node-version across all CI jobs');
+  assert.ok(ciBunVersions.length >= 2, 'ci.yml must pin bun-version across all CI jobs');
+
   const ciNodeVersion = extractWorkflowVersion(ciWorkflow, 'node-version');
   const ciBunVersion = extractWorkflowVersion(ciWorkflow, 'bun-version');
 
@@ -136,4 +152,41 @@ test('script target extractor captures local file targets and ignores flags and 
     ['tools/native-inspector/provision-execution-authority.ts'],
   );
   assert.deepEqual(extractScriptFileTargets('tsc --noEmit'), []);
+});
+
+test('extractWorkflowVersion validates all CI jobs and rejects drift in unit-tests', () => {
+  const matchingWorkflow = `jobs:
+  typecheck-build-e2e:
+    steps:
+      - with:
+          bun-version: '1.4.0'
+      - with:
+          node-version: '22.23.3'
+  unit-tests:
+    steps:
+      - with:
+          bun-version: '1.4.0'
+      - with:
+          node-version: '22.23.3'
+`;
+  assert.equal(extractWorkflowVersion(matchingWorkflow, 'bun-version'), '1.4.0');
+  assert.equal(extractWorkflowVersion(matchingWorkflow, 'node-version'), '22.23.3');
+
+  const driftedBunWorkflow = matchingWorkflow.replace(
+    "  unit-tests:\n    steps:\n      - with:\n          bun-version: '1.4.0'",
+    "  unit-tests:\n    steps:\n      - with:\n          bun-version: '1.3.9'",
+  );
+  assert.throws(
+    () => extractWorkflowVersion(driftedBunWorkflow, 'bun-version'),
+    /Inconsistent bun-version pins.*1\.4\.0, 1\.3\.9/,
+  );
+
+  const driftedNodeWorkflow = matchingWorkflow.replace(
+    /unit-tests:[\s\S]*node-version: '22\.23\.3'/,
+    (segment) => segment.replace("node-version: '22.23.3'", "node-version: '22.20.0'"),
+  );
+  assert.throws(
+    () => extractWorkflowVersion(driftedNodeWorkflow, 'node-version'),
+    /Inconsistent node-version pins.*22\.23\.3, 22\.20\.0/,
+  );
 });

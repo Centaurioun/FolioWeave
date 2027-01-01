@@ -50,24 +50,10 @@ export const PRODUCTION_MODULE_MAX_LOC = 1000;
  * any growth above the recorded ceiling fails `bun run lint`.
  */
 export const OVERSIZED_MODULE_LOC_BASELINE: Readonly<Record<string, number>> = Object.freeze({
-  'packages/contracts/src/index.ts': 3970,
-  'server.ts': 3270,
-  'packages/story-flow/src/overflow-layout.ts': 2374,
   'scripts/benchmark-synthetic-issue.ts': 2365,
-  'src/server/approval-claim-journal.ts': 1758,
-  'packages/idml-core/src/composer/multi-frame.ts': 1724,
-  'src/server/repository.ts': 1787,
-  'src/components/EditableIssueComposerPanel.tsx': 1884,
-  'src/components/DesignDnaAndQualityViews.tsx': 1865,
-  'src/components/IssuePlannerView.tsx': 1534,
   'packages/fixtures/src/corpus-fixtures.ts': 1526,
-  'packages/fixtures/src/index.ts': 1452,
-  'packages/docx-core/src/index.ts': 1426,
-  'packages/native-bridge/src/pdf-proof-service.ts': 1306,
-  'packages/idml-core/src/index.ts': 1358,
-  'packages/native-bridge/src/appleevent-runner.ts': 1265,
-  'src/hooks/useFolioWeaveWorkbench.ts': 1492,
-  'src/server/local-backup.ts': 1043,
+  'packages/fixtures/src/index.ts': 1451,
+  'src/server/repository.ts': 1240,
 });
 
 const SKIPPED_DIRS = new Set([
@@ -350,6 +336,32 @@ function readTrimmedVersionFile(repositoryRoot: string, filename: string, issues
   return value;
 }
 
+function checkCiWorkflowPinKey(
+  ciContent: string,
+  key: 'bun-version' | 'node-version',
+  expectedVersion: string | null,
+  pinFile: '.bun-version' | '.node-version',
+): HygieneIssue[] {
+  const pattern = new RegExp(`^\\s*${key}:\\s*['"]?([^'"\\s#]+)['"]?`, 'gm');
+  const matches = [...ciContent.matchAll(pattern)];
+  if (matches.length === 0) {
+    return [{ invariant: 'runtime-pins', message: `.github/workflows/ci.yml is missing a ${key} pin.` }];
+  }
+  if (!expectedVersion) return [];
+
+  const issues: HygieneIssue[] = [];
+  for (const match of matches) {
+    const foundVersion = match[1];
+    if (foundVersion !== expectedVersion) {
+      issues.push({
+        invariant: 'runtime-pins',
+        message: `.github/workflows/ci.yml ${key} (${foundVersion}) does not match ${pinFile} (${expectedVersion}).`,
+      });
+    }
+  }
+  return issues;
+}
+
 export function checkRuntimePins(repositoryRoot: string, manifest: PackageManifest): HygieneIssue[] {
   const issues: HygieneIssue[] = [];
 
@@ -404,26 +416,10 @@ export function checkRuntimePins(repositoryRoot: string, manifest: PackageManife
     issues.push({ invariant: 'runtime-pins', message: 'Missing .github/workflows/ci.yml.' });
   } else {
     const ciContent = readFileSync(ciWorkflowPath, 'utf8');
-    const ciBunMatch = ciContent.match(/bun-version:\s*['"]?([^'"\s#]+)['"]?/);
-    const ciNodeMatch = ciContent.match(/node-version:\s*['"]?([^'"\s#]+)['"]?/);
-
-    if (!ciBunMatch) {
-      issues.push({ invariant: 'runtime-pins', message: '.github/workflows/ci.yml is missing a bun-version pin.' });
-    } else if (bunVersionPin && ciBunMatch[1] !== bunVersionPin) {
-      issues.push({
-        invariant: 'runtime-pins',
-        message: `.github/workflows/ci.yml bun-version (${ciBunMatch[1]}) does not match .bun-version (${bunVersionPin}).`,
-      });
-    }
-
-    if (!ciNodeMatch) {
-      issues.push({ invariant: 'runtime-pins', message: '.github/workflows/ci.yml is missing a node-version pin.' });
-    } else if (nodeVersionPin && ciNodeMatch[1] !== nodeVersionPin) {
-      issues.push({
-        invariant: 'runtime-pins',
-        message: `.github/workflows/ci.yml node-version (${ciNodeMatch[1]}) does not match .node-version (${nodeVersionPin}).`,
-      });
-    }
+    issues.push(
+      ...checkCiWorkflowPinKey(ciContent, 'bun-version', bunVersionPin, '.bun-version'),
+      ...checkCiWorkflowPinKey(ciContent, 'node-version', nodeVersionPin, '.node-version'),
+    );
   }
 
   return issues;
@@ -539,6 +535,39 @@ function collectProductionTsFiles(repositoryRoot: string): string[] {
   return files;
 }
 
+function evaluateBaselineEntry(
+  relPath: string,
+  loc: number,
+  recordedCeiling: number,
+  maxLoc: number,
+): HygieneIssue | null {
+  if (recordedCeiling <= maxLoc) {
+    return {
+      invariant: 'module-loc-budget',
+      message: `Baseline entry for "${relPath}" has ceiling ${recordedCeiling} LOC, which is at or below the ${maxLoc}-LOC budget; remove it from OVERSIZED_MODULE_LOC_BASELINE.`,
+    };
+  }
+  if (loc <= maxLoc) {
+    return {
+      invariant: 'module-loc-budget',
+      message: `Baseline entry for "${relPath}" is obsolete at ${loc} LOC (at or below the ${maxLoc}-LOC budget); remove it from OVERSIZED_MODULE_LOC_BASELINE.`,
+    };
+  }
+  if (loc > recordedCeiling) {
+    return {
+      invariant: 'module-loc-budget',
+      message: `Allowlisted oversized module "${relPath}" grew to ${loc} LOC, exceeding its recorded baseline ceiling of ${recordedCeiling} LOC.`,
+    };
+  }
+  if (loc < recordedCeiling) {
+    return {
+      invariant: 'module-loc-budget',
+      message: `Allowlisted oversized module "${relPath}" is at ${loc} LOC, below its recorded baseline ceiling of ${recordedCeiling} LOC; tighten the ceiling to ${loc}.`,
+    };
+  }
+  return null;
+}
+
 export function checkModuleLocBudget(
   repositoryRoot: string,
   baseline: Readonly<Record<string, number>> = OVERSIZED_MODULE_LOC_BASELINE,
@@ -549,18 +578,17 @@ export function checkModuleLocBudget(
   for (const relPath of collectProductionTsFiles(repositoryRoot)) {
     const content = readFileSync(join(repositoryRoot, relPath), 'utf8');
     const loc = countSourceLines(content);
-    if (loc <= maxLoc) continue;
 
-    const recordedCeiling = baseline[relPath];
-    if (recordedCeiling === undefined) {
+    if (Object.hasOwn(baseline, relPath)) {
+      const baselineIssue = evaluateBaselineEntry(relPath, loc, baseline[relPath]!, maxLoc);
+      if (baselineIssue) issues.push(baselineIssue);
+      continue;
+    }
+
+    if (loc > maxLoc) {
       issues.push({
         invariant: 'module-loc-budget',
         message: `Production module "${relPath}" has ${loc} LOC, exceeding the ${maxLoc}-LOC budget.`,
-      });
-    } else if (loc > recordedCeiling) {
-      issues.push({
-        invariant: 'module-loc-budget',
-        message: `Allowlisted oversized module "${relPath}" grew to ${loc} LOC, exceeding its recorded baseline ceiling of ${recordedCeiling} LOC.`,
       });
     }
   }

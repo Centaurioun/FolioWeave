@@ -118,6 +118,7 @@ export default [
   {
     files: [
       'packages/**/*.ts',
+      'r01/**/*.ts',
       'server.ts',
       'src/server/**/*.ts',
       'tools/**/*.ts',

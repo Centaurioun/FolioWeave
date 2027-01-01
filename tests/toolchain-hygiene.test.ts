@@ -303,6 +303,55 @@ test('fails when an allowlisted oversized module exceeds its baseline ceiling an
   assert.match(issues[0]!.message, /exceeding its recorded baseline ceiling/);
 });
 
+test('fails when a baseline entry is obsolete, at or below max LOC, or looser than current LOC', (t) => {
+  const atLimitContent = `${Array.from({ length: PRODUCTION_MODULE_MAX_LOC }, (_, i) => `export const ok_${i} = ${i};`).join('\n')}\n`;
+  const oversizedContent = `${Array.from({ length: PRODUCTION_MODULE_MAX_LOC + 20 }, (_, i) => `export const big_${i} = ${i};`).join('\n')}\n`;
+  const root = createHygieneFixture(t, {
+    files: {
+      'src/obsolete-entry.ts': atLimitContent,
+      'src/low-ceiling-entry.ts': oversizedContent,
+      'src/loose-ceiling-entry.ts': oversizedContent,
+    },
+  });
+
+  const customBaseline = {
+    'src/obsolete-entry.ts': PRODUCTION_MODULE_MAX_LOC + 50,
+    'src/low-ceiling-entry.ts': PRODUCTION_MODULE_MAX_LOC,
+    'src/loose-ceiling-entry.ts': PRODUCTION_MODULE_MAX_LOC + 40,
+  };
+  const issues = checkModuleLocBudget(root, customBaseline);
+  assert.equal(issues.length, 3);
+  assert.ok(issues.some((i) => /src\/obsolete-entry\.ts/.test(i.message) && /obsolete/.test(i.message)));
+  assert.ok(issues.some((i) => /src\/low-ceiling-entry\.ts/.test(i.message) && /at or below/.test(i.message)));
+  assert.ok(issues.some((i) => /src\/loose-ceiling-entry\.ts/.test(i.message) && /tighten the ceiling to 1020/.test(i.message)));
+});
+
+test('fails when a second CI job in ci.yml has a mismatched bun-version or node-version', (t) => {
+  const root = createHygieneFixture(t, {
+    ciYml: `name: CI
+jobs:
+  typecheck-build-e2e:
+    steps:
+      - with:
+          bun-version: '1.4.0'
+      - with:
+          node-version: '22.23.3'
+  unit-tests:
+    steps:
+      - with:
+          bun-version: '1.3.9'
+      - with:
+          node-version: '22.20.0'
+`,
+  });
+
+  const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const issues = checkRuntimePins(root, manifest);
+  assert.equal(issues.length, 2);
+  assert.ok(issues.some((i) => /ci\.yml bun-version \(1\.3\.9\)/.test(i.message)));
+  assert.ok(issues.some((i) => /ci\.yml node-version \(22\.20\.0\)/.test(i.message)));
+});
+
 test('repository manifest, runtime pins, script targets, and module LOC budgets pass', () => {
   const repoRoot = process.cwd();
   const manifest = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
@@ -311,6 +360,13 @@ test('repository manifest, runtime pins, script targets, and module LOC budgets 
   assert.deepEqual(checkRuntimePins(repoRoot, manifest), []);
   assert.deepEqual(checkScriptTargets(repoRoot, manifest), []);
   assert.deepEqual(checkModuleLocBudget(repoRoot), []);
+
+  assert.deepEqual(Object.keys(OVERSIZED_MODULE_LOC_BASELINE).sort(), [
+    'packages/fixtures/src/corpus-fixtures.ts',
+    'packages/fixtures/src/index.ts',
+    'scripts/benchmark-synthetic-issue.ts',
+    'src/server/repository.ts',
+  ]);
 
   assert.equal(
     'packages/native-bridge/src/native-publishing-engine.ts' in OVERSIZED_MODULE_LOC_BASELINE,
