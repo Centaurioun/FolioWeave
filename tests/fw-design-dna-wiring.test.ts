@@ -41,6 +41,8 @@ import {
   validateNewDesignEraInput,
 } from '../src/hooks/useFolioWeaveWorkbench.ts';
 import { createAppServer } from '../server.ts';
+import { filterRecommendableActiveEraArchetypes } from '../src/components/DesignDnaAndQualityViews.tsx';
+import { syncDesignProfileFromLibrary } from '../src/server/design-dna-state.ts';
 
 test('1. ArchetypeLibraryStore review transitions admit approved archetypes in evaluateHardConstraints and enforce era isolation', async () => {
   const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
@@ -813,6 +815,10 @@ test('5. Client Design DNA API methods route through apiFetch and attach X-Folio
     await api.getDesignDna('proj-1', 'era-2026-default', controller.signal);
     await api.getDesignDnaBundle('proj-1', 'era-2026-default');
     await api.extractDesignDna('proj-1', { eraId: 'era-2026-default' });
+    await api.setActiveDesignEra('proj-1', {
+      eraId: 'era-2026-default',
+      expectedStateVersion: 1,
+    });
     await api.reviewDesignDnaRule('proj-1', 'rule-1', {
       decision: 'approved',
       actorId: 'editor-1',
@@ -834,11 +840,13 @@ test('5. Client Design DNA API methods route through apiFetch and attach X-Folio
       expectedStateVersion: 3,
     });
 
-    assert.equal(captured.length, 6);
+    assert.equal(captured.length, 7);
     assert.equal(captured[0]!.url, '/api/projects/proj-1/design-dna?eraId=era-2026-default');
     assert.equal(captured[0]!.method, 'GET');
     assert.equal(captured[0]!.cache, 'no-store');
     assert.equal(captured[0]!.signal, controller.signal);
+    assert.equal(captured[3]!.method, 'POST');
+    assert.equal(captured[3]!.url, '/api/projects/proj-1/design-dna/active-era');
     for (const call of captured) {
       assert.equal(
         call.token,
@@ -2447,7 +2455,7 @@ test('15. Design DNA POST routes return HTTP 503 on write-authority and uncertai
       const activeEraId: string = beforePayload.designDna.activeEraId;
       const committedVersion: number = beforePayload.designDna.stateVersion;
 
-      const postAllFour = async () => {
+      const postAllMutations = async () => {
         const extractRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/extract`, {
           method: 'POST',
           headers: localHeaders,
@@ -2493,7 +2501,12 @@ test('15. Design DNA POST routes return HTTP 503 on write-authority and uncertai
             expectedStateVersion: committedVersion,
           }),
         });
-        return { extractRes, ruleRes, archRes, overrideRes };
+        const eraRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/active-era`, {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({ eraId: activeEraId, expectedStateVersion: committedVersion }),
+        });
+        return { extractRes, ruleRes, archRes, overrideRes, eraRes };
       };
 
       // A. Trigger persistenceUncertain via manifest-directory-fsync fault; route handlers must return HTTP 503
@@ -2506,8 +2519,8 @@ test('15. Design DNA POST routes return HTTP 503 on write-authority and uncertai
       assert.equal(triggerUncertainRes.status, 422);
       failDirFsync = false;
 
-      // Subsequent calls to all 4 POST routes hit PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED -> HTTP 503
-      const uncertainResults = await postAllFour();
+      // Subsequent calls to all five POST routes hit PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED -> HTTP 503
+      const uncertainResults = await postAllMutations();
       for (const [label, res] of Object.entries(uncertainResults)) {
         assert.equal(res.status, 503, `${label} must return HTTP 503 on PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED`);
         const body = await res.json();
@@ -2531,9 +2544,9 @@ test('15. Design DNA POST routes return HTTP 503 on write-authority and uncertai
       const bundlePayload = await afterUncertainBundle.json();
       assert.equal(bundlePayload.designEraId, activeEraId);
 
-      // B. Releasing the writer lease also causes all 4 POST routes to return HTTP 503
+      // B. Releasing the writer lease also causes all five POST routes to return HTTP 503
       await releaseLeasedTestProjectRepository(repo);
-      const releasedResults = await postAllFour();
+      const releasedResults = await postAllMutations();
       for (const [label, res] of Object.entries(releasedResults)) {
         assert.equal(res.status, 503, `${label} must return HTTP 503 when writer lease is released`);
         const body = await res.json();
@@ -2542,6 +2555,353 @@ test('15. Design DNA POST routes return HTTP 503 on write-authority and uncertai
     } finally {
       server.close();
     }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('14. POST /api/projects/:projectId/design-dna/active-era persists activeEraId, syncs designProfile tokens, enforces guards/409/404/422, and enables post-switch reviews without 422 cross-era errors', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-active-era-'));
+  try {
+    const projectsRoot = path.join(tmpDir, 'projects-v1');
+    const repo = await createLeasedTestProjectRepository(tmpDir);
+    const app = await createAppServer({
+      dataRoot: tmpDir,
+      projectRepository: repo,
+    });
+    const localApiToken = String(app.locals.localApiToken);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const localHeaders = {
+      'Content-Type': 'application/json',
+      Origin: baseUrl,
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    };
+
+    try {
+      const project = repo.createProject({
+        name: 'Çok Dönemli Dergi',
+        publicationTitle: 'Çok Dönemli Kültür Dergisi',
+      });
+
+      const idmlBuf1 = await buildSyntheticIdmlBuffer('minimal-valid');
+      await repo.ingestBuffer(project.projectId, 'sayi-01.idml', idmlBuf1, false);
+
+      // Extract a second era so we have two eras (era-2026-default and era-2026-fall)
+      const extractSecondRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/extract`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            eraId: 'era-2026-fall',
+            eraLabel: '2026 Sonbahar Dönemi',
+          }),
+        }
+      );
+      assert.equal(extractSecondRes.status, 200);
+      const afterSecondExtract = await extractSecondRes.json();
+      assert.equal(afterSecondExtract.designDna.activeEraId, 'era-2026-fall');
+      assert.ok(afterSecondExtract.designDna.archetypes.length > 0);
+      const currentVersion = afterSecondExtract.designDna.stateVersion;
+
+      // Guard 1: cross-origin rejected with 403
+      const evilOriginRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/active-era`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'https://evil.example.com',
+            [LOCAL_API_TOKEN_HEADER]: localApiToken,
+          },
+          body: JSON.stringify({
+            eraId: 'era-2026-default',
+            expectedStateVersion: currentVersion,
+          }),
+        }
+      );
+      assert.equal(evilOriginRes.status, 403);
+
+      // Guard 2: sample project rejected with 422
+      const sampleProject = repo.listProjects().find((p) => p.isSampleData);
+      assert.ok(sampleProject, 'Sample project must exist');
+      const sampleSwitchRes = await fetch(
+        `${baseUrl}/api/projects/${sampleProject.projectId}/design-dna/active-era`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            eraId: 'era-2026-default',
+            expectedStateVersion: 1,
+          }),
+        }
+      );
+      assert.equal(sampleSwitchRes.status, 422);
+      const sampleSwitchBody = await sampleSwitchRes.json();
+      assert.match(sampleSwitchBody.error ?? '', /ORNEK_PROJE_SALT_OKUNUR/);
+
+      // Guard 3: unknown eraId returns 404
+      const unknownEraRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/active-era`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            eraId: 'era-nonexistent-9999',
+            expectedStateVersion: currentVersion,
+          }),
+        }
+      );
+      assert.equal(unknownEraRes.status, 404);
+      const unknownEraBody = await unknownEraRes.json();
+      assert.match(unknownEraBody.error ?? '', /DESIGN_DNA_ERA_NOT_FOUND/);
+
+      // Guard 4: stale expectedStateVersion returns 409 with currentStateVersion
+      const staleVersionRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/active-era`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            eraId: 'era-2026-default',
+            expectedStateVersion: Math.max(1, currentVersion - 1),
+          }),
+        }
+      );
+      assert.equal(staleVersionRes.status, 409);
+      const staleVersionBody = await staleVersionRes.json();
+      assert.equal(staleVersionBody.currentStateVersion, currentVersion);
+      assert.match(staleVersionBody.error ?? '', /DESIGN_DNA_VERSION_CONFLICT/);
+
+      // Valid switch back to era-2026-default succeeds with 200, increments stateVersion, and syncs designProfile
+      const switchRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/active-era`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            eraId: 'era-2026-default',
+            expectedStateVersion: currentVersion,
+          }),
+        }
+      );
+      assert.equal(switchRes.status, 200);
+      const switched = await switchRes.json();
+      assert.equal(switched.designDna.activeEraId, 'era-2026-default');
+      assert.equal(switched.designDna.stateVersion, currentVersion + 1);
+      assert.ok(switched.designProfile.pageDimensionsMm);
+      assert.ok(switched.designProfile.globalTokens.primaryBodySizePt !== null);
+      assert.ok(switched.designProfile.globalTokens.columnGrid.includes('sütun'));
+      assert.ok(switched.designDna.archetypes.every((a: { designEraId: string }) => a.designEraId === 'era-2026-default'));
+      assert.ok(switched.designDna.rules.every((r: { designEraId: string }) => r.designEraId === 'era-2026-default'));
+
+      // Reviewing a rule and an archetype after switching eras succeeds without 422 cross-era contamination
+      const switchedRule = switched.designDna.rules[0];
+      const switchedArch = switched.designDna.archetypes[0];
+      assert.ok(switchedRule);
+      assert.ok(switchedArch);
+
+      const ruleReviewRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/rules/${encodeURIComponent(switchedRule.ruleId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-workbench',
+            reason: 'Dönem geçişi sonrası kural onayı',
+            expectedEraId: switched.designDna.activeEraId,
+            expectedStateVersion: switched.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(ruleReviewRes.status, 200);
+      const afterRuleReview = await ruleReviewRes.json();
+
+      const archReviewRes = await fetch(
+        `${baseUrl}/api/projects/${project.projectId}/design-dna/archetypes/${encodeURIComponent(switchedArch.archetypeId)}/review`,
+        {
+          method: 'POST',
+          headers: localHeaders,
+          body: JSON.stringify({
+            decision: 'approved',
+            actorId: 'editor-workbench',
+            reason: 'Dönem geçişi sonrası arketip onayı',
+            expectedEraId: afterRuleReview.designDna.activeEraId,
+            expectedStateVersion: afterRuleReview.designDna.stateVersion,
+          }),
+        }
+      );
+      assert.equal(archReviewRes.status, 200);
+      const afterArchReview = await archReviewRes.json();
+
+      // Reload persistence: activeEraId and designProfile remain synced to era-2026-default
+      const reloadedRepo = new ProjectRepository(projectsRoot, undefined, { accessMode: 'read-only' });
+      await reloadedRepo.ensureInitialized();
+      const reloadedSnap = reloadedRepo.getWorkspaceSnapshot(project.projectId);
+      assert.ok(reloadedSnap);
+      assert.equal(reloadedSnap.designDna?.activeEraId, 'era-2026-default');
+      assert.equal(reloadedSnap.designDna?.stateVersion, afterArchReview.designDna.stateVersion);
+      assert.ok(
+        reloadedSnap.designProfile.archetypes.some(
+          (a) => a.archetypeId === switchedArch.archetypeId && a.status === 'approved'
+        )
+      );
+    } finally {
+      server.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('15. filterRecommendableActiveEraArchetypes keeps only approved archetypes from the active era', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-rec-filter-'));
+  try {
+    const repo = await createLeasedTestProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const project = repo.createProject({
+      name: 'Öneri Filtre Testi',
+      publicationTitle: 'Öneri Filtre Dergisi',
+    });
+    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+    await repo.ingestBuffer(project.projectId, 'sayi-01.idml', idmlBuf, false);
+
+    const initialSnap = repo.getWorkspaceSnapshot(project.projectId);
+    assert.ok(initialSnap?.designDna);
+
+    // Before any approval: all extracted archetypes are inferred-candidate -> filtered list must be empty
+    const beforeApproval = filterRecommendableActiveEraArchetypes(
+      initialSnap.designProfile,
+      initialSnap.designDna
+    );
+    assert.equal(beforeApproval.length, 0);
+
+    // Approve one archetype -> only that approved archetype is returned
+    const firstArch = initialSnap.designDna.archetypes[0];
+    assert.ok(firstArch);
+    const reviewRes = repo.reviewDesignDnaArchetype(project.projectId, firstArch.archetypeId, {
+      decision: 'approved',
+      actorId: 'editor-1',
+      reason: 'Önerilere dahil et',
+      expectedEraId: initialSnap.designDna.activeEraId,
+      expectedStateVersion: initialSnap.designDna.stateVersion,
+    });
+    const afterApproval = filterRecommendableActiveEraArchetypes(
+      reviewRes.designProfile,
+      reviewRes.designDna
+    );
+    assert.deepEqual(
+      afterApproval.map((a) => a.archetypeId),
+      [firstArch.archetypeId]
+    );
+
+    // Reject that archetype -> filtered list becomes empty again
+    const rejectRes = repo.reviewDesignDnaArchetype(project.projectId, firstArch.archetypeId, {
+      decision: 'rejected',
+      actorId: 'editor-1',
+      reason: 'Önerilerden çıkar',
+      expectedEraId: reviewRes.designDna.activeEraId,
+      expectedStateVersion: reviewRes.designDna.stateVersion,
+    });
+    const afterReject = filterRecommendableActiveEraArchetypes(
+      rejectRes.designProfile,
+      rejectRes.designDna
+    );
+    assert.equal(afterReject.length, 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('16. syncDesignProfileFromLibrary updates pageDimensionsMm, typography, and columnGrid from the newly active DesignEra record without fresh extraction', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fw-design-dna-sync-era-'));
+  try {
+    const repo = await createLeasedTestProjectRepository(path.join(tmpDir, 'projects-v1'));
+    const project = repo.createProject({
+      name: 'Stil Token Senkron Testi',
+      publicationTitle: 'Stil Token Dergisi',
+    });
+    const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+    const ingested = await repo.ingestBuffer(project.projectId, 'sayi-01.idml', idmlBuf, false);
+    const snap = repo.getWorkspaceSnapshot(project.projectId);
+    assert.ok(snap?.designDna);
+
+    const store = new ArchetypeLibraryStore(`lib-${project.projectId}`, project.publicationTitle);
+    const syncedProfile = syncDesignProfileFromLibrary({
+      existingProfile: snap.designProfile,
+      state: {
+        schemaVersion: SCHEMA_VERSION,
+        stateVersion: 2,
+        activeEraId: 'era-2024-legacy',
+        eras: [
+          {
+            schemaVersion: SCHEMA_VERSION,
+            eraId: 'era-2024-legacy',
+            publicationName: project.publicationTitle,
+            label: '2024 Eski Dönem',
+            startIssueNumber: 1,
+            endIssueNumber: 10,
+            issueCount: 10,
+            contributingIssueHashes: [ingested.file.sha256],
+            baselineGeometry: {
+              trimWidthMm: 190,
+              trimHeightMm: 260,
+              defaultColumns: 3,
+              defaultMarginsMm: { top: 18, bottom: 20, inside: 16, outside: 14 },
+            },
+            baselineTypography: {
+              primaryBodyFontFamily: 'Garamond',
+              primaryBodySizePt: 10.5,
+              primaryLeadingPt: 14.5,
+              primaryHeadlineFontFamily: 'Baskerville',
+            },
+            archetypeIds: [],
+            status: 'historical-locked',
+          },
+          {
+            schemaVersion: SCHEMA_VERSION,
+            eraId: 'era-2026-modern',
+            publicationName: project.publicationTitle,
+            label: '2026 Yeni Dönem',
+            startIssueNumber: 11,
+            endIssueNumber: null,
+            issueCount: 4,
+            contributingIssueHashes: [ingested.file.sha256],
+            baselineGeometry: {
+              trimWidthMm: 210,
+              trimHeightMm: 297,
+              defaultColumns: 2,
+              defaultMarginsMm: { top: 15, bottom: 15, inside: 15, outside: 15 },
+            },
+            baselineTypography: {
+              primaryBodyFontFamily: 'Source Serif 4',
+              primaryBodySizePt: 9.5,
+              primaryLeadingPt: 13.5,
+              primaryHeadlineFontFamily: 'Fraunces',
+            },
+            archetypeIds: [],
+            status: 'active-current',
+          },
+        ],
+        library: store.toJSON(),
+        overrideTraces: [],
+        lastExtractedAt: new Date().toISOString(),
+      },
+    });
+
+    assert.deepEqual(syncedProfile.pageDimensionsMm, { width: 190, height: 260 });
+    assert.equal(syncedProfile.issueLineageCount, 10);
+    assert.deepEqual(syncedProfile.globalTokens.fontFamilies, ['Baskerville', 'Garamond']);
+    assert.equal(syncedProfile.globalTokens.primaryBodySizePt, 10.5);
+    assert.equal(syncedProfile.globalTokens.primaryLeadingPt, 14.5);
+    assert.equal(
+      syncedProfile.globalTokens.columnGrid,
+      '3 sütun · marj (üst 18 / alt 20 / iç 16 / dış 14 mm)'
+    );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
