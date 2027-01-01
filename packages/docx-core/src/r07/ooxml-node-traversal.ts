@@ -1,3 +1,4 @@
+import {linearEquation} from '../linear-equation.ts';
 import type { DocxTrackedRevision } from '../../../contracts/src/index.ts';
 import {
   assertXmlTraversalDepth,
@@ -284,6 +285,8 @@ function tryWalkParagraphMediaOrMathChild(
     return true;
   }
   if (isMathTag(tag)) {
+    const literal = linearEquation(node);
+    if (literal !== null) captureInlineText(literal, state.acc, state.ctx);
     state.acc.hasMath = true;
     state.acc.hasUnsupportedConstruct = true;
     return true;

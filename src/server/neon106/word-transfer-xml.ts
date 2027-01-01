@@ -1,3 +1,4 @@
+import {linearEquation} from '../../../packages/docx-core/src/linear-equation.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
 import { parseDocxDocumentBody } from '../../../packages/docx-core/src/document-body.ts';
@@ -444,6 +445,16 @@ function inspectNativeRunProperties(node: OrderedXmlNode, state: TransferInspect
   }
 }
 
+function inspectLink(node: OrderedXmlNode, state: TransferInspectionState) {
+  const attrs = node[':@'] ?? {};
+  if (!attrs['@_r:id'] || Object.keys(attrs).some(k => k !== '@_r:id' && k !== '@_w:history')) refuseTransfer();
+  const runs = childElements(node);
+  if (!runs.length || runs.some(run => getTagName(run) !== 'w:r')) refuseTransfer();
+  const text = runs.map(run => inspectNativeRun(run,state)).join('');
+  if (!text) refuseTransfer();
+  return text;
+}
+
 function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionState): string {
   let text = '';
   for (const child of childElements(node)) {
@@ -452,6 +463,14 @@ function inspectNativeParagraph(node: OrderedXmlNode, state: TransferInspectionS
     else if (name === 'w:bookmarkStart' || name === 'w:bookmarkEnd') recordCursorMarker(child, state);
     else if (name === 'w:proofErr') inspectRunPart(child, state);
     else if (name === 'w:r') text += inspectNativeRun(child, state);
+    else if (name === 'w:hyperlink') text += inspectLink(child,state);
+    else if (name === 'w:fldSimple') {
+      const runs = childElements(child);
+      if (Object.keys(child[':@'] ?? {}).some(k=>k!=='@_w:instr') || runs.length !== 1 || getTagName(runs[0]) !== 'w:r') refuseTransfer();
+      text += inspectNativeRun(runs[0],state);
+    } else if (name === 'm:oMath') {
+      text += linearEquation(child) ?? refuseTransfer();
+    }
     else if (name !== 'mc:AlternateContent') refuseTransfer();
   }
   state.paragraphs.push(text);
@@ -526,5 +545,7 @@ export async function inspectNativeTypography(bytes: Buffer) {
     }
   }
   verifyTransferMetadata(state, entries);
-  return { bodyText, noteParagraphs, allowed: state.allowed, properties: [...state.properties].sort() };
+  const equations = childElements(body).filter(n=>getTagName(n)==='w:p')
+    .flatMap(childElements).filter(n=>getTagName(n)==='m:oMath').length;
+  return { bodyText, noteParagraphs, equations, allowed: state.allowed, properties: [...state.properties].sort() };
 }
