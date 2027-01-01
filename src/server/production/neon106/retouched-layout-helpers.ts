@@ -191,7 +191,60 @@ function isPlainEditableParagraph(ctx: {
   return left?.length === 1 && right?.length === 1 && left[0].format === right[0].format;
 }
 
-function applyParagraphTextPatch(ctx: {
+interface ParagraphContentSplice {
+  start: number;
+  end: number;
+  oldRaw: string;
+  replacement: string;
+}
+
+function resolveParagraphContentSplice(ctx: {
+  span: RegExpMatchArray;
+  currentText: string;
+  before: CompiledBlock;
+  after: CompiledBlock;
+  position: number;
+  paragraph: number;
+}): ParagraphContentSplice {
+  const { span, currentText, before, after, position, paragraph } = ctx;
+  const part = span[0];
+  const nodes = [...part.matchAll(/<Content>([^<]*)<\/Content>/g)];
+  if (!isPlainEditableParagraph({ currentText, before, after, part, nodes })) {
+    throwRevisionConflict(position, paragraph);
+  }
+  const start = span.index! + nodes[0].index! + 9;
+  const oldRaw = nodes[0][1];
+  return {
+    start,
+    end: start + oldRaw.length,
+    oldRaw,
+    replacement: escapeXmlText(after.text),
+  };
+}
+
+function recordParagraphEdit(ctx: {
+  before: CompiledBlock;
+  after: CompiledBlock;
+  position: number;
+  paragraph: number;
+  localReview: boolean;
+  edits: RetouchEditRecord[];
+  reviewBytes: number;
+}): number {
+  const { before, after, position, paragraph, localReview, edits } = ctx;
+  const reviewBytes = ctx.reviewBytes + Buffer.byteLength(before.text) + Buffer.byteLength(after.text);
+  if (reviewBytes > 2 * 1024 * 1024) throw new IssueError('REVISION_LIMIT');
+  edits.push({
+    ...(localReview ? { previousText: before.text, revisedText: after.text } : {}),
+    position,
+    paragraph,
+    before: before.codePointCount,
+    after: after.codePointCount,
+  });
+  return reviewBytes;
+}
+
+export function applyParagraphTextPatch(ctx: {
   xml: string;
   span: RegExpMatchArray;
   currentText: string;
@@ -204,22 +257,9 @@ function applyParagraphTextPatch(ctx: {
   reviewBytes: number;
 }): { xml: string; reviewBytes: number } {
   const { span, currentText, before, after, position, paragraph, localReview, edits } = ctx;
-  const part = span[0];
-  const nodes = [...part.matchAll(/<Content>([^<]*)<\/Content>/g)];
-  if (!isPlainEditableParagraph({ currentText, before, after, part, nodes })) {
-    throwRevisionConflict(position, paragraph);
-  }
-  const at = span.index! + nodes[0].index! + 9;
-  const xml = ctx.xml.slice(0, at) + escapeXmlText(after.text) + ctx.xml.slice(at + nodes[0][1].length);
-  const reviewBytes = ctx.reviewBytes + Buffer.byteLength(before.text) + Buffer.byteLength(after.text);
-  if (reviewBytes > 2 * 1024 * 1024) throw new IssueError('REVISION_LIMIT');
-  edits.push({
-    ...(localReview ? { previousText: before.text, revisedText: after.text } : {}),
-    position,
-    paragraph,
-    before: before.codePointCount,
-    after: after.codePointCount,
-  });
+  const splice = resolveParagraphContentSplice({ span, currentText, before, after, position, paragraph });
+  const xml = ctx.xml.slice(0, splice.start) + splice.replacement + ctx.xml.slice(splice.end);
+  const reviewBytes = recordParagraphEdit({ before, after, position, paragraph, localReview, edits, reviewBytes: ctx.reviewBytes });
   if (edits.length > 500 || Buffer.byteLength(xml) > 16 * 1024 * 1024) {
     throw new IssueError('REVISION_LIMIT');
   }
@@ -230,6 +270,56 @@ function preserveUnchangedParagraph(before: CompiledBlock, after: CompiledBlock,
   position: number, paragraph: number, preserved: RetouchPreservedRecord[]) {
   if (!haveSameFormattedRuns(before, after)) throwRevisionConflict(position, paragraph);
   if (text !== before.text) preserved.push({ position, paragraph });
+}
+
+function collectParagraphSplice(ctx: {
+  span: RegExpMatchArray;
+  currentText: string;
+  before: CompiledBlock;
+  after: CompiledBlock;
+  position: number;
+  paragraph: number;
+  localReview: boolean;
+  edits: RetouchEditRecord[];
+  reviewBytes: number;
+  xmlByteLength: number;
+}): { splice: ParagraphContentSplice; reviewBytes: number; xmlByteLength: number } {
+  const splice = resolveParagraphContentSplice({
+    span: ctx.span,
+    currentText: ctx.currentText,
+    before: ctx.before,
+    after: ctx.after,
+    position: ctx.position,
+    paragraph: ctx.paragraph,
+  });
+  const reviewBytes = recordParagraphEdit({
+    before: ctx.before,
+    after: ctx.after,
+    position: ctx.position,
+    paragraph: ctx.paragraph,
+    localReview: ctx.localReview,
+    edits: ctx.edits,
+    reviewBytes: ctx.reviewBytes,
+  });
+  const xmlByteLength =
+    ctx.xmlByteLength + Buffer.byteLength(splice.replacement) - Buffer.byteLength(splice.oldRaw);
+  if (ctx.edits.length > 500 || xmlByteLength > 16 * 1024 * 1024) {
+    throw new IssueError('REVISION_LIMIT');
+  }
+  return { splice, reviewBytes, xmlByteLength };
+}
+
+function applyParagraphSplices(xml: string, splices: ParagraphContentSplice[]): string {
+  if (splices.length === 0) return xml;
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let k = splices.length - 1; k >= 0; k--) {
+    const splice = splices[k];
+    chunks.push(xml.slice(cursor, splice.start), splice.replacement);
+    cursor = splice.end;
+  }
+  chunks.push(xml.slice(cursor));
+  return chunks.join('');
 }
 
 export function patchStoryParagraphs(ctx: {
@@ -245,8 +335,10 @@ export function patchStoryParagraphs(ctx: {
   reviewBytes: number;
 }): { xml: string; expected: string[]; reviewBytes: number } {
   const { beforeBlocks, afterBlocks, current, spans, position, localReview, edits, preserved } = ctx;
-  let { xml, reviewBytes } = ctx;
+  let { reviewBytes } = ctx;
   const expected = current.map((p) => p.text);
+  let xmlByteLength = Buffer.byteLength(ctx.xml);
+  const splices: ParagraphContentSplice[] = [];
 
   for (let i = beforeBlocks.length - 1; i >= 0; i--) {
     const before = beforeBlocks[i];
@@ -259,8 +351,7 @@ export function patchStoryParagraphs(ctx: {
       continue;
     }
 
-    const patched = applyParagraphTextPatch({
-      xml,
+    const step = collectParagraphSplice({
       span: spans[i],
       currentText: current[i].text,
       before,
@@ -270,12 +361,15 @@ export function patchStoryParagraphs(ctx: {
       localReview,
       edits,
       reviewBytes,
+      xmlByteLength,
     });
-    xml = patched.xml;
-    reviewBytes = patched.reviewBytes;
+    reviewBytes = step.reviewBytes;
+    xmlByteLength = step.xmlByteLength;
+    splices.push(step.splice);
     expected[i] = after.text;
   }
-  return { xml, expected, reviewBytes };
+
+  return { xml: applyParagraphSplices(ctx.xml, splices), expected, reviewBytes };
 }
 
 function doReopenedEntriesMatch(
