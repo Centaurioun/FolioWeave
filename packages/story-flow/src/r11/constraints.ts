@@ -224,6 +224,48 @@ function validateHeadTraversal(
   return chain;
 }
 
+function collectMissingLinkDiagnostics(
+  frameIds: ReadonlySet<string>,
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): void {
+  for (const frameId of frameIds) {
+    if (!linkById.has(frameId)) {
+      diagnostics.push(
+        `Initial frame "${frameId}" is missing a thread link entry in existingLinks.`
+      );
+    }
+  }
+}
+
+function collectReciprocityDiagnostics(
+  frameIds: ReadonlySet<string>,
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): void {
+  for (const link of linkById.values()) {
+    const prevError = validateNeighborReciprocity(link, 'prev', frameIds, linkById);
+    if (prevError) diagnostics.push(prevError);
+    const nextError = validateNeighborReciprocity(link, 'next', frameIds, linkById);
+    if (nextError) diagnostics.push(nextError);
+  }
+}
+
+function traverseValidatedHeads(
+  heads: readonly ExistingFrameThreadLink[],
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): string[] {
+  let orderedFrameIds: string[] = [];
+  for (const head of heads) {
+    const chain = validateHeadTraversal(head, heads.length, linkById, diagnostics);
+    if (heads.length === 1) {
+      orderedFrameIds = chain;
+    }
+  }
+  return orderedFrameIds;
+}
+
 /**
  * Validate reciprocal PreviousTextFrame / NextTextFrame links, unique entries,
  * single head frame, acyclicity, and full reachability.
@@ -236,20 +278,8 @@ export function validateExistingLinks(
   const frameIds = new Set(initialFrames.map((f) => f.frameId));
   const linkById = indexValidLinks(frameIds, existingLinks, diagnostics);
 
-  for (const frameId of frameIds) {
-    if (!linkById.has(frameId)) {
-      diagnostics.push(
-        `Initial frame "${frameId}" is missing a thread link entry in existingLinks.`
-      );
-    }
-  }
-
-  for (const link of linkById.values()) {
-    const prevError = validateNeighborReciprocity(link, 'prev', frameIds, linkById);
-    if (prevError) diagnostics.push(prevError);
-    const nextError = validateNeighborReciprocity(link, 'next', frameIds, linkById);
-    if (nextError) diagnostics.push(nextError);
-  }
+  collectMissingLinkDiagnostics(frameIds, linkById, diagnostics);
+  collectReciprocityDiagnostics(frameIds, linkById, diagnostics);
 
   const heads = [...linkById.values()].filter((l) => l.previousFrameId === null);
   if (linkById.size > 0 && heads.length === 0) {
@@ -260,14 +290,7 @@ export function validateExistingLinks(
     );
   }
 
-  let orderedFrameIds: string[] = [];
-  for (const head of heads) {
-    const chain = validateHeadTraversal(head, heads.length, linkById, diagnostics);
-    if (heads.length === 1) {
-      orderedFrameIds = chain;
-    }
-  }
-
+  const orderedFrameIds = traverseValidatedHeads(heads, linkById, diagnostics);
   const valid = diagnostics.length === 0;
   return { valid, orderedFrameIds: valid ? orderedFrameIds : [], diagnostics };
 }
@@ -517,6 +540,36 @@ function validateInputBlocks(
   return null;
 }
 
+function indexUniqueInitialFrames(
+  storyId: string,
+  initialFrames: readonly LayoutFrameGeometry[]
+):
+  | { ok: true; framesById: Map<string, LayoutFrameGeometry> }
+  | { ok: false; error: SolverInputValidationResult } {
+  const framesById = new Map<string, LayoutFrameGeometry>();
+  for (const frameGeom of initialFrames) {
+    if (framesById.has(frameGeom.frameId)) {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          diagnostic: {
+            code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
+            severity: 'error',
+            message: `Duplicate frameId "${frameGeom.frameId}" in initialFrames.`,
+            storyId,
+            frameId: frameGeom.frameId,
+            suggestedAction: 'Ensure every frame has a unique frameId.',
+            blockedByConstraint: 'unique-frame-ids',
+          },
+        },
+      };
+    }
+    framesById.set(frameGeom.frameId, frameGeom);
+  }
+  return { ok: true, framesById };
+}
+
 function validateInitialFrameList(
   input: SolveOverflowLayoutInput,
   snapshot: TypographyLockSpec,
@@ -536,27 +589,11 @@ function validateInitialFrameList(
     };
   }
 
-  const framesById = new Map<string, LayoutFrameGeometry>();
-  for (const frameGeom of input.initialFrames) {
-    if (framesById.has(frameGeom.frameId)) {
-      return {
-        ok: false,
-        diagnostic: {
-          code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
-          severity: 'error',
-          message: `Duplicate frameId "${frameGeom.frameId}" in initialFrames.`,
-          storyId: input.storyId,
-          frameId: frameGeom.frameId,
-          suggestedAction: 'Ensure every frame has a unique frameId.',
-          blockedByConstraint: 'unique-frame-ids',
-        },
-      };
-    }
-    framesById.set(frameGeom.frameId, frameGeom);
-  }
+  const indexedFrames = indexUniqueInitialFrames(input.storyId, input.initialFrames);
+  if (!indexedFrames.ok) return indexedFrames.error;
 
   const orderedInitialFrames: LayoutFrameGeometry[] = canonicalFrameOrder
-    ? canonicalFrameOrder.map((frameId) => framesById.get(frameId)!)
+    ? canonicalFrameOrder.map((frameId) => indexedFrames.framesById.get(frameId)!)
     : [...input.initialFrames];
 
   const validatedFrames: ValidatedInitialFrame[] = [];
