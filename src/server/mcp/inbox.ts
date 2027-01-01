@@ -1,3 +1,9 @@
+import type {ProjectRepository} from '../repository.ts';
+import {RetouchSelection,retouchedLayout} from '../production/retouched-layout.ts';
+import {link, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {isExplicitAutoLocalMode} from './standalone-auto-writer.ts';
+import {readInboxLayout} from '../agent-inbox-source.ts';
+import {PrepareReference, convertReference, fingerprint, prepareLayout} from '../production/reference-template.ts';
 import { eligibleStories } from '../agent-layout.ts';
 import { countComparableStoryLengths } from '../issue-template-ranking.ts';
 import { ReferenceIntake, reviewReferenceIntake } from '../production/reference-intake.ts';
@@ -18,6 +24,7 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { parseDocxBuffer } from '../../../packages/docx-core/src/index.ts';
 import { inspectInboxManuscript } from '../manuscript-readiness.ts';
+import { sanitizeUntrustedLabel } from './untrusted-label.ts';
 
 const HINTS = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
 const SHA_SCHEMA = z.string().regex(/^[a-f0-9]{64}$/);
@@ -170,7 +177,7 @@ function formatPreviewItem(row: InboxRow) {
     folderRef: row.folderRef,
     kind: row.kind,
     sizeBytes: Number(row.info.size),
-    untrustedLabel: row.name.slice(0, 100),
+    untrustedLabel: sanitizeUntrustedLabel(row.name, 100),
     canInspectWord: row.kind === 'docx' && isWithinDocxSizeLimit(row.info.size),
   };
 }
@@ -289,7 +296,7 @@ function registerProposeImportTool(server: McpServer, runtime: InboxRuntime, sub
     {
       title: 'Request import of selected issue sources',
       description:
-        'Use 1–40 explicit references from preview_inbox and its metadata snapshot. Proposes local DOCX, IDML, PDF, PNG or JPEG copies. A paired editor must approve. No paths or filenames accepted.',
+        'Use 1–40 explicit references from preview_inbox and its metadata snapshot. Proposes local DOCX, IDML, PDF, PNG, JPEG, TIFF, PSD, PDF-compatible AI or EPS copies. Auto mode imports local copies. Manual mode requires paired editor approval. No paths or filenames accepted.',
       annotations: proposalHints,
       inputSchema: z
         .object({
@@ -407,18 +414,18 @@ async function suggest(inbox: InboxRoot, input: z.infer<typeof Suggestions>) {
   if (input.snapshot !== snapshot) return result('INBOX_CHANGED', true);
   const articles = selected(rows, input.manuscripts, ['docx']).map((row, i) => ({
     position: i + 1,
-    stem: path.parse(row.name).name,
+    stem: sanitizeUntrustedLabel(path.parse(row.name).name, 100),
     folderRef: row.folderRef,
   }));
   const images: Parameters<typeof suggestArticleImages>[1][number][] = [];
   let remaining = 256 * 1024 * 1024;
-  for (const row of selected(rows, input.images, ['jpg', 'jpeg', 'png'])) {
+  for (const row of selected(rows, input.images, ['jpg','jpeg','png','tif','tiff','psd','ai','eps'])) {
     remaining -= Number(row.info.size);
     if (remaining < 0) return result('IMAGE_SELECTION_TOO_LARGE', true);
     const { sha256 } = await readRow(inbox, row);
     images.push({
       id: row.id,
-      stem: path.parse(row.name).name,
+      stem: sanitizeUntrustedLabel(path.parse(row.name).name, 100),
       folderRef: row.folderRef,
       sha256,
       assigned: false,
@@ -463,6 +470,8 @@ export async function registerInbox(
   configured: string,
   workspace: string,
   submit?: SubmitProposal,
+  env: NodeJS.ProcessEnv = {},
+  read?:()=>Promise<ProjectRepository>,
 ) {
   if (!path.isAbsolute(configured) || configured.includes('\0')) throw new Error('INVALID_INBOX');
   const root = path.resolve(configured);
@@ -474,6 +483,10 @@ export async function registerInbox(
   }
   const runtime: InboxRuntime = { inbox, busy: false };
   registerPreviewInboxTool(server, runtime);
+  if (submit && isExplicitAutoLocalMode(env)) {
+    registerTemplate(server, runtime, env);
+    if (read) registerRevisionCopy(server,runtime,read);
+  }
   registerSuggestions(server, runtime);
   registerLinkInspection(server, runtime);
   registerReferenceIntake(server, runtime);
@@ -634,4 +647,64 @@ function registerRehearsal(server: McpServer, runtime: InboxRuntime) {
     annotations: HINTS, inputSchema: Rehearsal,
   },input=>runExclusiveInboxTask(runtime,{busy:'INSPECTION_BUSY',failed:'REHEARSAL_UNAVAILABLE'},
     ()=>rehearseIssue(runtime.inbox,input)));
+}
+
+async function publishTemplate(inbox: InboxRoot, output:Buffer, snapshot:string) {
+  const sha256=fingerprint(output);
+  const name='fw-'+sha256+'.idml';
+  const before=await scanInbox(inbox);
+  if(before.snapshot!==snapshot) throw Error('INBOX_CHANGED');
+  if(!before.rows.some(r=>!r.folders.length && r.name===name)) {
+    const temp=await mkdtemp(path.join(inbox.root,'.fw-'));
+    try {
+      const stage=path.join(temp,'draft.tmp');
+      await writeFile(stage,output,{mode:0o600,flag:'wx'});
+      await checkInboxRoot(inbox);
+      await link(stage,path.join(inbox.root,name));
+    } finally {
+      await rm(temp,{recursive:true});
+    }
+  }
+  const after=await scanInbox(inbox);
+  const row=after.rows.find(r=>!r.folders.length && r.name===name);
+  if(!row || (await fingerprintInboxLayout(inbox.root,inbox.workspace,name,row.id,[])).sha256!==sha256) throw Error('INVALID_OUTPUT');
+  return {snapshot:after.snapshot,reference:row.id,sha256,validationStatus:'structural-idml'};
+}
+
+function registerTemplate(server:McpServer,runtime:InboxRuntime,env:NodeJS.ProcessEnv) {
+  server.registerTool('prepare_inbox_template',{
+    title:'Prepare a reusable issue template',
+    description:'Use preview_inbox snapshot and reference. Inspect returns SHA and 32 active stories per offset. Convert INDD to separate IDML via Adobe. Inspect IDML then supply ordered articles, optional contents and explicit retain IDs covering all stories. Convert and template require expectedSha256. Re-scan after output. Verify fixed material before delivery.',
+    annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
+    inputSchema:PrepareReference,
+  }, input=>runExclusiveInboxTask(runtime,{busy:'INBOX_BUSY',failed:'TEMPLATE_PREPARATION_FAILED'},async()=>{
+    const {inbox}=runtime;
+    const scan=await scanInbox(inbox);
+    if(scan.snapshot!==input.snapshot) return result('INBOX_CHANGED',true);
+    const row=selected(scan.rows,[input.reference],['indd','idml'])[0];
+    const bytes=await readInboxLayout({...inbox,name:row.name,reference:row.id,folders:row.folders});
+    const sourceSha256=fingerprint(bytes);
+    if(input.mode!=='inspect' && sourceSha256!==input.expectedSha256) return result('REFERENCE_CHANGED',true);
+    if(row.kind==='indd' && input.mode==='inspect') return result({sha256:sourceSha256,next:'convert'});
+    if((input.mode==='convert')!==(row.kind==='indd')) return result('REFERENCE_FORMAT_MISMATCH',true);
+    const draft=input.mode==='convert'
+      ? {output:await convertReference(bytes,inbox.workspace,env,input.allowLaunch),summary:{}}
+      : await prepareLayout(bytes,input);
+    if(!draft.output) return result(draft.summary);
+    return result({...draft.summary,sourceSha256,...await publishTemplate(inbox,draft.output,input.snapshot)});
+  }));
+}
+
+function registerRevisionCopy(server:McpServer,runtime:InboxRuntime,read:()=>Promise<ProjectRepository>) {
+  server.registerTool('export_retouch_copy',{
+    title:'Export a reconciled derivative IDML',
+    description:'Apply an approved revision to a separate inbox IDML including unambiguous paragraph insertions and removals. Bind approvedDigest to preview_retouch_revision revisionDigest and snapshot to preview_inbox. Recompose and check overset in Adobe before delivery.',
+    annotations:{readOnlyHint:false,destructiveHint:false,openWorldHint:false},
+    inputSchema:RetouchSelection.extend({approvedDigest:SHA_SCHEMA,snapshot:SHA_SCHEMA}).strict(),
+  },({snapshot,...selection})=>runExclusiveInboxTask(runtime,{busy:'INBOX_BUSY',failed:'RESTART_REVISION_PREVIEW'},async()=>{
+    const copy=await retouchedLayout(await read(),selection);
+    if(copy.kind!=='copy') return result('RESTART_REVISION_PREVIEW',true);
+    const output=await publishTemplate(runtime.inbox,copy.bytes,snapshot);
+    return result({...output,nativeLayoutVerified:false,overset:'not-measured'});
+  }));
 }

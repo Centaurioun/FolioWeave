@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { constants as fsConstants, type Stats } from 'node:fs';
+import { constants as fsConstants, existsSync, type Stats } from 'node:fs';
 import { access, lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { types as nodeTypes } from 'node:util';
@@ -34,6 +34,9 @@ export interface ValidatedRunnerPreflight {
   readonly serializedParams: string;
   readonly verifiedExecutable: string;
   readonly verifiedJsx: FileDigestAndStat;
+  readonly verifiedR14Jsx?: FileDigestAndStat;
+  readonly verifiedImageJsx?: FileDigestAndStat;
+  readonly verifiedTocJsx?: FileDigestAndStat;
   readonly safeRunDir: string;
 }
 
@@ -444,6 +447,23 @@ export async function validateRunnerPreflight(
     config.skipDefaultBinaryDiskCheck,
   );
   const verifiedJsx = await verifyHostRuntimeScript(config.rawHostRuntimeJsxPath, config.rawAllowedScriptRoot);
+  let verifiedR14Jsx: FileDigestAndStat | undefined;
+  let verifiedImageJsx: FileDigestAndStat | undefined;
+  let verifiedTocJsx: FileDigestAndStat | undefined;
+  if (path.basename(verifiedJsx.canonicalPath) === 'folioweave-host-runtime.jsx') {
+    if (input.params.operation === 'issue-images') {
+      const imageModule = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-issue-images.jsx');
+      verifiedImageJsx = await verifyHostRuntimeScript(imageModule, config.rawAllowedScriptRoot);
+    }
+    if (input.params.operation === 'update-toc-and-folios') {
+      const tocModule = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-issue-contents.jsx');
+      verifiedTocJsx = await verifyHostRuntimeScript(tocModule, config.rawAllowedScriptRoot);
+    }
+    const candidateR14 = path.join(path.dirname(verifiedJsx.canonicalPath), 'folioweave-r14-operations.jsx');
+    if (verifiedTocJsx || existsSync(candidateR14)) {
+      verifiedR14Jsx = await verifyHostRuntimeScript(candidateR14, config.rawAllowedScriptRoot);
+    }
+  }
   const safeRunDir = await verifySafeRunDirectory(input?.runDir);
   assertDispatchableDurableLock(config.durableLock);
 
@@ -458,6 +478,9 @@ export async function validateRunnerPreflight(
     serializedParams,
     verifiedExecutable,
     verifiedJsx,
+    ...(verifiedR14Jsx ? { verifiedR14Jsx } : {}),
+    ...(verifiedImageJsx ? { verifiedImageJsx } : {}),
+    ...(verifiedTocJsx ? { verifiedTocJsx } : {}),
     safeRunDir,
   };
 }
