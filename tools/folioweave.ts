@@ -39,6 +39,7 @@ const aliases = new Map(
     'issue joint-plan': 'evaluate_joint_issue_plan',
     'issue history': 'get_issue_run_history',
     'issue recipe': 'inspect_issue_run',
+    'issue checkpoint': 'inspect_issue_checkpoint',
     'issue native-stages': 'inspect_native_stages',
     'issue draft': 'inspect_native_draft',
     'issue package-draft': 'package_native_draft',
@@ -74,6 +75,7 @@ const aliases = new Map(
     'issue ledger': 'get_issue_content_ledger',
     'issue reconcile': 'reconcile_issue_text',
     'issue page': 'get_page_preview',
+    'issue retouch-copy': 'export_retouch_copy',
     'issue retouch': 'preview_retouch_revision',
     'issue reuse': 'preview_revision_reuse',
     'issue propose-reuse': 'propose_revision_reuse',
@@ -100,6 +102,7 @@ const aliases = new Map(
     'issue findings': 'get_manuscript_findings',
     'inbox rehearsal': 'rehearse_inbox_issue',
     'inbox references': 'review_inbox_references',
+    'inbox template': 'prepare_inbox_template',
     'inbox manuscripts': 'review_inbox_manuscripts',
     'inbox links': 'inspect_inbox_links',
     'inbox inspect': 'inspect_inbox_manuscript',
@@ -168,7 +171,7 @@ function printHelp() {
   print({
     usage: [
       'folioweave issue restore-reference - (local editor, path, sha256, referenceRoot and manifestSha256)',
-      'folioweave issue restore -  (local path, sha256 and optional independent manifestSha256)',
+      'folioweave issue restore -  (local path, sha256, optional manifestSha256, verifyNative and allowLaunch)',
       'folioweave tools',
       'folioweave describe TOOL',
       'folioweave call TOOL [JSON|-]',
@@ -177,6 +180,9 @@ function printHelp() {
       'folioweave issue produce-import -  (reviewed import recipe and the same controls)',
       'folioweave issue continue -  (read the next step for projectId and runRef)',
       'folioweave issue auto -  (projectId, runRef, optional expectedFirstDigest, waitSeconds 0..900, maxProposals 1..10, allowedStages, allowLaunch)',
+      'folioweave inbox template -  (inspect, convert, template)',
+      'folioweave issue retouch-copy -  (reviewed IDML revision digest and inbox snapshot)',
+      'folioweave issue checkpoint -  (projectId and runRef)',
       'folioweave issue native-stages JSON|-',
       'folioweave issue draft JSON|-',
       'folioweave issue package-draft JSON|-',
@@ -198,12 +204,19 @@ async function handleOfflineRestoreCommand(joined: string): Promise<boolean> {
   }
   if (joined === 'issue restore -') {
     const selected = z.object({
+      verifyNative: z.boolean().default(false), allowLaunch: z.boolean().default(false),
       path: z.string().min(1),
       sha256: z.string(),
       manifestSha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     }).strict().parse(await readJsonInput('-'));
     const { restoreDownloadedDelivery } = await import('../src/server/native-issue-delivery.ts');
-    print(await restoreDownloadedDelivery(selected.path, selected.sha256, { expectedManifestSha256: selected.manifestSha256 }));
+    const extracted = await restoreDownloadedDelivery(selected.path, selected.sha256, { expectedManifestSha256: selected.manifestSha256 });
+    if (!selected.verifyNative) print(extracted);
+    else {
+      const {recoverNativeCopy} = await import('../src/server/production/recover-native-copy.ts');
+      const recovered = await recoverNativeCopy(extracted, selected.allowLaunch);
+      print({...extracted, recovered});
+    }
     return true;
   }
   return false;

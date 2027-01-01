@@ -1,3 +1,4 @@
+import {plannedExtension} from './print-images.ts';
 import { parseSafeXml } from '../../packages/idml-core/src/xml-security-gate.ts';
 import { inspectIdmlArchiveSession, type ValidatedArchiveSession } from '../../packages/idml-core/src/index.ts';
 import type { IdmlInspectionReport, UploadedFileRecord, VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
@@ -135,7 +136,7 @@ function resolveOriginalImageName(frame: BoundedImageFrame): { empty: boolean; o
   const empty = frame.emptyGraphicRectangle === true && !frame.linkedResourceUri;
   if (empty) return { empty: true, originalName: 'empty-frame' };
   const originalName = decodeURIComponent(frame.linkedResourceUri!.split('/').at(-1)!);
-  if (!/\.(png|jpe?g)$/i.test(originalName)) throw new Error('UNSUPPORTED_IMAGE_TARGET');
+  if (!/\.(png|jpe?g|tiff?|psd|ai|eps)$/i.test(originalName)) throw new Error('UNSUPPORTED_IMAGE_TARGET');
   return { empty: false, originalName };
 }
 
@@ -195,7 +196,7 @@ function buildSingleImageInstruction(params: {
     frameAnchor: imageAnchor(plan, row),
     articleId: item.articleId,
     sha256: file.sha256,
-    ext: file.mimeType === 'image/png' ? 'png' : 'jpg',
+    ext: plannedExtension(file.mimeType),
     fit: row.fit,
     pageIndex,
     originalName,

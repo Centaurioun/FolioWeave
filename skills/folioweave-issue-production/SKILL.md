@@ -44,3 +44,9 @@ For an automatic local run, select the completed proof for the current revision.
 For a failed draft, inspect the stage record first. Use `reconcile_failed_native_draft` (`issue recover-native`) only for an identified stopped attempt with a terminal error or a confirmed late opening of a disposable IDML derivative. Supply the failing stage's `executionRunId` and `expectedDigest` with the run selection. Preserve every document. If the host is busy or the outcome is ambiguous, leave the lock intact. After release retain the old run and start a fresh draft with a new request key.
 
 Report exact plan version, `runRef`, `compositionId`, completed vs remaining `RUN_STEPS`, unresolved blockers by article/page, and proof classifications. Never claim `publicationApproved` or `printReady` automatically.
+
+## Checkpoints and structural revisions
+
+When available, use `inspect_issue_checkpoint` (`folioweave issue checkpoint -`) with projectId and runRef after interruption. Use its current digest for the indicated step. A reconciliation hold precludes automatic replay. Reuse an existing verified output only after matching INDD and PDF hashes. A release after confirmed failure permits a new run and never promotes the failed run.
+
+For a reviewed paragraph insertion or deletion, use `preview_retouch_revision` and `export_retouch_copy` (`folioweave issue retouch-copy -`) with the same selection, approvedDigest from revisionDigest and a current inbox snapshot. Import the derivative separately. Structural verification still requires Adobe reflow, reopening and proof review. Leave ambiguous changes for the editor.
