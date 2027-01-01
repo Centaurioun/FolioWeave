@@ -26,10 +26,18 @@ import { styleConsensus } from '../style-consensus.ts';
 import {
   computeStepKey,
   lookupPastStep,
-  RUN_STEPS,
+  PROPOSAL_RUN_STEPS,
+  type ProposalRunStep,
   type RunSelectionData,
-  type RunStep,
 } from './run-storage.ts';
+import {
+  currentNativeOverset,
+  currentNativeProof,
+  hasVerifiedNativeLayout,
+  type NativeStageLedger,
+  resolveNextNativeStageFromLedger,
+} from './native-run-stages.ts';
+import { computeNativeStageDigest, readNativeRunLedger } from './native-stage-executor.ts';
 
 export type StepResult =
   | { view: Record<string, unknown>; proposal: null }
@@ -90,9 +98,9 @@ export function makeOfferResult(
 export async function collectAppliedReceipts(
   root: string,
   selection: RunSelectionData,
-): Promise<{ receipts: Map<RunStep, ProposalReceipt>; stopResult: StepResult | null }> {
-  const receipts = new Map<RunStep, ProposalReceipt>();
-  for (const kind of RUN_STEPS) {
+): Promise<{ receipts: Map<ProposalRunStep, ProposalReceipt>; stopResult: StepResult | null }> {
+  const receipts = new Map<ProposalRunStep, ProposalReceipt>();
+  for (const kind of PROPOSAL_RUN_STEPS) {
     const receipt = await lookupPastStep(root, selection, kind);
     if (!receipt) continue;
     if (receipt.state !== 'applied') {
@@ -136,7 +144,7 @@ export async function checkRequestQueues(
 export function isPlanVersionValid(
   plan: ReturnType<ProjectRepository['getIssuePlan']>,
   key: PlanScopeKey,
-  receipts: Map<RunStep, ProposalReceipt>,
+  receipts: Map<ProposalRunStep, ProposalReceipt>,
 ): plan is IssuePlan {
   if (!plan || plan.isSampleData) return false;
   if (plan.projectId !== key.projectId || plan.version !== key.expectedVersion) return false;
@@ -158,10 +166,12 @@ export async function buildCompletedOutputStop(ctx: {
   repo: ProjectRepository;
   selection: RunSelectionData;
   key: PlanScopeKey;
+  plan: IssuePlan;
   output: ProposalReceipt;
   deferredImagesCount: number;
+  automaticLocal?: boolean;
 }): Promise<StepResult> {
-  const { root, repo, selection, key, output, deferredImagesCount } = ctx;
+  const { root, repo, selection, key, plan, output, deferredImagesCount, automaticLocal } = ctx;
   const record = repo.getIssueComposition(output.compositionId!);
   if (!isCompositionRecordConsistent(record, key, output)) {
     return makeStopResult(selection, 'reconcile-output', key);
@@ -179,20 +189,126 @@ export async function buildCompletedOutputStop(ctx: {
       next: 'get_issue_content_ledger',
     });
   }
-  return makeStopResult(selection, 'paired-editor-native-review', {
-    ...key,
-    editorial: {
-      paragraphs: ledger.paragraphs,
-      sourceRuns: ledger.sourceRuns,
-      scope: ledger.scope,
-      proofOfVisibleText: false,
+  return buildNativeStageStop({
+    root, selection, key, plan, compositionId, derivativeSha256, automaticLocal,
+    details: {
+      editorial: {
+        paragraphs: ledger.paragraphs,
+        sourceRuns: ledger.sourceRuns,
+        scope: ledger.scope,
+        proofOfVisibleText: false,
+      },
+      deferredImages: deferredImagesCount,
+      reviewFragment: '#fw-review=' + record!.requestDigest + '.' + derivativeSha256,
     },
-    deferredImages: deferredImagesCount,
+  });
+}
+
+export async function buildNativeStageStop(ctx: {
+  root: string;
+  selection: RunSelectionData;
+  key: PlanScopeKey;
+  plan: IssuePlan;
+  compositionId: string;
+  derivativeSha256: string;
+  automaticLocal?: boolean;
+  details: Record<string, unknown>;
+}): Promise<StepResult> {
+  const { root, selection, key, plan, compositionId, derivativeSha256, automaticLocal } = ctx;
+  let nativeLedger: NativeStageLedger | null;
+  try {
+    nativeLedger = await readNativeRunLedger(root, selection, plan, { compositionId, derivativeSha256 });
+  } catch (error) {
+    if (!(error instanceof IssueError) || error.message !== 'NATIVE_STAGE_SCOPE_CHANGED') throw error;
+    return makeStopResult(selection, 'reconcile-native-stage', {
+      ...key, errorCode: error.message, readyForNativeStage: false, nativeLayoutVerified: false,
+      next: 'get_issue_run_history',
+    });
+  }
+  const nextNativeStage = resolveNextNativeStageFromLedger({
+    ledger: nativeLedger,
+    requiresThreeWayRevision: plan.derivedFrom?.purpose === 'manuscript-revision',
+  });
+  const baseDetails = {
+    ...key,
+    ...ctx.details,
     compositionId,
     derivativeSha256,
-    reviewFragment: '#fw-review=' + record!.requestDigest + '.' + derivativeSha256,
+    nativeStages: Object.fromEntries(
+      Object.entries(nativeLedger?.stages ?? {}).map(([k, v]) => [k, v?.status ?? 'pending']),
+    ),
+  };
+  const reconciliation = blockedNativeStage(selection, nativeLedger, baseDetails);
+  if (reconciliation) return reconciliation;
+  if (!nextNativeStage) return completedNativeStages(selection, nativeLedger!, baseDetails);
+  const expectedDigest = computeNativeStageDigest({
+    selection,
+    plan,
+    compositionId,
+    derivativeSha256,
+    stage: nextNativeStage,
+    ledger: nativeLedger,
+  });
+  const mode = automaticLocal
+    ? { automaticLocal: true, requiresPairedEditor: false }
+    : { nextStage: nextNativeStage, requiresPairedEditor: true };
+  return makeStopResult(selection, automaticLocal ? 'native-stage-ready' : 'paired-editor-native-review', {
+    ...baseDetails,
+    ...mode,
+    stage: nextNativeStage,
+    expectedDigest,
+    readyForNativeStage: true,
     nativeLayoutVerified: false,
     overset: 'not-measured',
+  });
+}
+
+function blockedNativeStage(
+  selection: RunSelectionData,
+  ledger: NativeStageLedger | null,
+  details: Record<string, unknown>,
+) {
+  const blocked = Object.entries(ledger?.stages ?? {}).find(
+    ([, record]) => record && (record.status === 'running' || record.status === 'reconciliation-required'),
+  );
+  if (!blocked) return null;
+  const [stage, record] = blocked;
+  return makeStopResult(selection, 'reconcile-native-stage', {
+    ...details, stage, state: record!.status, errorCode: record!.errorCode, stageReason: record!.reason,
+    readyForNativeStage: false, next: 'inspect_native_stages',
+  });
+}
+
+function completedNativeStages(
+  selection: RunSelectionData,
+  ledger: NativeStageLedger,
+  details: Record<string, unknown>,
+) {
+  const revision = ledger.stages.three_way_revision;
+  const revised = revision?.status === 'completed';
+  const proof = currentNativeProof(ledger, revised);
+  if (revised && !proof) {
+    return makeStopResult(selection, 'revised-proof-required', {
+      ...details, readyForNativeStage: false, nativeLayoutVerified: false, overset: 'not-measured',
+      derivativeInddSha256: revision.derivativeInddSha256,
+      next: 'start_issue_run',
+      restart: {
+        parentRunRef: selection.runRef, requiresNewRequestKey: true,
+        source: { kind: 'existing', projectId: selection.projectId, planId: ledger.planId, expectedVersion: ledger.planVersion },
+        requiresRetouchedLayout: true,
+      },
+    });
+  }
+  const toc = revised ? revision : ledger.stages.native_toc_convergence;
+  return makeStopResult(selection, 'native-workflow-complete', {
+    ...details,
+    readyForNativeStage: false,
+    nativeLayoutVerified: hasVerifiedNativeLayout(ledger, revised),
+    tocConverged: Boolean(toc?.tocConvergence?.converged),
+    tocContentVerified: toc?.tocConvergence?.tocContentVerified === true,
+    overset: currentNativeOverset(ledger, revised),
+    derivativeInddSha256: proof?.derivativeInddSha256,
+    pdfProofSha256: proof?.pdfProofSha256,
   });
 }
 
@@ -250,6 +366,7 @@ export function checkPlanAndSourceReadiness(ctx: {
   selection: RunSelectionData;
   key: PlanScopeKey;
   rules: PolicyRules;
+  nativeSourcesVerified?: boolean;
 }): StepResult | null {
   const { repo, plan, selection, key, rules } = ctx;
   const hasExistingComposition = repo
@@ -264,7 +381,7 @@ export function checkPlanAndSourceReadiness(ctx: {
   }
   const rows = reviewIssueSources(repo, plan);
   const hasCriticalFinding = rows.some((r) =>
-    r.findings.some((f) => f === 'partial_import' || f === 'missing_or_changed_manuscript'),
+    r.findings.some((f) => f === 'missing_or_changed_manuscript' || (f === 'partial_import' && !ctx.nativeSourcesVerified)),
   );
   if (hasCriticalFinding) return makeStopResult(selection, 'review-sources', key);
   return null;
@@ -355,7 +472,7 @@ function tryRevisionReuseStep(ctx: {
   repo: ProjectRepository;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   hasRecipeImages: boolean;
 }): StepResult {
   const { repo, selection, selected, receipts, hasRecipeImages } = ctx;
@@ -378,7 +495,7 @@ export function tryBindingOrRevisionStep(ctx: {
   report: LayoutReport;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
   excludedStories: string[];
   hasRecipeImages: boolean;
@@ -440,33 +557,18 @@ function offerRecipeImageBatch(
   });
 }
 
-function isPlannedImageInvalid(
-  repo: ProjectRepository,
-  plan: IssuePlan,
-  report: LayoutReport,
-  frames: ReturnType<typeof imageTargets>,
-  image: NonNullable<IssuePlan['plannedImages']>[number],
-): boolean {
-  const article = imagePlanState(plan, report, image);
-  if (!article || !frames.has(image.frameRef)) return true;
-  return repo.getArticle(article.articleId)?.sourceSha256 !== image.manuscriptSha256;
-}
-
-function verifyPlannedImages(
-  repo: ProjectRepository,
-  plan: IssuePlan,
-  report: LayoutReport,
-  selection: RunSelectionData,
-  selected: SelectedLayoutScope,
-): StepResult | null {
+export function verifiedImageFrameRefs(repo: ProjectRepository, plan: IssuePlan, report: LayoutReport) {
   const frames = imageTargets(report);
+  const verified = new Set<string>();
   for (const image of plan.plannedImages ?? []) {
-    if (isPlannedImageInvalid(repo, plan, report, frames, image)) {
-      return makeStopResult(selection, 'review-images', selected);
-    }
+    const article = imagePlanState(plan, report, image);
+    if (!article) return null;
+    if (!frames.has(image.frameRef) || verified.has(image.frameRef)) return null;
+    if (repo.getArticle(article.articleId)?.sourceSha256 !== image.manuscriptSha256) return null;
     plannedImageSource(repo, plan.projectId, image.fileId, image.sourceSha256);
+    verified.add(image.frameRef);
   }
-  return null;
+  return verified;
 }
 
 export function checkConfirmedLayoutAndImages(ctx: {
@@ -475,7 +577,7 @@ export function checkConfirmedLayoutAndImages(ctx: {
   report: LayoutReport;
   selection: RunSelectionData;
   selected: SelectedLayoutScope;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
   recipeImages: RecipeImages | undefined;
 }): StepResult | null {
@@ -490,7 +592,7 @@ export function checkConfirmedLayoutAndImages(ctx: {
   if (recipeImages && !receipts.has('plan_images')) {
     return offerRecipeImageBatch(repo, selection, selected, recipeImages);
   }
-  return verifyPlannedImages(repo, plan, report, selection, selected);
+  return verifiedImageFrameRefs(repo, plan, report) ? null : makeStopResult(selection, 'review-images', selected);
 }
 
 export async function finalizeComposeOffer(ctx: {
