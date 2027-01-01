@@ -1,3 +1,5 @@
+import { localDraftWriterRunning } from '../agent-proposal-store.ts';
+import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
 import { StyleHistory, ReusableStyleProfile } from './style-consensus.ts';
 import path from 'node:path';
 import { z } from 'zod';
@@ -16,18 +18,33 @@ import type { ProjectRepository } from '../repository.ts';
 import { IssueError, IssueKey } from './issue.ts';
 import { ImageBatch, AutomaticStyles } from './drafts.ts';
 import { plannedImageSource } from '../issue-image-plan.ts';
+import { checkNativeWordLayoutSources, resolveNativeWordLayout } from './neon106/native-word-layout.ts';
+import { NativeWordStyleReview } from './neon106/native-word-styles.ts';
+import { resolveFixedPageAssets } from './fixed-page-assets.ts';
 import { PagePolicy, planPages } from './pages.ts';
 import {
   lookupPastStep,
+  NATIVE_RUN_STEPS,
+  PROPOSAL_RUN_STEPS,
   readSavedRecipeFile,
   recipeDirectory,
   RUN_STEPS,
   writeRecipeAtomically,
   type PastStepReceipt,
+  type ProposalRunStep,
   type RunStep,
 } from './neon106/run-storage.ts';
+import { readNativeStageLedger } from './neon106/native-run-stages.ts';
+export { advanceNativeStage } from './neon106/native-stage-executor.ts';
+export {
+  inspectNativeImageQc,
+  inspectNativeStages,
+  inspectNativeTocAndFolios,
+  inspectThreeWayRevision,
+} from './neon106/native-stage-inspector.ts';
 import {
   buildCompletedOutputStop,
+  buildNativeStageStop,
   checkConfirmedLayoutAndImages,
   checkPlanAndSourceReadiness,
   checkRequestQueues,
@@ -47,6 +64,7 @@ import {
   applyImageFramePins,
   applyLayoutChange,
   assertAdjustmentPlanReady,
+  assertNoActiveNativeStage,
   classifyReceiptResolution,
   replayAdjustmentHistory,
   validateCompletedDelivery,
@@ -71,6 +89,8 @@ export const Recipe = z.object({
   layout: template.optional(),
   references: TemplateComparison.shape.references.optional(),
   policy: PagePolicy.optional(),
+  nativeWordStructures: z.literal(true).optional(),
+  allowDraftFontWarnings: z.literal(true).optional(),
   excludedStories: z.array(ProposalHash).max(200).default([]),
   images: ImageBatch.pick({ sources: true, allowedFrames: true, minimumPpi: true, maximumEmptyPercent: true }).optional(),
   styleHistory: StyleHistory.optional(),
@@ -99,7 +119,8 @@ function validateNewRecipeSource(ctx: {
   if (images?.sources.some((s) => s.position > plan.articles.length)) {
     throw new IssueError('IMAGE_POSITION_UNAVAILABLE');
   }
-  if (repo.getIssuePlan(plan.planId)) throw new IssueError('USE_EXISTING_PLAN');
+  const duplicateNumber = repo.getProjectOverview(projectId)?.issuePlans.some(other => other.issueNumber === source.issueNumber);
+  if (duplicateNumber || repo.getIssuePlan(plan.planId)) throw new IssueError('USE_EXISTING_PLAN');
   for (const item of plan.articles) sourceForPlan(repo, projectId, item.articleId);
 }
 
@@ -135,12 +156,17 @@ async function hasExistingSavedRecipe(ctx: { root: string; selection: Selection 
   }
 }
 
+function assertPinnedStyleProfile(recipe: RecipeData) {
+  if (!recipe.styleProfile) return;
+  if (recipe.styleHistory || recipe.overrides) throw new IssueError('REVIEW_STYLE_PROFILE');
+  if (recipe.layout?.layoutSha256 !== recipe.styleProfile.layoutSha256) throw new IssueError('REVIEW_STYLE_PROFILE');
+}
+
 function assertSaveRecipePreconditions(ctx: { repo: ProjectRepository; recipe: RecipeData }): string {
   const { repo, recipe } = ctx;
   const projectId = recipe.source.projectId;
   if (repo.getProject(projectId)?.isSampleData !== false) throw new IssueError('REAL_PROJECT_REQUIRED');
-  if (recipe.styleProfile && (recipe.styleHistory || recipe.overrides || recipe.layout?.layoutSha256!==recipe.styleProfile.layoutSha256))
-    throw new IssueError('REVIEW_STYLE_PROFILE');
+  assertPinnedStyleProfile(recipe);
   if (!recipe.layout && !recipe.references) throw new IssueError('LAYOUT_OR_REFERENCES_REQUIRED');
   return projectId;
 }
@@ -159,6 +185,7 @@ function verifyPlannedRecipeImages(ctx: {
 // The immutable recipe is a cursor, never an approval. Live plan versions and proposal receipts determine progress.
 export async function saveRecipe(root: string, repo: ProjectRepository, recipe: RecipeData) {
   const projectId = assertSaveRecipePreconditions({ repo, recipe });
+  if (recipe.policy?.fixedPageAssets?.length) resolveFixedPageAssets(repo, projectId, recipe.policy);
   const runRef = fingerprint(recipe);
   const folder = await recipeDirectory(root);
   const name = path.join(folder, runRef + '.json');
@@ -190,7 +217,7 @@ function tryOfferNewIssue(
   });
 }
 
-function resolvePlanVersion(ctx: { recipe: RecipeData; receipts: Map<RunStep, ProposalReceipt> }): number {
+function resolvePlanVersion(ctx: { recipe: RecipeData; receipts: Map<ProposalRunStep, ProposalReceipt> }): number {
   const { recipe, receipts } = ctx;
   return (
     receipts.get('plan_images')?.planVersion ??
@@ -203,7 +230,7 @@ function resolvePlanKeyAndRecord(ctx: {
   repo: ProjectRepository;
   recipe: RecipeData;
   selection: Selection;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
 }): { key: PlanScopeKey; plan: IssuePlan; stopResult: null } | { key: null; plan: null; stopResult: StepResult } {
   const { repo, recipe, selection, receipts } = ctx;
   const creation = receipts.get('create_issue');
@@ -224,12 +251,21 @@ async function checkPreLayoutReadiness(ctx: {
   selection: Selection;
   key: PlanScopeKey;
   recipe: RecipeData;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
 }): Promise<StepResult | null> {
   const { repo, plan, selection, key, recipe, receipts, rules } = ctx;
-  const readinessStop = checkPlanAndSourceReadiness({ repo, plan, selection, key, rules });
+  if (recipe.nativeWordStructures) {
+    const finding = await checkNativeWordLayoutSources(repo, plan);
+    if (finding) return makeStopResult(selection, 'review-word-transfer', {
+      ...key, ...finding, next: 'inspect_word_objects',
+    });
+  }
+  const readinessStop = checkPlanAndSourceReadiness({
+    repo, plan, selection, key, rules, nativeSourcesVerified: recipe.nativeWordStructures,
+  });
   if (readinessStop) return readinessStop;
+  if (recipe.nativeWordStructures) return null;
   if (receipts.has('bind_stories') || receipts.has('plan_images')) return null;
   return reviewPendingManuscripts({
     repo,
@@ -240,16 +276,51 @@ async function checkPreLayoutReadiness(ctx: {
   });
 }
 
-async function advanceWithLayout(ctx: {
+type LayoutRunContext = {
   root: string;
   repo: ProjectRepository;
   plan: IssuePlan;
   selection: Selection;
   key: PlanScopeKey;
   recipe: RecipeData;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   rules: PolicyRules;
-}): Promise<StepResult> {
+  automaticLocal: boolean;
+};
+
+function styleReviewStop(selection: Selection, selected: PlanScopeKey & LayoutRef, error: NativeWordStyleReview) {
+  const profile = error.reason === 'profile-changed';
+  const history = profile || error.reason === 'unresolved-history';
+  return makeStopResult(selection, profile ? 'review-style-profile' : 'review-style-conflicts', {
+    ...selected, conflicts: [{ reason: error.reason, sourceRef: error.sourceRef, position: error.position }],
+    next: history ? 'preview_issue_style_history' : 'inspect_manuscript_styles',
+    nativeLayoutVerified: false,
+  });
+}
+
+async function boundWordStep(ctx: LayoutRunContext, selected: PlanScopeKey & LayoutRef): Promise<StepResult> {
+  const { root, repo, plan, selection, key, recipe, automaticLocal } = ctx;
+  try {
+    const layout = await resolveNativeWordLayout(root, repo, selection, plan);
+    if (!layout || layout.idmlSourceFileId !== selected.layoutFileId) throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
+    return buildNativeStageStop({
+      root, selection, key, plan, automaticLocal,
+      compositionId: layout.compositionId,
+      derivativeSha256: layout.derivativeSha256,
+      details: {
+        ...selected,
+        inputKind: layout.inputKind,
+        styleProfileDigest: layout.styles.profileDigest,
+        deferredImages: recipe.intake?.deferredImages.length ?? 0,
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof NativeWordStyleReview)) throw error;
+    return styleReviewStop(selection, selected, error);
+  }
+}
+
+async function advanceWithLayout(ctx: LayoutRunContext): Promise<StepResult> {
   const { root, repo, plan, selection, key, recipe, receipts, rules } = ctx;
   const { layout, stopResult: layoutStop } = await resolveRunLayout({
     root,
@@ -296,6 +367,13 @@ async function advanceWithLayout(ctx: {
   });
   if (layoutAndImageResult) return layoutAndImageResult;
 
+  return offerPreparedLayout(ctx, selected);
+}
+
+function offerPreparedLayout(ctx: LayoutRunContext, selected: PlanScopeKey & LayoutRef) {
+  const { recipe, root, repo, selection } = ctx;
+  if (recipe.nativeWordStructures) return boundWordStep(ctx, selected);
+
   return finalizeComposeOffer({
     root,
     repo,
@@ -331,11 +409,12 @@ async function advanceResolvedPlan(ctx: {
   repo: ProjectRepository;
   selection: Selection;
   recipe: RecipeData;
-  receipts: Map<RunStep, ProposalReceipt>;
+  receipts: Map<ProposalRunStep, ProposalReceipt>;
   key: PlanScopeKey;
   plan: IssuePlan;
+  automaticLocal: boolean;
 }): Promise<StepResult> {
-  const { root, repo, selection, recipe, receipts, key, plan } = ctx;
+  const { root, repo, selection, recipe, receipts, key, plan, automaticLocal } = ctx;
   const output = receipts.get('compose_idml');
   if (output?.compositionId) {
     return buildCompletedOutputStop({
@@ -343,8 +422,10 @@ async function advanceResolvedPlan(ctx: {
       repo,
       selection,
       key,
+      plan,
       output,
       deferredImagesCount: recipe.intake?.deferredImages.length ?? 0,
+      automaticLocal,
     });
   }
 
@@ -352,10 +433,30 @@ async function advanceResolvedPlan(ctx: {
   const readinessStop = await checkPreLayoutReadiness({ repo, plan, selection, key, recipe, receipts, rules });
   if (readinessStop) return readinessStop;
 
-  return advanceWithLayout({ root, repo, plan, selection, key, recipe, receipts, rules });
+  return advanceWithLayout({ root, repo, plan, selection, key, recipe, receipts, rules, automaticLocal });
 }
 
-export async function nextRunStep(root: string, repo: ProjectRepository, selection: Selection) {
+export async function nextRunStep(
+  root: string,
+  repo: ProjectRepository,
+  selection: Selection,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+) {
+  const automaticLocal = (await localDraftWriterRunning(root)) || isExplicitAutoLocalMode(env);
+  const step = await computeRunStep(root, repo, selection, automaticLocal);
+  if (step.proposal && automaticLocal) {
+    step.view.requiresPairedEditor = false;
+    step.view.automaticLocal = true;
+  }
+  return step;
+}
+
+async function computeRunStep(
+  root: string,
+  repo: ProjectRepository,
+  selection: Selection,
+  automaticLocal: boolean,
+) {
   const recipe = await savedRecipe(root, selection);
   if (repo.getProject(selection.projectId)?.isSampleData !== false) throw new IssueError('REAL_PROJECT_REQUIRED');
 
@@ -373,6 +474,7 @@ export async function nextRunStep(root: string, repo: ProjectRepository, selecti
     receipts: preStep.receipts,
     key: resolved.key,
     plan: resolved.plan,
+    automaticLocal,
   });
 }
 
@@ -493,6 +595,7 @@ export async function previewAdjustment(root: string, repo: ProjectRepository, i
   const selection = { projectId, runRef };
   const original = await savedRecipe(root, selection);
   if (requestKey === original.requestKey) throw new IssueError('NEW_REQUEST_KEY_REQUIRED');
+  await assertNoActiveNativeStage(root, selection);
 
   const prior = original.source;
   const replayed = await replayAdjustmentHistory({
@@ -608,7 +711,7 @@ function formatHistoryItem(ctx: {
   };
 }
 
-async function buildHistoryItem(ctx: { root: string; selection: Selection; stage: RunStep }) {
+async function buildHistoryItem(ctx: { root: string; selection: Selection; stage: ProposalRunStep }) {
   const { root, selection, stage } = ctx;
   const receipt = await lookupPastStep(root, selection, stage);
   if (!receipt) return null;
@@ -622,21 +725,54 @@ async function buildHistoryItem(ctx: { root: string; selection: Selection; stage
 // History remains available even if the active plan has moved on or a document was relocated.
 export async function runHistory(root: string, selection: Selection) {
   const recipe = await savedRecipe(root, selection);
-  const items = [];
+  const items: Array<Record<string, unknown>> = [];
   let blocked = false;
-  for (const stage of RUN_STEPS) {
+  for (const stage of PROPOSAL_RUN_STEPS) {
     const entry = await buildHistoryItem({ root, selection, stage });
     if (!entry) continue;
     if (entry.blocked) blocked = true;
     items.push(entry.item);
   }
+  const native = await nativeHistory(root, selection);
+  items.push(...native.items);
+  blocked ||= native.blocked;
   return {
     ...selection,
     parentRunRef: recipe.parentRunRef,
+    supportedSteps: [...RUN_STEPS],
     items,
     blocked,
     next: blocked ? 'inspect-request-outcome' : 'resume_issue_run',
     historyOnly: true,
     publicationApproved: false,
   };
+}
+
+async function nativeHistory(root: string, selection: Selection) {
+  const items: Array<Record<string, unknown>> = [];
+  let blocked = false;
+  const nativeLedger = await readNativeStageLedger(root, selection);
+  if (nativeLedger) {
+    for (const stage of NATIVE_RUN_STEPS) {
+      const rec = nativeLedger.stages[stage];
+      if (!rec) continue;
+      const isBlocked = ['running', 'reconciliation-required', 'failed'].includes(rec.status);
+      if (isBlocked) blocked = true;
+      items.push({
+        stage,
+        created: Date.parse(rec.updatedAt) || 0,
+        state: rec.status,
+        resolution: isBlocked ? 'reconcile-native-stage' : 'recorded',
+        planId: nativeLedger.planId,
+        afterVersion: nativeLedger.planVersion,
+        compositionId: nativeLedger.compositionId,
+        documentId: rec.documentId,
+        derivativeInddSha256: rec.derivativeInddSha256,
+        pdfProofSha256: rec.pdfProofSha256,
+        errorCode: rec.errorCode,
+        reason: rec.reason,
+      });
+    }
+  }
+  return { items, blocked };
 }

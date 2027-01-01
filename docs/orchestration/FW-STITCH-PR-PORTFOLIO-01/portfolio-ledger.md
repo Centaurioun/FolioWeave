@@ -706,3 +706,51 @@ The coordinated-recovery CLI remains a separate explicitly invoked authority pat
 - **#281 / #147:** #281 remains integrated and is not reopened. Bounded dependency tracing confirms in-flight and unknown outcomes become reconciliation-required without restart retry, and fresh authority is needed after restore. New residual design question: terminal DurableRecoveryStore reconciliation evidence is excluded from #147's payload/archive; simultaneous backup versus separately invoked coordinated recovery has no common global lease. Preserve this as an unresolved architecture disposition. A temporary synthetic two-way compatibility probe generated old and proposed backups and observed the opposite-version readers reject each at manifest validation (1 test, both directions passed as expected); no data was published. Existing v1 compatibility finding remains an implementation blocker. A disposition for terminal recovery history is still required before asking for production successor authority.
 - **Governance:** this amendment and its detailed technical receipt are being added to existing PR #345; no duplicate campaign ledger is created.
 - **Campaign state:** no integration or completion authorization occurred. `CAMPAIGN_COMPLETE=false`; `ENTER_AUTHORIZE=false`.
+
+## FW-STITCH-R116 portfolio amendment — Exchange 0215 (2026-12-27)
+
+Current main is `62f055b3dd90f3494f576d8fb706ca323d2901f0`, tree `eb0d28f0bbe8c005b459ec1f299b49abeda7c62c`. Paginated all-state census: 345 total PRs, 144 open, 172 merged, 29 closed-unmerged, 28 open drafts. Branch/author heuristic: 110 open Stitch-origin indicators; this is not an authorship adjudication. Preserve earlier dated inventories as historical.
+
+| Family | Current evidence and disposition |
+| --- | --- |
+| #302 resource validators | Signed forward-only correction `0d87d00ea0ac2d052dc73ba0edefc98fdcec8a09`, tree `35424a690d0a33f1e9ad16d35e6eba70b1fc9f3a`; independent final source review clean. Full suite 1661/1661, lint/build pass on Node 26. Balanced 5/40/80 fresh-process synthetic matrix preserves semantic hashes and retains substantial warm identity/gzip speed gains. R65 failure is reproduced on supported Node 22 in exact main and candidate, but its underlying sandbox cause is masked/unresolved. `PERFORMANCE_BENEFIT_CONFIRMED — FINAL_QUALIFICATION_OPEN`; no integration yet. |
+| #334 multi-article composition | Reclassify as `NEW_MULTI_ARTICLE_CAPABILITY`. Partial adversarial fixture confirms aggregate budget boundary and missing-geometry refusal; reverse order preserves this fixture's Story bindings. `locked:true` and section locks are accepted but not represented in output. Broader region competition and section/lock semantics remain unqualified; do not accept yet. |
+| #308 summary/detail hydration | Summary/detail concept retained; current implementation rejected for unbounded fan-out and false-empty/failure-hidden detail. One bounded design attempt stopped before source edits because a correct projection crosses the hook/App and six complete-data consumer flows; partial markers would remain unsafe. No acceptance. |
+| #317 emphasis suggestions | Exact old-base head has no high-severity source finding, but current main's shared palette/per-article override architecture differs materially. Retain as behavior to selectively port; no acceptance of current head. |
+| #147 backup successor | Independent source/docs review found a high-risk runbook ordering blocker: restore marker removed before fresh authority/HMAC provisioning is verified. Reorder and requalify before publication or integration. No backup/restore executed. |
+| #249 / #281 / #282 / #283 | #249 foundation and #281/#282/#283 are already merged and verified on current main. Existing writer-authority lineage and separate native/archive/XML boundaries remain in force. No new exact #249 defect reference was supplied or reproduced in this checkpoint. |
+
+The R116 qualification receipts, precise limitations, log/harness hashes and hosted run IDs are recorded in the adjacent [qualification register](qualification-register.md). No integration was performed. `CAMPAIGN_COMPLETE=false`; `ENTER_AUTHORIZE=false`.
+
+## FW-STITCH-R117 portfolio amendment — Exchange 0216 (2026-12-27)
+
+R117 was the ruling for this snapshot. R83 / Exchange 0150 is historical. The target was `62f055b3dd90f3494f576d8fb706ca323d2901f0`, tree `eb0d28f0bbe8c005b459ec1f299b49abeda7c62c`. Campaign remains active; completion and enter authorization are false.
+
+| Family | R117 disposition and next gate |
+| --- | --- |
+| #302 resource validators | Functional correction accepted locally at signed HEAD `0d87d00ea0ac2d052dc73ba0edefc98fdcec8a09`, tree `35424a690d0a33f1e9ad16d35e6eba70b1fc9f3a`. Warm balanced benchmark improvements retained; memory evidence and exact-target R68/R105 gates are recorded in the qualification register. Node 22 R65 test-host mismatch is diagnosed as `INVALID_NODE_RUNTIME` because the preflight requires the pinned Node 26 executable; supported-runtime qualification remains unresolved pending controller disposition. No integration yet. |
+| #334 multi-article composition | New `overflow-safe-dna-v3` capability. Selected locked articles and any selected article in a constrained section now fail closed before composition; `overflow-safe-v1` path is unchanged. Full suite 1661/1661, lint/build pass. Independent source review found no material issue. Broader region competition and geometry/order matrix remain open; no acceptance or integration. |
+| #308 summary/detail hydration | Current implementation rejected; retain bounded summary/detail opportunity in existing SRA roadmap. Exact live head `a97128dc2eae6582e92aedfd185b73de1691d27c` and unique contribution accounted for. Close without merge after recording this disposition; do not begin another broad implementation in this lane. |
+| #317 emphasis suggestions | Bounded successor branch `fw/r117-composer-317-successor` preserves shared palette and per-article overrides; explicit user apply only, unique exact name/ID-suffix suggestions, ambiguity surfaced, and confirmation invalidated through proposal inputs. Independent final review found and the successor corrected one user-facing provenance mismatch. Focused 22/22; full suite previously 1657/1657; lint/build passed before the copy-only correction. Publication is authorized after final diff check and signed commit. |
+| #147 backup successor | Design blocker accepted as `FW-BACKUP-FINDING-REPROVISION-004 — PREMATURE_RESTORE_MARKER_REMOVAL`. Future v2 sequence keeps server stopped and marker present through fresh authority/key provisioning and identity/binding verification; marker removal is last, then startup. Documentation-only; no executable behavior or restore test changed. |
+| #249 / #281–#283 | #249 is integrated across the existing #249/#271/#309/#335 lineage, with no new current defect established. #281/#282/#283 remain integrated and their historical hosted-check receipts are retained; no native or destructive restore action occurred. |
+
+The R117 paginated census recorded 345 total PRs: 144 open, 172 merged, 29 closed-unmerged, including 28 open drafts. The branch/author heuristic identifies 110/144 open PRs as Stitch-origin indicators; this is not authorship adjudication. `CAMPAIGN_COMPLETE=false`; `ENTER_AUTHORIZE=false`.
+
+## FW-STITCH-R120–R121 portfolio reconciliation — 2026-12-31 UTC
+
+Exchanges 0220–0223 supersede the R117 status above. A paginated all-state query with a limit of 1,000 returned 429 distinct PRs through #430. Of 208 open PRs, 33 were drafts. Another 191 had merged and 30 had closed without merging. These are repository totals. The snapshot precedes any R121 closures.
+
+| Candidate | Decision at target `48bd3ee345315eed7e1799e3860b95279713326a` | Contribution and remaining work |
+| --- | --- | --- |
+| #350 | Integrated and verified | Runtime harness corrected. The [qualification register](qualification-register.md) separates the merge receipt from the later target. |
+| #308 | Closed without merge | R118 confirmed closure. Retain the summary/detail concept in the existing resource roadmap. |
+| #302 | Selective server port | Two files conflict. Reassess the moved projections and HTTP path. Keep `no-store`, omit the global client cache and benchmark against current main. |
+| #347 / #317 | Port under review | Three conflicts in the former panel. Keep exact matches, provenance and explicit action in the R26 UI. Protect effective article choices and invalidate stale confirmations. |
+| #348 | Reconcile documentation | Four Markdown paths apply cleanly. #402 added v1 offline checks, so the historical v2 text required qualification. |
+| #349 / #334 | Reject the implementation and retain the baseline | Keep conservative refusal and atomic failure cases as requirements. Future multi-article work needs physical allocation, ordered continuations and eligible consumers. Reconcile each live head separately before closure. |
+| #323 | Hold | Keep guided review as a candidate contribution. Preserve manual notes and investigate locked ordinals and supported membership transitions. |
+| #330 | Selective review only | Main already includes all eras. Evaluate selected-era history without duplicating it in the payload. |
+| #333 | Reject the unversioned change | Preserve v1 completeness. Consider measured frame capacity separately from schema changes and uncalibrated classification. |
+
+The 19 Stitch PRs #412–430 share this target. Compare backup barriers (#412, #415, #422) with restore authority (#417, #419, #421) because all six edit `restore-reprovision.ts`. Review lock identity (#413, #418) with recovery (#414, #420), API routing (#416, #423, #429) with writer fencing (#424–426), and native stage coordination (#427, #428, #430) against the existing single-writer and host-lock contracts. This inventory establishes overlap only. The separate recovery authority, unknown-outcome barrier and #124 hold remain in force.
