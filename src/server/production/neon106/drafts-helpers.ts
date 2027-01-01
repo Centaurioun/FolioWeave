@@ -19,6 +19,7 @@ export interface ImageBatchSource {
   position: number;
   fileId: string;
   sourceSha256: string;
+  editorial?: NonNullable<IssuePlan['plannedImages']>[number]['editorial'];
 }
 
 export interface ImageFitChoice {
@@ -78,16 +79,31 @@ function isFrameEligibleForRow(ctx: {
   return pages.has(JSON.stringify([entry.frame.spreadId, entry.frame.pageId]));
 }
 
-function computePriorImageBytes(
-  repo: ProjectRepository,
-  projectId: string,
-  prior: NonNullable<IssuePlan['plannedImages']>,
-): number {
+type ImageSource = Pick<ImageBatchSource, 'fileId' | 'sourceSha256' | 'frameRef'>;
+
+function explicitReuse(existing: ImageSource, row: ImageSource) {
+  if (existing.fileId !== row.fileId) return false;
+  return !!row.frameRef && !!existing.frameRef;
+}
+
+function indexImageAssets(repo: ProjectRepository, projectId: string, rows: ImageSource[]) {
+  if (rows.length > 4997) throw new IssueError('NATIVE_IMAGE_LIMIT');
+  const seen = new Map<string, ImageSource>();
+  const assets = new Map<string, ReturnType<typeof imageFitEstimator>>();
   let totalBytes = 0;
-  for (const image of prior) {
-    totalBytes += plannedImageSource(repo, projectId, image.fileId, image.sourceSha256).sizeBytes;
+  for (const row of rows) {
+    const existing = seen.get(row.sourceSha256);
+    if (existing) {
+      if (!explicitReuse(existing, row)) throw new IssueError('DUPLICATE_IMAGE_REVIEW_REQUIRED');
+      continue;
+    }
+    const file = plannedImageSource(repo, projectId, row.fileId, row.sourceSha256);
+    totalBytes += file.sizeBytes;
+    if (totalBytes > 256 * 1024 * 1024) throw new IssueError('NATIVE_IMAGE_LIMIT');
+    assets.set(row.sourceSha256, imageFitEstimator(repo.getFileBuffer(file.fileId)!));
+    seen.set(row.sourceSha256, row);
   }
-  return totalBytes;
+  return assets;
 }
 
 function isFitAcceptable(
@@ -141,23 +157,14 @@ export function buildImageCandidates(ctx: {
 }): ImageCandidate[] {
   const { repo, plan, report, sources, frames, pool, selected, minimumPpi, maximumEmptyPercent } = ctx;
   const prior = plan.plannedImages ?? [];
-  const hashes = new Set(prior.map((a) => a.sourceSha256));
-  let totalBytes = computePriorImageBytes(repo, plan.projectId, prior);
+  const assets = indexImageAssets(repo, plan.projectId, [...prior, ...sources]);
 
   return sources
     .map((row) => {
-      if (hashes.has(row.sourceSha256)) throw new IssueError('DUPLICATE_IMAGE_REVIEW_REQUIRED');
-      hashes.add(row.sourceSha256);
       const item = isConfirmedUnlockedArticle(plan, report, row.position);
       if (!item) throw new IssueError('CONFIRMED_UNLOCKED_TARGET_REQUIRED');
 
-      const file = plannedImageSource(repo, plan.projectId, row.fileId, row.sourceSha256);
-      totalBytes += file.sizeBytes;
-      if (totalBytes > 128 * 1024 * 1024 || prior.length + sources.length > 100) {
-        throw new IssueError('NATIVE_IMAGE_LIMIT');
-      }
-
-      const estimate = imageFitEstimator(repo.getFileBuffer(file.fileId)!);
+      const estimate = assets.get(row.sourceSha256)!;
       const pages = collectArticlePages(report, item.targetStoryId!);
       const fits = scoreEligibleFits({ row, frames, pool, selected, pages, estimate, minimumPpi, maximumEmptyPercent });
       return { row, fits };
