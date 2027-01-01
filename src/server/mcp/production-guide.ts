@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { RUN_STEPS } from '../production/neon106/run-storage.ts';
 import type { Settings } from '../production/issue.ts';
 import { bounded, readHints } from './production-responses.ts';
+import { automaticDraftMode, isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
 
 const stages: Record<string, readonly string[]> = {
   workspace: ['production_doctor', 'get_native_bridge_status', 'list_projects', 'get_project_overview'],
@@ -13,11 +14,12 @@ const stages: Record<string, readonly string[]> = {
   ],
   references: [
     'review_inbox_references', 'inspect_design_recurrence', 'compare_layout_references',
+    'get_publication_design', 'inspect_publication_profile', 'export_publication_profile', 'import_publication_profile',
     'recommend_issue_template', 'rank_issue_templates', 'preview_issue_style_history',
   ],
   plan: [
     'preview_imported_issue', 'start_imported_issue', 'start_issue_run',
-    'plan_issue_pages', 'compare_issue_schedules', 'review_issue_manuscripts',
+    'evaluate_joint_issue_plan', 'plan_issue_pages', 'compare_issue_schedules', 'review_issue_manuscripts',
   ],
   production: [
     'list_issue_runs', 'run_controlled_issue', 'review_issue_run', 'inspect_issue_run',
@@ -54,74 +56,73 @@ const rules = [
   'Structural IDML and estimated fit cannot establish actual reflow. Only native evidence describes a reopened document. A rendered proof still needs human editorial sign-off.',
 ];
 
-const PROPOSAL_ONLY_TOOLS = new Set([
-  'get_proposal_status',
-  'preview_imported_issue',
-  'preview_issue_adjustment',
-  'adjust_issue_run',
-  'advance_native_stage',
+const NATIVE_ACTIONS = new Set([
+  'advance_native_stage', 'inspect_native_draft', 'package_native_draft', 'reconcile_failed_native_draft',
 ]);
 
-function filterStageTools(stageName: string, tools: readonly string[], settings: Settings): string[] {
-  return tools.filter((tool) => {
-    if (tool.includes('inbox') && !settings.inbox) return false;
-    if (settings.proposals) return true;
-    if (stageName === 'production' || stageName === 'recovery') return false;
-    if (tool.startsWith('propose_') || tool.startsWith('start_')) return false;
-    return !PROPOSAL_ONLY_TOOLS.has(tool);
-  });
-}
-
-function buildWorkflowLines(settings: Settings): string[] {
-  const inboxLine = settings.inbox
-    ? 'Use preview_inbox and read all pages of the same snapshot. Check IDML names with inspect_inbox_links. Use review_inbox_manuscripts and inspect individual Word exceptions before proposing imports.'
-    : 'Inbox disabled. Use previously imported files or ask the editor to configure a separate local inbox.';
-  const proposalLines = settings.proposals
-    ? [
-        'In FOLIOWEAVE_LOCAL_MODE=auto, standalone MCP and CLI execute local drafts and native stages under the single-writer lease without pairing secrets. In manual mode, proposals require paired editor approval.',
-        'For a new issue, use preview_imported_issue with applied import receipts, then pass the reviewed digest to start_imported_issue. For an existing plan use start_issue_run.',
-        'Use nativeWordStructures: true for verified Word structures on a bound template. This route skips compose_idml. Review saved flags with inspect_issue_run.',
-        'Call resume_issue_run before advancing. Pin expectedDigest as expectedFirstDigest in run_controlled_issue. Set allowedStages and maxProposals explicitly. Only pass allowLaunch: true with permission to launch InDesign.',
-        'Use the same projectId and runRef in MCP and CLI. Read with folioweave issue continue, advance with folioweave issue auto. Inspect uncertain native stages before further work.',
-      ]
-    : ['Read-only session. Use prepare_issue and inspect_native_stages for versioned read-only inspection. Do not simulate proposals or report changes.'];
-  return [
+function buildWorkflowLines(settings: Settings, automatic: boolean, native: boolean): string[] {
+  const workflow = [
     ...rules,
-    'Call production_doctor, get_native_bridge_status, and list_issue_runs when continuing. Never infer a publication from a filename.',
-    inboxLine,
-    ...proposalLines,
-    'Inspect intermediate artifacts with inspect_native_stages, get_issue_content_ledger, inspect_native_image_qc, inspect_native_toc_and_folios, review_native_proof, and inspect_three_way_revision.',
-    'For local automatic runs, pin the current PDF hash from inspect_native_stages with inspect_native_draft. Use package_native_draft with both verified hashes. Keep the archive local.',
-    'Return the exact output version, unresolved items by page or article, and remaining checks. Never claim publicationApproved or printReady.',
+    'Start with production_doctor, get_native_bridge_status, and next_issue_step. Never infer a publication from a filename.',
+    settings.inbox
+      ? 'Read every page of preview_inbox with the same snapshot. Check inspect_inbox_links and review_inbox_manuscripts before selecting local sources.'
+      : 'Inbox disabled. Use previously imported files or configure a separate private inbox.',
+    'Use inspect_publication_profile with the current design version. Compare page costs and conflicts with evaluate_joint_issue_plan using the plan version.',
   ];
+  if (settings.proposals) {
+    workflow.push(
+      automatic
+        ? 'The local writer applies drafts under one lease. Check applied receipts. Reconcile pending and uncertain requests with get_proposal_status without resubmitting.'
+        : 'Manual mode requires paired editor approval for pending proposals. Check get_proposal_status before proceeding.',
+      'For new sources use preview_imported_issue with applied import receipts, then pass the reviewed digest to start_imported_issue. For an existing plan use start_issue_run.',
+      'Use nativeWordStructures: true for supported Word structures on a bound template. This route skips compose_idml. Review saved flags with inspect_issue_run.',
+      'Continue with list_issue_runs and resume_issue_run. Pin expectedDigest as expectedFirstDigest in run_controlled_issue. Set allowedStages and maxProposals explicitly.',
+      'Keep the same projectId and runRef in MCP and CLI. Read with folioweave issue continue and advance with folioweave issue auto. Inspect interrupted stages first.',
+    );
+  } else {
+    workflow.push('Read-only session. Use prepare_issue and inspect_native_stages. Do not submit proposals or report changes.');
+  }
+  workflow.push('Inspect intermediate artifacts with inspect_native_stages, get_issue_content_ledger, inspect_native_image_qc, inspect_native_toc_and_folios, and inspect_three_way_revision.');
+  if (native) {
+    workflow.push(
+      'Only use allowLaunch: true with permission to launch InDesign. Pin the current PDF hash from inspect_native_stages with inspect_native_draft. Use package_native_draft with both verified hashes. Keep the archive local.',
+    );
+  }
+  workflow.push('Return the exact output version, unresolved items by page or article, and remaining checks. Never claim publicationApproved or printReady.');
+  return workflow;
 }
 
-export function registerProductionGuide(server: McpServer, settings: Settings) {
-  const workflow = buildWorkflowLines(settings);
+export function registerProductionGuide(
+  server: McpServer, settings: Settings, registered: ReadonlySet<string>, env: NodeJS.ProcessEnv,
+) {
+  async function guide() {
+    const automatic = settings.proposals && await automaticDraftMode(settings.root, env);
+    const native = settings.proposals && isExplicitAutoLocalMode(env);
+    const enabled = (tool: string) => registered.has(tool) && (native || !NATIVE_ACTIONS.has(tool));
+    return {
+      workflow: buildWorkflowLines(settings, automatic, native),
+      localMode: automatic ? 'auto' : 'manual',
+      runSteps: [...RUN_STEPS],
+      proposals: settings.proposals,
+      inbox: settings.inbox,
+      stages: Object.fromEntries(Object.entries(stages).map(([name, tools]) => [name, tools.filter(enabled)])),
+    };
+  }
   server.registerPrompt(
     'prepare_magazine_issue',
     {
       title: 'Prepare a magazine issue',
       description: 'Guide controlled production from local sources to an editable issue and native proofs. No document text is embedded.',
     },
-    async () => ({ messages: [{ role: 'user' as const, content: { type: 'text' as const, text: workflow.join('\n') } }] }),
+    async () => ({ messages: [{ role: 'user' as const, content: { type: 'text' as const, text: (await guide()).workflow.join('\n') } }] }),
   );
   server.registerTool(
     'get_production_guide',
     {
-      description: 'Return a compact workflow for this session, including RUN_STEPS, mode, and disabled capabilities. No documents or private paths.',
+      description: 'Return a compact workflow for this session, including RUN_STEPS, mode, and enabled tools. No documents or private paths.',
       inputSchema: z.object({}).strict(),
       annotations: readHints,
     },
-    async () =>
-      bounded({
-        workflow,
-        runSteps: [...RUN_STEPS],
-        proposals: settings.proposals,
-        inbox: settings.inbox,
-        stages: Object.fromEntries(
-          Object.entries(stages).map(([name, tools]) => [name, filterStageTools(name, tools, settings)]),
-        ),
-      }),
+    async () => bounded(await guide()),
   );
 }

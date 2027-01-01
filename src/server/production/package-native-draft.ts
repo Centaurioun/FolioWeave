@@ -4,7 +4,7 @@ import { ProjectRepository } from '../repository.ts';
 import { tryAcquireProjectWriterLease } from '../writer-authority.ts';
 import { IssueError } from './issue.ts';
 import { savedRecipe } from './run.ts';
-import { currentNativeProof, type NativeStageLedger, type NativeStageRecord } from './neon106/native-run-stages.ts';
+import { currentNativeProof, type NativeStageRecord } from './neon106/native-run-stages.ts';
 import { resolveNativeRun } from './neon106/native-run-resolution.ts';
 import type { RunSelectionData } from './neon106/run-storage.ts';
 import { verifyNativeDraft } from './native-draft.ts';
@@ -13,9 +13,10 @@ import { inspectDraftLinks } from './native-draft-links.ts';
 
 type Expected = { expectedPdfSha256: string; expectedInddSha256: string };
 
-function requireCompleteInventory(ledger: NativeStageLedger, proof: NativeStageRecord, placements: number) {
-  const qc = proof.stage === 'three_way_revision' ? proof.imageQc : ledger.stages.native_image_qc?.imageQc;
-  if (!qc || qc.brokenLinks || qc.outsideRootLinks || qc.totalImages !== placements) {
+function requireCompleteInventory(proof: NativeStageRecord, placements: number) {
+  // A pre-save inspection cannot establish where the reopened derivative resolved its links.
+  const qc = proof.imageQc;
+  if (!qc || qc.brokenLinks || qc.outsideRootLinks || qc.belowMinimumPpi || qc.totalImages !== placements) {
     throw new IssueError('NATIVE_DRAFT_UNACCOUNTED_LINKS');
   }
 }
@@ -33,9 +34,11 @@ async function packageCurrentProof(root: string, selection: RunSelectionData, ex
   const inventory = await inspectDraftLinks({
     runDir: path.dirname(verified.indd.path), repo, plan,
   }, recipe.policy?.fixedPageAssets ?? []);
-  requireCompleteInventory(ledger, proof, inventory.placements);
+  requireCompleteInventory(proof, inventory.placements);
   if (inventory.digest !== proof.draftLinksSha256) throw new IssueError('NATIVE_DRAFT_LINK_CHANGED');
-  return writeNativeDraftDelivery({ root, runRef: selection.runRef, proof, links: inventory.links });
+  return writeNativeDraftDelivery({
+    root, runRef: selection.runRef, proof, links: inventory.links, placementNames: inventory.placementNames,
+  });
 }
 
 export async function packageNativeDraft(root: string, selection: RunSelectionData, expected: Expected, env: NodeJS.ProcessEnv) {

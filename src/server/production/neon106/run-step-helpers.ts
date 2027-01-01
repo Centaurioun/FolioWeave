@@ -12,7 +12,7 @@ import {
 } from '../../agent-proposal-store.ts';
 import { loadLayout } from '../../agent-layout.ts';
 import { imagePlanState, imageTargets, plannedImageSource } from '../../issue-image-plan.ts';
-import { rankIssueTemplates, TemplateComparison } from '../../issue-template-ranking.ts';
+import { rankIssueTemplates, TemplateComparison, uniqueRankedTemplate } from '../../issue-template-ranking.ts';
 import { reviewIssueSources } from '../../issue-source-review.ts';
 import { reviewSectionPages } from '../../section-page-review.ts';
 import type { ProjectRepository } from '../../repository.ts';
@@ -20,7 +20,8 @@ import { contentLedger } from '../content.ts';
 import { imageBatch, orderedLayout, styleDraft } from '../drafts.ts';
 import { IssueError } from '../issue.ts';
 import { manuscriptWindow } from '../manuscripts.ts';
-import { PagePolicy, planPages } from '../pages.ts';
+import { evaluateConfiguredSchedule } from '../joint-planner.ts';
+import { PagePolicy } from '../pages.ts';
 import { revisionReuse } from '../revision-reuse.ts';
 import { styleConsensus } from '../style-consensus.ts';
 import {
@@ -391,9 +392,12 @@ export function checkPlanAndSourceReadiness(ctx: {
   if (plan.status === 'processing' || hasExistingComposition) {
     return makeStopResult(selection, 'inspect-existing-output', key);
   }
-  const schedule = planPages(plan, rules);
+  const schedule = evaluateConfiguredSchedule(repo, key, rules);
   if (!schedule.complete) {
-    return makeStopResult(selection, 'review-page-schedule', { ...key, conflicts: schedule.conflicts.slice(0, 8) });
+    return makeStopResult(selection, 'review-page-schedule', {
+      ...key, conflicts: schedule.conflicts.slice(0, 8), recommendedScenario: schedule.recommendedScenario,
+      next: 'evaluate_joint_issue_plan',
+    });
   }
   const rows = reviewIssueSources(repo, plan);
   const hasCriticalFinding = rows.some((r) =>
@@ -424,15 +428,8 @@ function pickUniqueBestTemplate(
   references: NonNullable<z.infer<typeof TemplateComparison>['references']>,
 ): LayoutRef | null {
   const result = rankIssueTemplates(repo, TemplateComparison.parse({ ...key, references }));
-  const viable = result.items.filter(
-    (row) => 'fileId' in row && !row.conflicts && !row.exceedsBudget && !row.unpaired,
-  );
-  const best = viable[0];
-  if (!best || !('fileId' in best)) return null;
-  const tied = viable
-    .slice(1)
-    .some((r) => 'fileId' in r && r.sharedSignals === best.sharedSignals && r.pageDistance === best.pageDistance);
-  if (tied) return null;
+  const best = uniqueRankedTemplate(result.items);
+  if (!best) return null;
   return { layoutFileId: best.fileId, layoutSha256: best.layoutSha256 };
 }
 

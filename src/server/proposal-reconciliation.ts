@@ -1,7 +1,24 @@
-import { isIssueCompositionRecordComplete } from '../../packages/contracts/src/index.ts';
+import { isIssueCompositionRecordComplete, type VersionedIssuePlan } from '../../packages/contracts/src/index.ts';
+import type { ProposalAction } from '../../packages/contracts/src/agent-proposals.ts';
 import { loadProposal, proposalStatus } from './agent-proposal-store.ts';
 import { readNativeStageLedger } from './production/neon106/native-run-stages.ts';
 import type { ProjectRepository } from './repository.ts';
+
+type ImageAction = Extract<ProposalAction, { kind: 'plan_images' }>;
+type AssignmentKey = Pick<ImageAction['assignments'][number], 'frameRef' | 'fileId' | 'sourceSha256' | 'fit' | 'editorial'>;
+
+function assignmentKey(row: AssignmentKey, position: number | undefined) {
+  return JSON.stringify([position, row.frameRef, row.fileId, row.sourceSha256, row.fit, row.editorial]);
+}
+
+function matchingAssignments(plan: VersionedIssuePlan | undefined, action: ImageAction) {
+  if (!plan) return 0;
+  const positions = new Map(plan.articles.map(item => [item.articleId, item.position]));
+  const keys = new Set(plan.plannedImages
+    ?.filter(row => row.layoutFileId === action.layoutFileId && row.layoutSha256 === action.layoutSha256)
+    .map(row => assignmentKey(row, positions.get(row.articleId))));
+  return action.assignments.filter(a => keys.delete(assignmentKey(a, a.position))).length;
+}
 
 export async function observeProposal(repo: ProjectRepository, root: string, requestId: string) {
   const { action } = await loadProposal(root, requestId);
@@ -76,11 +93,7 @@ export async function observeProposal(repo: ProjectRepository, root: string, req
     return { ...base, ...version, matchingDrafts: matches.length, planId: matches.length === 1 ? matches[0].planId : null };
   }
   if (action.kind === 'plan_images') {
-    const matches = action.assignments.filter(a => plan?.plannedImages?.some(row =>
-      row.frameRef === a.frameRef && row.layoutSha256 === action.layoutSha256 && row.fileId === a.fileId &&
-      row.sourceSha256 === a.sourceSha256 && row.fit === a.fit &&
-      plan.articles.some(item => item.position === a.position && item.articleId === row.articleId)));
-    return { ...base, ...version, assignments: action.assignments.length, matching: matches.length,
+    return { ...base, ...version, assignments: action.assignments.length, matching: matchingAssignments(plan, action),
       removals: action.remove.length, currentlyAbsent: plan ? action.remove.filter(ref =>
         !plan.plannedImages?.some(row => row.frameRef === ref)).length : null };
   }

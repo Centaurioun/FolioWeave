@@ -79,6 +79,34 @@ test('a late open-only reply requires the exact disposable derivative and a clea
   assert.deepEqual(checked, [lock.hostIdentity]);
 });
 
+test('a rejected image payload requires proof of an open-only conversion and no dispatch files', async t => {
+  const { input, lock, checked, resultPath } = await stoppedDraft(t);
+  await unlink(resultPath);
+  const error = 'RunnerSandboxError: RUNNER_INVALID_INPUT: Dispatch params contain unsupported value type: undefined';
+  const details = { ...lock.details, stage: 'native_compose', step: '02b-place-images', error };
+  const name = 'composed-' + createHash('sha256').update('untouched').digest('hex').slice(0, 12);
+  const filePath = join(input.runDir, name + '.idml');
+  await writeFile(filePath, 'untouched');
+  await privateJson(join(input.runDir, 'open-composed-idml-params.json'), {
+    operation: 'open-target-document', filePath, allowedFolder: input.runDir, allowUnsaved: true,
+  });
+  const capturedAt = new Date(Date.parse(input.record.updatedAt) - 100).toISOString();
+  await privateJson(join(input.runDir, 'open-composed-idml-result.json'), {
+    ok: true, operation: 'open-target-document', capturedAt, name, documentId: '5', saved: false, filePath: null, pageCount: 4,
+  });
+  Object.assign(input.record, { stage: details.stage, errorCode: 'RUNNER_INVALID_INPUT', reason: error.slice('RunnerSandboxError: '.length) });
+  await privateJson(input.lockPath, { ...lock, details: { ...details, step: 'compose-multi-article' } });
+  await assert.rejects(releaseStoppedDraftLock(input));
+  await privateJson(input.lockPath, { ...lock, details });
+  const dispatched = join(input.runDir, details.step + '-params.json');
+  await privateJson(dispatched, {});
+  await assert.rejects(releaseStoppedDraftLock(input));
+  await unlink(dispatched);
+  assert.deepEqual(checked, []);
+  assert.equal((await releaseStoppedDraftLock(input)).released, true);
+  assert.deepEqual(checked, [lock.hostIdentity]);
+});
+
 test('recovery never sends an idle AppleEvent to a closed InDesign installation', async t => {
   const { input, lock, checked } = await stoppedDraft(t);
   const lockBytes = await readFile(input.lockPath);
@@ -176,3 +204,45 @@ for (const [reason, expected, change] of duringIdleCheck) {
     assert.deepEqual(await readFile(input.lockPath), current);
   });
 }
+
+test('rejected PDF coverage requires the complete local save, reopen and export chain and stable bytes', async t => {
+  const { input, lock, checked } = await stoppedDraft(t);
+  const reason = 'PDF_TEXT_COVERAGE_FAILED: The rendered PDF contains an extra occurrence of supplemental Word text.';
+  const step = 'export-pdf-proof';
+  const stage = 'native_proof_render';
+  Object.assign(input.record, { stage, errorCode: 'PDF_TEXT_COVERAGE_FAILED', reason });
+  const details = { ...lock.details, step, stage, error: 'PdfProofExportError: ' + reason };
+  await privateJson(input.lockPath, { ...lock, details });
+  const stem = '012345abcdef-' + randomUUID();
+  const expectedPath = join(input.runDir, 'derivative-' + stem + '.indd');
+  const destinationPath = join(input.runDir, 'proof-' + stem + '.pdf');
+  await writeFile(expectedPath, 'synthetic document');
+  await writeFile(destinationPath, 'synthetic proof');
+  const reply = { ok: true, capturedAt: input.record.updatedAt };
+  const doc = { ...reply, saved: true, modified: false };
+  await privateJson(join(input.runDir, 'save-indd-derivative-result.json'), {
+    ...doc, operation: 'save-indd-derivative', documentId: '42', savedPath: expectedPath,
+  });
+  await privateJson(join(input.runDir, 'reopen-indd-derivative-result.json'), {
+    ...doc, operation: 'open-target-document', documentId: '43', filePath: expectedPath, pageCount: 4,
+  });
+  await privateJson(join(input.runDir, step + '-params.json'), {
+    operation: step, expectedNativeDocumentId: 43, expectedPath, destinationPath,
+    allowedFolder: input.runDir, pdfExportPreset: 'preset',
+  });
+  const path = join(input.runDir, step + '-result.json');
+  const exported = { ...reply, operation: step, documentId: '43', outputPath: destinationPath, pageCount: 4, pdfExportPreset: 'preset' };
+  for (const mismatch of [{ documentId: '42' }, { pageCount: 3 }, { outputPath: expectedPath }, { capturedAt: '2020-01-01T00:00:00.000Z' }]) {
+    await privateJson(path, { ...exported, ...mismatch });
+    await assert.rejects(releaseStoppedDraftLock(input), /NATIVE_RECOVERY_SCOPE_CHANGED/);
+  }
+  assert.deepEqual(checked, []);
+  await privateJson(path, exported);
+  await assert.rejects(releaseStoppedDraftLock({
+    ...input, checkIdle: async () => writeFile(destinationPath, 'concurrent change'),
+  }), /NATIVE_RECOVERY_SCOPE_CHANGED/);
+  const released = await releaseStoppedDraftLock(input);
+  assert.equal(released.released, true);
+  assert.equal(released.resumable, false);
+  assert.equal(released.publicationApproved, false);
+});

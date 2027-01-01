@@ -270,7 +270,7 @@ async function runActiveHostBridgeProbe(
   }
   try {
     const runner = createOsascriptAppleEventRunner({ appName });
-    const idle = await assertHostIdleAndClean(runner, { timeoutMs: options.timeoutMs ?? 8000 });
+    const idle = await assertHostIdleAndClean(runner, { timeoutMs: options.timeoutMs ?? (options.allowLaunch ? 60_000 : 8_000) });
     return buildIdleSnapshot(appName, inventory, idle, nowIso);
   } catch (error) {
     return buildProbeFailureSnapshot(appName, inventory, error, nowIso);
