@@ -187,6 +187,263 @@ test('ambiguous or missing image page ownership does not fall back to a differen
   assert.equal(extractImageOccupancy([image],pages).imageOccupancyRatio,null);
 });
 
+function crossSpreadReport(withBodyStyle = false) {
+  return {
+    fileId: 'issue-cross-spread',
+    fileName: 'cross-spread.idml',
+    sha256: 'c'.repeat(64),
+    documentFingerprint: 'fp-cross-spread',
+    spreads: [
+      {
+        spreadId: 'spread-1',
+        filePath: 'Spreads/Spread_1.xml',
+        spreadType: 'document-spread',
+        pageCount: 2,
+        pages: [
+          { pageId: 'p1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 800, right: 600 } },
+          { pageId: 'p2', name: '2', appliedMaster: null, geometricBounds: { top: 0, left: 600, bottom: 800, right: 1200 } },
+        ],
+        textFrameIds: ['tf-1', 'tf-2'],
+        imageFrameIds: [],
+      },
+      {
+        spreadId: 'spread-2',
+        filePath: 'Spreads/Spread_2.xml',
+        spreadType: 'document-spread',
+        pageCount: 1,
+        pages: [
+          { pageId: 'p3', name: '3', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 800, right: 600 } },
+        ],
+        textFrameIds: ['tf-3'],
+        imageFrameIds: [],
+      },
+    ],
+    stories: [
+      {
+        storyId: 'story-feature',
+        filePath: 'Stories/Story_feature.xml',
+        characterCount: 1500,
+        wordCount: 250,
+        paragraphCount: 5,
+        sampleExcerpt: 'Feature lead',
+        appliedParagraphStyles: withBodyStyle ? ['p-body'] : [],
+        appliedCharacterStyles: [],
+        referencedByFrameIds: ['tf-1', 'tf-2', 'tf-3'],
+        referencedOnSpreadIds: ['spread-1', 'spread-2'],
+        isActive: true,
+        storyContext: 'document-active',
+        unsupportedConstructs: [],
+      },
+    ],
+    textFrames: [
+      {
+        frameId: 'tf-1',
+        spreadId: 'spread-1',
+        spreadType: 'document-spread',
+        pageId: 'p1',
+        pageName: '1',
+        isVisible: true,
+        parentStoryId: 'story-feature',
+        parentStoryResolved: true,
+        previousFrameId: null,
+        nextFrameId: 'tf-2',
+        bounds: { top: 0, left: 0, bottom: 500, right: 200 },
+      },
+      {
+        frameId: 'tf-2',
+        spreadId: 'spread-1',
+        spreadType: 'document-spread',
+        pageId: 'p2',
+        pageName: '2',
+        isVisible: true,
+        parentStoryId: 'story-feature',
+        parentStoryResolved: true,
+        previousFrameId: 'tf-1',
+        nextFrameId: 'tf-3',
+        bounds: { top: 0, left: 600, bottom: 500, right: 800 },
+      },
+      {
+        frameId: 'tf-3',
+        spreadId: 'spread-2',
+        spreadType: 'document-spread',
+        pageId: 'p3',
+        pageName: '3',
+        isVisible: true,
+        parentStoryId: 'story-feature',
+        parentStoryResolved: true,
+        previousFrameId: 'tf-2',
+        nextFrameId: null,
+        bounds: { top: 0, left: 0, bottom: 500, right: 200 },
+      },
+    ],
+    imageFrames: [],
+    styles: withBodyStyle ? [
+      { styleId: 'p-body', name: 'Body', kind: 'paragraph', basedOn: null, fontFamily: 'Serif', pointSize: 10, leading: '14pt' },
+    ] : [],
+  };
+}
+
+test('two-spread threaded story preserves cross-spread continuation without double-counting spread capacity', () => {
+  const features = extractPublicationLayoutFeatures(crossSpreadReport() as never);
+  assert.equal(features.spreads.length, 2);
+
+  const [spread1, spread2] = features.spreads;
+  assert.equal(spread1.threads.length, 1);
+  assert.equal(spread2.threads.length, 1);
+
+  for (const thread of [spread1.threads[0], spread2.threads[0]]) {
+    assert.equal(thread.continuationType, 'cross-spread');
+    assert.deepEqual(thread.frameIdsOrdered, ['tf-1', 'tf-2', 'tf-3']);
+    assert.equal(thread.frameCount, 3);
+    assert.equal(thread.pageSpanCount, 3);
+    assert.equal(thread.hasCycle, false);
+    assert.equal(thread.isReciprocal, true);
+    // 3 frames * (200 * 500 = 100,000 pt^2) * 0.0042 = 1260 words
+    assert.equal(thread.estimatedWordCapacity, 1260);
+    assert.equal(thread.estimatedCharacterCapacity, 7560);
+  }
+
+  // Spread-local capacities must not double-count cross-spread frames
+  assert.equal(spread1.threads[0].spreadWordCapacity, 840);
+  assert.equal(spread2.threads[0].spreadWordCapacity, 420);
+
+  const arch1 = deriveArchetypeFromSpread(spread1, 'issue-cross-spread', 'cross-spread.idml', 'c'.repeat(64), 'era-1', 0)!;
+  const arch2 = deriveArchetypeFromSpread(spread2, 'issue-cross-spread', 'cross-spread.idml', 'c'.repeat(64), 'era-1', 1)!;
+  assert.equal(arch1.metrics.wordCapacityEstimate, 840);
+  assert.equal(arch2.metrics.wordCapacityEstimate, 420);
+  assert.equal(arch1.measurementAvailability?.wordCapacity, 'estimated');
+  assert.equal(arch2.measurementAvailability?.wordCapacity, 'estimated');
+});
+
+test('cross-spread text slots and provenance use only visible local frames in story order', () => {
+  const report = crossSpreadReport(true);
+  // A continuation may start on the right page of the next spread.
+  const continuation = report.spreads[1];
+  continuation.pageCount = 2;
+  continuation.pages.unshift({
+    pageId: 'blank', name: 'blank', appliedMaster: null, geometricBounds: { top: 0, left: -600, bottom: 800, right: 0 },
+  });
+  report.textFrames.reverse();
+  const [spread1, spread2] = extractPublicationLayoutFeatures(report as never).spreads;
+  const arch1 = deriveArchetypeFromSpread(spread1, report.fileId, report.fileName, report.sha256, 'era-1', 0)!;
+  const arch2 = deriveArchetypeFromSpread(spread2, report.fileId, report.fileName, report.sha256, 'era-1', 1)!;
+  const body1 = arch1.slots.find((slot) => slot.role === 'body-flow');
+  const body2 = arch2.slots.find((slot) => slot.role === 'body-flow');
+  assert.deepEqual([body1?.targetFrameId, body1?.pageId], ['tf-1', 'p1']);
+  assert.deepEqual([body2?.targetFrameId, body2?.pageId], ['tf-3', 'p3']);
+  assert.deepEqual(arch1.provenance.frameIds, ['tf-1', 'tf-2']);
+  assert.deepEqual(arch2.provenance.frameIds, ['tf-3']);
+  assert.equal(arch2.provenance.pageId, 'p3');
+});
+
+test('a hidden thread head and an unresolved page do not supply text slot targets', () => {
+  const report = crossSpreadReport(true);
+  report.textFrames[0].isVisible = false;
+  report.textFrames[1].pageId = 'not-on-this-spread';
+  const [spread] = extractPublicationLayoutFeatures(report as never).spreads;
+  const arch = deriveArchetypeFromSpread(spread, report.fileId, report.fileName, report.sha256, 'era-1', 0)!;
+  const body = arch.slots.find((slot) => slot.role === 'body-flow');
+  assert.equal(body?.targetFrameId, 'tf-2');
+  assert.equal(body?.pageId, undefined);
+  assert.deepEqual(arch.provenance.frameIds, ['tf-2']);
+  assert.equal(arch.provenance.pageId, undefined);
+});
+
+test('missing frame bounds return null thread capacity, unknown archetype word capacity, and honest retrieval diagnostic', () => {
+  const stories = [
+    {
+      storyId: 'story-unmeasured',
+      filePath: 'Stories/Story_unmeasured.xml',
+      characterCount: 600,
+      wordCount: 100,
+      paragraphCount: 2,
+      sampleExcerpt: 'Unmeasured',
+      appliedParagraphStyles: [],
+      appliedCharacterStyles: [],
+      referencedByFrameIds: ['tf-unmeasured'],
+      referencedOnSpreadIds: ['spread-1'],
+      isActive: true,
+      storyContext: 'document-active',
+      unsupportedConstructs: [],
+    },
+  ];
+  const textFrames = [
+    {
+      frameId: 'tf-unmeasured',
+      spreadId: 'spread-1',
+      spreadType: 'document-spread',
+      pageId: 'p1',
+      pageName: '1',
+      isVisible: true,
+      parentStoryId: 'story-unmeasured',
+      parentStoryResolved: true,
+      previousFrameId: null,
+      nextFrameId: null,
+      bounds: null,
+    },
+  ];
+
+  const [thread] = extractStoryThreading(stories as never, textFrames as never);
+  assert.equal(thread.estimatedWordCapacity, null);
+  assert.equal(thread.estimatedCharacterCapacity, null);
+
+  const features = extractPublicationLayoutFeatures({
+    fileId: 'issue-unmeasured',
+    fileName: 'unmeasured.idml',
+    sha256: 'd'.repeat(64),
+    documentFingerprint: 'fp-unmeasured',
+    spreads: [
+      {
+        spreadId: 'spread-1',
+        filePath: 'Spreads/Spread_1.xml',
+        spreadType: 'document-spread',
+        pageCount: 1,
+        pages: [{ pageId: 'p1', name: '1', appliedMaster: null, geometricBounds: { top: 0, left: 0, bottom: 800, right: 600 } }],
+        textFrameIds: ['tf-unmeasured'],
+        imageFrameIds: [],
+      },
+    ],
+    stories,
+    textFrames,
+    imageFrames: [],
+    styles: [],
+  } as never);
+
+  const archetype = deriveArchetypeFromSpread(features.spreads[0], 'issue-unmeasured', 'unmeasured.idml', 'd'.repeat(64), 'era-1', 0)!;
+  assert.equal(archetype.measurementAvailability?.wordCapacity, 'unknown');
+  assert.equal(archetype.metrics.wordCapacityEstimate, undefined);
+  assert.equal(archetype.hardConstraints.minWords, undefined);
+  assert.equal(archetype.hardConstraints.maxWords, undefined);
+  assert.equal(archetype.softConstraints.optimalWords, undefined);
+
+  const approvedCandidate = {
+    ...archetype,
+    status: 'approved' as const,
+    provenance: {
+      ...archetype.provenance,
+      measurementConfidence: 0.9,
+      reviewLifecycleStatus: 'approved' as const,
+    },
+  };
+  const retrievalEval = evaluateHardConstraints(approvedCandidate, {
+    targetDesignEraId: 'era-1',
+    manuscriptMetrics: {
+      wordCount: 500,
+      imageCount: 0,
+      tableCount: 0,
+      footnoteCount: 0,
+    },
+    editorialPreferences: {
+      targetPageBudget: 1,
+      allowPageBudgetFlexibility: false,
+    },
+  } as never);
+
+  assert.equal(retrievalEval.passed, false);
+  assert.equal(retrievalEval.reason?.code, 'HARD_CONSTRAINT_VIOLATION');
+  assert.equal(retrievalEval.reason?.disqualificationDetail, 'word capacity unknown');
+});
+
 test('Turkish typography styles classify accurately, unmatched styles become unclassified, and eras/rules stay populated', () => {
   const styles = [
     { styleId: 'p-baslik', name: 'Başlık', kind: 'paragraph', basedOn: null, fontFamily: 'Display Serif', pointSize: 28, leading: '32pt' },
@@ -448,14 +705,14 @@ test('threading uses usableFrameBounds, removes 50-word floor on null/zero bound
     { frameId: 'f-1', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, parentStoryId: 'st-1', bounds: null },
   ];
   const [nullThread] = extractStoryThreading([story] as never, nullBoundFrames as never);
-  assert.equal(nullThread.estimatedWordCapacity, 0);
-  assert.equal(nullThread.estimatedCharacterCapacity, 0);
+  assert.equal(nullThread.estimatedWordCapacity, null);
+  assert.equal(nullThread.estimatedCharacterCapacity, null);
 
   const ambiguousFrames = [
     { frameId: 'f-1', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, parentStoryId: 'st-1', resolutionConfidence: 'ambiguous', bounds: { top: 0, left: 0, bottom: 500, right: 500 } },
   ];
   const [ambiguousThread] = extractStoryThreading([story] as never, ambiguousFrames as never);
-  assert.equal(ambiguousThread.estimatedWordCapacity, 0);
+  assert.equal(ambiguousThread.estimatedWordCapacity, null);
 
   const validFrames = [
     { frameId: 'f-1', spreadId: 'spread-1', spreadType: 'document-spread', isVisible: true, parentStoryId: 'st-1', bounds: { top: 0, left: 0, bottom: 500, right: 200 } },
@@ -464,8 +721,8 @@ test('threading uses usableFrameBounds, removes 50-word floor on null/zero bound
   const [denseThread] = extractStoryThreading([story] as never, validFrames as never, { primaryBodyPointSizePt: 8, primaryBodyLeadingPt: 10 });
   const [largeThread] = extractStoryThreading([story] as never, validFrames as never, { primaryBodyPointSizePt: 14, primaryBodyLeadingPt: 20 });
   assert.equal(baselineThread.estimatedWordCapacity, 420);
-  assert.ok(denseThread.estimatedWordCapacity > baselineThread.estimatedWordCapacity);
-  assert.ok(largeThread.estimatedWordCapacity < baselineThread.estimatedWordCapacity);
+  assert.ok(denseThread.estimatedWordCapacity !== null && baselineThread.estimatedWordCapacity !== null && denseThread.estimatedWordCapacity > baselineThread.estimatedWordCapacity);
+  assert.ok(largeThread.estimatedWordCapacity !== null && baselineThread.estimatedWordCapacity !== null && largeThread.estimatedWordCapacity < baselineThread.estimatedWordCapacity);
 });
 
 test('frame-envelope margin inference excludes full-bleed frames, tags provenance, and unblocks partitionDesignEras', () => {
