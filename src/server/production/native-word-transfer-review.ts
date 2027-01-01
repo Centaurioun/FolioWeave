@@ -2,7 +2,7 @@ import {buildDocxContentLedger} from '../../../packages/docx-core/src/index.ts';
 import type { ComposeMultiArticleBlockInput, NativeWordEmphasis } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import { IssueError } from './issue.ts';
-import { inspectNativeWordProjection } from './native-word-structures.ts';
+import { allWordTables, inspectNativeWordProjection } from './native-word-structures.ts';
 
 type Location =
   | { container: 'body' }
@@ -59,7 +59,7 @@ export async function reviewNativeTransfer(bytes: Buffer, artifact: CompiledArti
     const reason = error.message.startsWith('NATIVE_WORD_TEXT_BOX_')
       ? 'NATIVE_WORD_TEXT_BOX_REQUIRES_REVIEW' : 'NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW';
     const ledger=await buildDocxContentLedger(bytes);
-    const cells=ledger.blocks.flatMap(block=>block.table?.rows.flatMap(row=>row.cells)??[]);
+    const cells=allWordTables(ledger).flatMap(table => table.rows.flatMap(row => row.cells));
     const review={
       representationSha256:ledger.fingerprints.representationSha256,
       endnotes:ledger.notes.filter(note=>note.kind==='endnote').length,

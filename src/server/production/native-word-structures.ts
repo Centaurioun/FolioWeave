@@ -86,7 +86,7 @@ function assertSupportedStructure(artifact: CompiledArticleArtifact, ctx: Projec
   }
 }
 
-function allTables(ledger: DocxContentLedger) {
+export function allWordTables(ledger: DocxContentLedger) {
   const tables = ledger.blocks.flatMap(block=>block.table ? [block.table] : []);
   for (const table of tables) {
     for (const row of table.rows) for (const cell of row.cells) tables.push(...cell.nestedTables);
@@ -98,7 +98,7 @@ function countVerticalRuns(ledger: DocxContentLedger, part: string, kind: string
   if (part === 'footnotes' || part === 'endnotes') return ledger.notes.filter(note=>note.kind+'s'===part).flatMap(note => note.runs)
     .filter(run => run.formattingHints?.vertAlign === kind).length;
   if (part !== 'body') return 0;
-  const cells = allTables(ledger).flatMap(table => table.rows.flatMap(row => row.cells));
+  const cells = allWordTables(ledger).flatMap(table => table.rows.flatMap(row => row.cells));
   const runs = cells.flatMap(cell => cell.paragraphs.flatMap(p => p.runs));
   return ledger.blocks.flatMap(block => block.table ? [] : block.runs).concat(runs)
     .filter(run => run.formattingHints?.vertAlign === kind).length;
@@ -117,7 +117,7 @@ function assertInlineCoverage(finding: Coverage, ledger: DocxContentLedger, boxe
 }
 
 function assertCoverage(findings: readonly Coverage[], ledger: DocxContentLedger, boxes: BoxProjection | null) {
-  const tables = allTables(ledger);
+  const tables = allWordTables(ledger);
   const counts = new Map([['body/table',tables.length]]);
   for (const kind of ['footnote','endnote']) {
     const total=ledger.notes.filter(note=>note.kind===kind).length;

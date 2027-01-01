@@ -502,6 +502,16 @@ function inspectBodyTypography(body: OrderedXmlNode, state: TransferInspectionSt
   return bodyText;
 }
 
+// Adobe generates the label at the start of the note. A displaced or
+// repeated marker cannot be represented by that native label.
+function assertNoteLabel(paragraphs: OrderedXmlNode[], kind: string) {
+  const first = paragraphs[0];
+  if (!first) refuseTransfer();
+  const parts = childElements(first).filter(node => getTagName(node) === 'w:r')
+    .flatMap(childElements).filter(part => getTagName(part) !== 'w:rPr');
+  if (!parts.length || getTagName(parts[0]) !== 'w:' + kind + 'Ref') refuseTransfer();
+}
+
 export async function inspectNativeTypography(bytes: Buffer) {
   const { body, entries } = await openTransferXml(bytes, true);
   const state: TransferInspectionState = { allowed: new Set(), properties: new Set(), paragraphs: [] };
@@ -511,6 +521,7 @@ export async function inspectNativeTypography(bytes: Buffer) {
     for (const note of extractRawNotes(entries, `word/${kind}s.xml`, kind)) {
       const key = kind + ':' + note.id;
       if (note.unmappedContent || noteParagraphs.has(key)) refuseTransfer();
+      assertNoteLabel(note.paragraphs, kind);
       noteParagraphs.set(key, note.paragraphs.map(p => inspectNativeParagraph(p, state)));
     }
   }

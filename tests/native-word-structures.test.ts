@@ -177,6 +177,10 @@ test('endnote identity includes its kind and preserves paragraph breaks at a UTF
   const notes = '<w:endnotes xmlns:w="' + namespace + '"><w:endnote w:id="2">' +
     '<w:p><w:r><w:endnoteRef/><w:t>Veri</w:t></w:r></w:p>' + paragraph('Devam') + '</w:endnote></w:endnotes>';
   const [block] = await projectSource(body, { 'word/endnotes.xml': notes });
+  const displaced = notes.replace('<w:endnoteRef/><w:t>Veri</w:t>', '<w:t>Veri</w:t><w:endnoteRef/>');
+  await assert.rejects(projectSource(body, { 'word/endnotes.xml': displaced }), /REQUIRES_REVIEW/);
+  const custom = body.replace('w:id="2"', 'w:id="2" w:customMarkFollows="1"');
+  await assert.rejects(projectSource(custom, { 'word/endnotes.xml': notes }), /REQUIRES_REVIEW/);
   assert.deepEqual(block.footnotes, [{ kind: 'endnote', text: 'Veri\nDevam', anchorUtf16: 3 }]);
   await assert.rejects(projectSource(body, { 'word/endnotes.xml': notes.replace('w:id="2"', 'w:id="9"') }), /REQUIRES_REVIEW/);
 });

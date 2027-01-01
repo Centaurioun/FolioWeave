@@ -38,6 +38,7 @@ async function manuscript() {
     '<w:p><w:r><w:t>Kutu başlığı</w:t>' + box + '</w:r></w:p>' +
     '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Kalın</w:t></w:r><w:r><w:t xml:space="preserve"> ve </w:t></w:r>' +
     '<w:r><w:rPr><w:i/></w:rPr><w:t>italik</w:t><w:endnoteReference w:id="2"/></w:r></w:p>' +
+    '<w:p><w:r><w:t>Yeni</w:t><w:endnoteReference w:id="3"/><w:t xml:space="preserve">  kaynak</w:t></w:r></w:p>' +
     '<w:p><w:r><w:t>Önce</w:t><w:footnoteReference w:id="2"/><w:t>sonra</w:t></w:r></w:p>' +
     '<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Başlık</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Hücre</w:t></w:r></w:p>' +
     '<w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:i/></w:rPr><w:t>İç tablo</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
@@ -46,7 +47,8 @@ async function manuscript() {
     '<w:p><w:r><w:footnoteRef/><w:t>Dipnot.</w:t></w:r></w:p></w:footnote></w:footnotes>', dated);
   doc.file('word/endnotes.xml', '<w:endnotes xmlns:w="' + ns + '"><w:endnote w:id="2">' +
     '<w:p><w:r><w:endnoteRef/><w:t>Sonnot.</w:t></w:r></w:p>' +
-    '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>İkinci paragraf.</w:t></w:r></w:p></w:endnote></w:endnotes>', dated);
+    '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>İkinci paragraf.</w:t></w:r></w:p></w:endnote>' +
+    '<w:endnote w:id="3"><w:p><w:r><w:endnoteRef/><w:t>Ek bilgi.</w:t></w:r></w:p></w:endnote></w:endnotes>', dated);
   const relationships = [['_rels/.rels', 'officeDocument', 'word/document.xml'], ['word/_rels/document.xml.rels', 'footnotes', 'footnotes.xml']];
   for (const [name, kind, target] of relationships) {
     doc.file(name, '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" ' +

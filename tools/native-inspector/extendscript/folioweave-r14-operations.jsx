@@ -914,7 +914,7 @@
     wordEmphasis(frame.parentStory, textBoxBody(box), box.emphasis, { apply: true });
   }
 
-  function appendParagraphBlock(story, block, addLeadingBreak) {
+  function appendParagraphBlock(story, block, addLeadingBreak, pending) {
     var text = typeof block.text === "string" ? block.text : "";
     var body = nativeParagraphText(text);
     var start = story.insertionPoints.item(-1).index + (addLeadingBreak ? 1 : 0);
@@ -922,6 +922,12 @@
     var anchors = orderedParagraphAnchors(block);
     if (!anchors.length) return;
     var toIndex = nativeCharacterIndex(body, story.insertionPoints.item(-1).index - start);
+    pending.push({ anchors: anchors, start: start, toIndex: toIndex, text: text });
+  }
+
+  function placeParagraphAnchors(story, paragraph) {
+    var anchors = paragraph.anchors, start = paragraph.start;
+    var toIndex = paragraph.toIndex, text = paragraph.text;
     for (var i = anchors.length - 1; i >= 0; i--) {
       var item = anchors[i], prefix = nativeParagraphText(text.slice(0, item.value.anchorUtf16));
       var offset = toIndex(prefix.length);
@@ -990,11 +996,15 @@
   }
 
   function insertComposeBlocks(story, blocks) {
+    var pending = [];
     for (var bi = 0; bi < blocks.length; bi++) {
       var block = blocks[bi];
       if (isTableBlockReady(block)) insertTableIntoStory(story, block, bi > 0);
-      else appendParagraphBlock(story, block, bi > 0);
+      else appendParagraphBlock(story, block, bi > 0, pending);
     }
+    // Insert markers last so a terminal superscript cannot style the next
+    // paragraph. Descending offsets remain valid after each insertion.
+    for (var i = pending.length - 1; i >= 0; i--) placeParagraphAnchors(story, pending[i]);
   }
 
   function resolveArticleContinuation(opts, story) {
