@@ -49,6 +49,32 @@ export function findNonOverlappingSlotOnPage(
 export const GEOMETRY_EPS = 1e-6;
 export const DEFAULT_CONTINUATION_FRAME_GAP_PT = 12;
 
+/**
+ * Deterministically encode a storyId into XML-safe IDML `Self` attribute
+ * characters (`[A-Za-z0-9_-]`) using an injective scheme so distinct storyIds
+ * can never collide after sanitization.
+ */
+function sanitizeStoryIdForIdmlSelf(storyId: string): string {
+  if (storyId.length === 0) {
+    return '_empty_';
+  }
+  let encoded = '';
+  for (const ch of storyId) {
+    if (
+      (ch >= 'A' && ch <= 'Z') ||
+      (ch >= 'a' && ch <= 'z') ||
+      (ch >= '0' && ch <= '9') ||
+      ch === '-'
+    ) {
+      encoded += ch;
+    } else {
+      const cp = ch.codePointAt(0);
+      encoded += `_${(cp ?? 0).toString(16)}_`;
+    }
+  }
+  return encoded;
+}
+
 export function isInsideBounds(inner: BoundsPt, outer: BoundsPt, eps = GEOMETRY_EPS): boolean {
   return (
     inner.left >= outer.left - eps &&
@@ -111,11 +137,12 @@ export interface LayoutWorkspaceState {
   readonly pageObstacleIndex: PageObstacleIndex;
   readonly typographySignature: string;
   readonly measurementCache: Map<string, CachedBlockMeasurement>;
+  readonly sanitizedStoryPrefix: string;
+  readonly usedSelfIds: Set<string>;
   frameCursor: number;
   nextPageIndex: number;
   totalPagesAvailable: number;
-  generatedFrameCounter: number;
-  generatedPageCounter: number;
+  readonly idCounters: Record<'frame' | 'page' | 'spread', number>;
 }
 
 export function getPageBoundsForPage(workspace: LayoutWorkspaceState, pageIndex: number): BoundsPt {
@@ -212,6 +239,20 @@ function buildInitialObstacleRegistry(params: {
   return pageObstacleIndex;
 }
 
+function collectUsedSelfIds(input: SolveOverflowLayoutInput): Set<string> {
+  // A generated Self must not reuse a source ID of another element type.
+  const usedSelfIds = new Set<string>(input.reservedFrameIds ?? []);
+  for (const id of input.reservedPageIds ?? []) usedSelfIds.add(id);
+  for (const id of input.reservedSpreadIds ?? []) usedSelfIds.add(id);
+  for (const geometry of input.initialFrames) {
+    usedSelfIds.add(geometry.frameId);
+    usedSelfIds.add(geometry.pageId);
+    usedSelfIds.add(geometry.spreadId);
+  }
+  for (const occ of input.occupiedFrames ?? []) usedSelfIds.add(occ.frameId);
+  return usedSelfIds;
+}
+
 /**
  * Initialize solver workspace: validated initial frames, template probe
  * capacity, locked frame/page sets, per-page bounds, obstacle registry, and
@@ -294,12 +335,27 @@ export function createLayoutWorkspace(
     pageObstacleIndex,
     typographySignature: canonicalizeTypography(snapshot),
     measurementCache: new Map<string, CachedBlockMeasurement>(),
+    sanitizedStoryPrefix: sanitizeStoryIdForIdmlSelf(input.storyId),
+    usedSelfIds: collectUsedSelfIds(input),
     frameCursor: 0,
     nextPageIndex: Math.max(initialMaxPageIndex + 1, input.existingTotalPageCount ?? 0),
     totalPagesAvailable: baseTotalPages,
-    generatedFrameCounter: 0,
-    generatedPageCounter: 0,
+    idCounters: { frame: 0, page: 0, spread: 0 },
   };
+}
+
+function allocateContinuationId(
+  workspace: LayoutWorkspaceState,
+  kind: keyof LayoutWorkspaceState['idCounters']
+): string {
+  const { sanitizedStoryPrefix, idCounters, usedSelfIds } = workspace;
+  let candidate: string;
+  do {
+    idCounters[kind] += 1;
+    candidate = `cont-${sanitizedStoryPrefix}-${kind}-${idCounters[kind]}`;
+  } while (usedSelfIds.has(candidate));
+  usedSelfIds.add(candidate);
+  return candidate;
 }
 
 export function finalizeFrameAssignments(workspace: LayoutWorkspaceState): FrameFlowAssignment[] {
@@ -424,8 +480,7 @@ export function tryExpandFrameOnPage(
     return { expanded: false, exhaustedOnPage: true };
   }
 
-  workspace.generatedFrameCounter += 1;
-  const frameId = `cont-frame-${workspace.generatedFrameCounter}`;
+  const frameId = allocateContinuationId(workspace, 'frame');
   const registered = registerGeneratedFrame(workspace, {
     frameId,
     pageIndex,
@@ -483,13 +538,11 @@ export function tryExpandPage(workspace: LayoutWorkspaceState): boolean {
   }
   workspace.nextPageIndex = candidatePageIndex + 1;
 
-  workspace.generatedPageCounter += 1;
-  workspace.generatedFrameCounter += 1;
   const pageIndex = candidatePageIndex;
   workspace.totalPagesAvailable += 1;
-  const pageId = `cont-page-${workspace.generatedPageCounter}`;
-  const spreadId = `cont-spread-${workspace.generatedPageCounter}`;
-  const frameId = `cont-frame-${workspace.generatedFrameCounter}`;
+  const pageId = allocateContinuationId(workspace, 'page');
+  const spreadId = allocateContinuationId(workspace, 'spread');
+  const frameId = allocateContinuationId(workspace, 'frame');
 
   return registerGeneratedFrame(workspace, {
     frameId,

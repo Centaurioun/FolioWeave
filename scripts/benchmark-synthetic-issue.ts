@@ -385,9 +385,7 @@ function round2(value: number): number {
 }
 
 export function summarize(samples: number[]): SummaryStats {
-  if (samples.length === 0) {
-    throw new Error('summarize requires at least one sample');
-  }
+  if (!samples.length) throw new Error('summarize requires at least one sample');
   const sorted = [...samples].sort((a, b) => a - b);
   const n = sorted.length;
   const median =
@@ -395,13 +393,15 @@ export function summarize(samples: number[]): SummaryStats {
       ? sorted[Math.floor(n / 2)]!
       : (sorted[n / 2 - 1]! + sorted[n / 2]!) / 2;
   const p95Index = Math.min(n - 1, Math.max(0, Math.ceil(0.95 * n) - 1));
+  const p95Ms = round2(sorted[p95Index]!);
+  const maxMs = round2(sorted[n - 1]!);
   return {
     sampleCount: n,
     minMs: round2(sorted[0]!),
     medianMs: round2(median),
-    p95Ms: round2(sorted[p95Index]!),
-    maxMs: round2(sorted[n - 1]!),
-    p95DistinctFromMax: p95Index < n - 1,
+    p95Ms,
+    maxMs,
+    p95DistinctFromMax: p95Ms !== maxMs,
     samplesMs: samples.map(round2),
   };
 }
@@ -2116,7 +2116,7 @@ export function runStoryFlowFreshProcessTrials(options: {
     totalMeasuredSamplesPerCorpus,
     processIsolation: 'fresh-child-process-per-trial',
     p95Method:
-      'Nearest-rank p95 (index = ceil(0.95 * n) - 1); strictly distinct from max when n >= 20.',
+      'Nearest-rank p95 (index = ceil(0.95 * n) - 1); p95DistinctFromMax reports whether rounded p95Ms and maxMs differ.',
     memoryMetricNote:
       'retainedHeapDeltaBytes measures post-call max(0, heapUsedAfter - heapUsedBefore) across synchronous calls; it is a retained heap delta subject to V8 GC timing, NOT an observed in-call transient allocation peak.',
     workloadSeparationNote:

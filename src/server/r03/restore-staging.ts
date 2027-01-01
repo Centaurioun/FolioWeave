@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { chmod, lstat, mkdir, realpath, rename, rm } from 'node:fs/promises';
@@ -12,6 +13,9 @@ import {
 } from '../backup-verifier.ts';
 import {
   APP_STORE_ROOTS,
+  checkTransferCancellation,
+  withTransferCancellation,
+  PRODUCTION_RECOVERY,
   APPLICATION_RESTORE_STATE,
   BACKUP_MANIFEST,
   DEFAULT_MAX_BYTES,
@@ -19,6 +23,7 @@ import {
   RestorePostPublishSyncError,
   SOURCES,
   WORKSPACE,
+  type AuthorizationBoundary,
   type LocalBackupOptions,
   type LocalBackupResult,
 } from './backup-contracts.ts';
@@ -121,19 +126,23 @@ async function publishStagedRestore(params: {
   parent: string;
   staged: string;
   target: string;
+  prePublishSeal: () => Promise<void>;
   anchors: readonly SealedRestoreAnchor[];
   maxBytes: number;
   options: RestoreStagingOptions;
 }): Promise<RestoreVerificationReceipt> {
-  const { parent, staged, target, anchors, maxBytes, options } = params;
+  const { parent, staged, target, prePublishSeal, anchors, maxBytes, options } = params;
   await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists');
   await options.fault?.('before-publish-chmod');
   await chmod(staged, 0o700);
   await options.fault?.('before-publish-staged-sync');
   await syncDirectory(staged);
+  await options.sealFault?.('before-pre-publish-seal');
+  await prePublishSeal();
   const expectedRootIdentity = await readStagedRootIdentity(staged);
   await options.fault?.('before-publish-rename');
   await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists before rename');
+  checkTransferCancellation(options);
   await rename(staged, target);
   try {
     await options.fault?.('after-publish-rename-before-parent-sync');
@@ -241,17 +250,22 @@ async function restoreLocalBackupUnlocked(
       maxDryRunBlobBytes: options.maxDryRunBlobBytes,
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
-    await options.sealFault?.('before-pre-publish-seal');
-    await sealStagedLocalRestore({
-      rootDir: staged,
-      expectedFiles: manifest.files,
-      expectedIdentities,
-      expectedTotalBytes: manifest.totalBytes,
-      maxBytes,
-    });
     const anchors = collectSealedIdentities(manifest.files, verifiedDigests, expectedIdentities, [WORKSPACE]);
     const restoreVerification = await publishStagedRestore({
-      parent, staged, target, anchors, maxBytes, options,
+      parent,
+      staged,
+      target,
+      prePublishSeal: () =>
+        sealStagedLocalRestore({
+          rootDir: staged,
+          expectedFiles: manifest.files,
+          expectedIdentities,
+          expectedTotalBytes: manifest.totalBytes,
+          maxBytes,
+        }),
+      anchors,
+      maxBytes,
+      options,
     });
     return {
       backupId: manifest.backupId,
@@ -277,6 +291,7 @@ export async function restoreLocalBackup(
   destination: string,
   options: RestoreStagingOptions = {},
 ): Promise<SealedLocalBackupResult> {
+  options = withTransferCancellation(options);
   const target = requireAbsolute(destination, 'restore destination');
   const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
   const isConfiguredProjectsStore = basename(target) === 'projects-v1' && dirname(target) === configuredDataRoot;
@@ -290,19 +305,54 @@ export async function restoreLocalBackup(
   }
 }
 
+function buildRestoreStateMarkerPayload(
+  authorizationBoundary: AuthorizationBoundary | undefined,
+  now: (() => Date) | undefined,
+): Record<string, unknown> {
+  const restoredAt = (now ?? (() => new Date()))().toISOString();
+  return {
+    schemaVersion: 1,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId: randomUUID(),
+    authorizationResetRequired: true,
+    restoredAt,
+    ...(authorizationBoundary?.priorApprovalKeySha256
+      ? { priorApprovalKeySha256: authorizationBoundary.priorApprovalKeySha256 }
+      : {}),
+    ...(authorizationBoundary?.priorAuthorityGeneration
+      ? { priorAuthorityGeneration: authorizationBoundary.priorAuthorityGeneration }
+      : {}),
+  };
+}
+
+async function writeAuthorizationResetMarker(
+  staged: string,
+  authorizationBoundary: AuthorizationBoundary | undefined,
+  now: (() => Date) | undefined,
+) {
+  const restoreStatePayload = buildRestoreStateMarkerPayload(authorizationBoundary, now);
+  return writePrivateFileWithIdentity(
+    join(staged, APPLICATION_RESTORE_STATE),
+    Buffer.from(JSON.stringify(restoreStatePayload)),
+  );
+}
+
 async function prepareAndSealStagedApplication(params: {
   payload: string;
   staged: string;
   files: Awaited<ReturnType<typeof validateApplicationBackupInventory>>['manifest']['files'];
+  authorizationBoundary?: AuthorizationBoundary;
+  productionRecovery: LocalBackupResult['productionRecovery'];
   totalBytes: number;
   maxFiles: number;
   maxBytes: number;
   options: RestoreStagingOptions;
 }): Promise<{
   anchors: SealedRestoreAnchor[];
+  prePublishSeal: () => Promise<void>;
   projectStoreVerification: LocalBackupResult['projectStoreVerification'];
 }> {
-  const { payload, staged, files, totalBytes, maxFiles, maxBytes, options } = params;
+  const { payload, staged, files, authorizationBoundary, totalBytes, maxFiles, maxBytes, options } = params;
   const deltaState = await stageApplicationBackupFiles(
     payload, staged, files, maxBytes, totalBytes, options.onFileHashed,
   );
@@ -315,6 +365,9 @@ async function prepareAndSealStagedApplication(params: {
     maxDryRunBlobBytes: options.maxDryRunBlobBytes,
     onRepositoryDryRun: options.onRepositoryDryRun,
   });
+  if (!isDeepStrictEqual(params.productionRecovery, payloadVerification.productionRecovery)) {
+    throw new Error('PRODUCTION_RECOVERY_SUMMARY_CHANGED');
+  }
   await deltaRehashApplicationPaths({
     rootDir: staged,
     state: deltaState,
@@ -326,39 +379,32 @@ async function prepareAndSealStagedApplication(params: {
     onFileHashed: options.onFileHashed,
   });
 
-  const restoreStateIdentity = await writePrivateFileWithIdentity(
-    join(staged, APPLICATION_RESTORE_STATE),
-    Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-    })),
-  );
+  const restoreStateIdentity = await writeAuthorizationResetMarker(staged, authorizationBoundary, options.now);
   await syncTreeDirectories(staged);
 
   const expectedFiles = [...deltaState.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  await options.sealFault?.('before-pre-publish-seal');
-  await sealStagedApplicationRestore({
-    rootDir: staged,
-    expectedFiles,
-    expectedIdentities: deltaState.identityMap,
-    expectedTotalBytes: deltaState.totalBytes,
-    maxFiles,
-    maxBytes,
-    validatePath: validateApplicationPath,
-    restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
-    label: 'Application restore',
-  });
+  const prePublishSeal = () =>
+    sealStagedApplicationRestore({
+      rootDir: staged,
+      expectedFiles,
+      expectedIdentities: deltaState.identityMap,
+      expectedTotalBytes: deltaState.totalBytes,
+      maxFiles,
+      maxBytes,
+      validatePath: validateApplicationPath,
+      restoreState: { relativePath: APPLICATION_RESTORE_STATE, identity: restoreStateIdentity },
+      label: 'Application restore',
+    });
 
   const anchors: SealedRestoreAnchor[] = [
     { relativePath: APPLICATION_RESTORE_STATE, expected: restoreStateIdentity },
     ...collectSealedIdentities(expectedFiles, deltaState.fileMap, deltaState.identityMap, [
       'projects-v1/workspace-v1.json',
       'artifacts-v1/artifact-manifest-v1.json',
+      ...expectedFiles.filter(file => file.path.startsWith(PRODUCTION_RECOVERY + '/')).map(file => file.path),
     ]),
   ];
-  return { anchors, projectStoreVerification: payloadVerification.projectStoreVerification };
+  return { anchors, prePublishSeal, projectStoreVerification: payloadVerification.projectStoreVerification };
 }
 
 /** Verifies a complete application backup, seals `(dev, ino)` parity, and atomically publishes a new data root. */
@@ -367,6 +413,7 @@ export async function restoreApplicationBackup(
   destination: string,
   options: RestoreStagingOptions = {},
 ): Promise<SealedLocalBackupResult> {
+  options = withTransferCancellation(options);
   const { maxBytes, maxFiles, backup, parent, target } = await resolveRestoreEndpoints(backupRoot, destination, options, {
     backupLabel: 'application backup',
     destinationLabel: 'restored data root',
@@ -387,17 +434,19 @@ export async function restoreApplicationBackup(
     await mkdir(staged, { mode: 0o700 });
     stagedCreated = true;
 
-    const { anchors, projectStoreVerification } = await prepareAndSealStagedApplication({
+    const { anchors, prePublishSeal, projectStoreVerification } = await prepareAndSealStagedApplication({
       payload,
       staged,
       files: manifest.files,
+      authorizationBoundary: manifest.authorizationBoundary,
+      productionRecovery: manifest.productionRecovery,
       totalBytes,
       maxFiles,
       maxBytes,
       options,
     });
     const restoreVerification = await publishStagedRestore({
-      parent, staged, target, anchors, maxBytes, options,
+      parent, staged, target, prePublishSeal, anchors, maxBytes, options,
     });
     return {
       backupId: manifest.backupId,
@@ -405,6 +454,7 @@ export async function restoreApplicationBackup(
       totalBytes,
       manifestPath,
       projectStoreVerification,
+      productionRecovery: manifest.productionRecovery,
       restoreVerification,
     };
   } catch (error) {

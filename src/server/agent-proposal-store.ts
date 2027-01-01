@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { open, link, unlink, mkdir, lstat, opendir, realpath } from 'node:fs/promises';
+import { open, unlink, mkdir, lstat, opendir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { AgentProposal, ProposalHash, ProposalReceipt } from '../../packages/contracts/src/agent-proposals.ts';
+import { fencedLinkNewFile } from './fenced-persistence.ts';
+import { assertWriterFencePolicy, type WriterFencePolicy } from './writer-authority.ts';
 
 export const lifetime = 15 * 60_000;
 export const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -42,28 +44,17 @@ async function readRecord(file: string) {
   }
 }
 
-async function publish(dir: string, name: string, value: unknown): Promise<void> {
+async function publish(dir: string, name: string, value: unknown, fencePolicy: WriterFencePolicy): Promise<void> {
   const bytes = Buffer.from(JSON.stringify(value));
   if (bytes.length > 65536) throw new Error('PROPOSAL_TOO_LARGE');
-  const tmp = path.join(dir, '.' + randomUUID());
-  const fd = await open(tmp, 'wx', 0o600);
-  try {
-    try {
-      await fd.writeFile(bytes);
-      await fd.sync();
-    } finally {
-      await fd.close();
-    }
-    await link(tmp, path.join(dir, name));
-  } finally {
-    await unlink(tmp);
-  }
-  const parent = await open(dir, 'r');
-  try {
-    await parent.sync();
-  } finally {
-    await parent.close();
-  }
+  await fencedLinkNewFile({
+    targetPath: path.join(dir, name),
+    tempPath: path.join(dir, '.' + randomUUID()),
+    content: bytes,
+    directoryPath: dir,
+    fencePolicy,
+    mode: 0o600,
+  });
 }
 
 async function readOptionalReceipt(dir: string, id: string): Promise<ProposalReceipt | null> {
@@ -173,7 +164,8 @@ async function resolveExistingEnqueueKey(
   return proposalStatus(root, existing.requestId);
 }
 
-export async function enqueueProposal(root: string, value: AgentProposal) {
+export async function enqueueProposal(root: string, value: AgentProposal, fencePolicy: WriterFencePolicy) {
+  assertWriterFencePolicy(fencePolicy);
   const proposal = AgentProposal.parse(value);
   const dir = await privateDir(root);
   const requestId = fingerprint(proposal);
@@ -187,7 +179,7 @@ export async function enqueueProposal(root: string, value: AgentProposal) {
     }
   }
   try {
-    await publish(dir, key + '.key', request);
+    await publish(dir, key + '.key', request, fencePolicy);
   } catch (error) {
     if (!isErrorCode(error, 'EEXIST')) throw error;
     return resolveExistingEnqueueKey(root, dir, {
@@ -196,22 +188,30 @@ export async function enqueueProposal(root: string, value: AgentProposal) {
       requestKey: proposal.requestKey,
     });
   }
-  await publish(dir, requestId + '.request', proposal);
+  await publish(dir, requestId + '.request', proposal, fencePolicy);
   return proposalStatus(root, requestId);
 }
 
 // Claims survive crashes. An interrupted action must be reconciled, never replayed.
-export async function claimProposal(root: string, requestId: string, actorId: string, decision: string) {
+export async function claimProposal(
+  root: string,
+  requestId: string,
+  actorId: string,
+  decision: string,
+  fencePolicy: WriterFencePolicy,
+) {
+  assertWriterFencePolicy(fencePolicy);
   const dir = await privateDir(root);
   const proposal = await loadProposal(root, requestId);
   if ((await proposalStatus(root, requestId)).state !== 'pending') throw new Error('NOT_PENDING');
-  await publish(dir, requestId + '.claim', { requestId, actorId, decision, at: Date.now() });
+  await publish(dir, requestId + '.claim', { requestId, actorId, decision, at: Date.now() }, fencePolicy);
   return proposal;
 }
 
-export async function finishProposal(root: string, value: ProposalReceipt) {
+export async function finishProposal(root: string, value: ProposalReceipt, fencePolicy: WriterFencePolicy) {
+  assertWriterFencePolicy(fencePolicy);
   const receipt = ProposalReceipt.parse(value);
-  await publish(await privateDir(root), receipt.requestId + '.receipt', receipt);
+  await publish(await privateDir(root), receipt.requestId + '.receipt', receipt, fencePolicy);
   return receipt;
 }
 
@@ -301,6 +301,7 @@ export interface DraftWriterAnnouncementOptions {
   lockDev?: number;
   lockIno?: number;
   port?: number;
+  fencePolicy: WriterFencePolicy;
 }
 
 export interface DraftWriterStatus {
@@ -356,7 +357,8 @@ export async function localDraftWriterRunning(root: string) {
   return (await readDraftWriterStatus(root)).running;
 }
 
-export async function announceDraftWriter(root: string, options: DraftWriterAnnouncementOptions = {}) {
+export async function announceDraftWriter(root: string, options: DraftWriterAnnouncementOptions) {
+  assertWriterFencePolicy(options.fencePolicy);
   const directory = await privateDir(root);
   const name = 'automatic-writer.json';
   const file = path.join(directory, name);
@@ -370,7 +372,7 @@ export async function announceDraftWriter(root: string, options: DraftWriterAnno
     ...(options.lockDev !== undefined ? { lockDev: options.lockDev } : {}),
     ...(options.lockIno !== undefined ? { lockIno: options.lockIno } : {}),
     ...(options.port !== undefined ? { port: options.port } : {}),
-  });
+  }, options.fencePolicy);
   const publishedStat = await lstat(file).catch(() => null);
   return async () => {
     try {

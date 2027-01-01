@@ -21,6 +21,7 @@ import {
   ArchetypeLibraryStore,
   assertNoCrossEraContamination,
   assertProjectDnaReportsReady,
+  buildDesignDnaConstraintBundle,
   buildEraPlanningBundleContext,
   buildEraSnapshotsMap,
   buildPublicationProfile,
@@ -42,6 +43,7 @@ import {
   syncDesignProfileWithExtractedState,
   synthesizeDesignRules,
   uniqueSortedStrings,
+  validateDesignDnaConstraintBundle,
   validateDesignDnaEraProvenance,
   validateDesignDnaLibraryProvenance,
   type DesignDnaConstraintBundle,
@@ -54,6 +56,11 @@ import {
   LiveDesignDnaAdapter,
   OfflineFallbackDesignDnaProvider,
 } from '../../packages/issue-planner/src/design-dna-adapter.ts';
+import {
+  createProjectDesignDnaPlanningContext as createBundleDesignDnaPlanningContext,
+  deriveEraRoleStyleMappings,
+  type ProjectDesignDnaPlanningContext as BundleDesignDnaPlanningContext,
+} from './design-dna-planning-helpers.ts';
 
 export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
 
@@ -217,6 +224,9 @@ function openProjectLibraryStore(params: {
   publicationName: string;
   existingState?: PersistedProjectDesignDnaState;
   extractedAt: string;
+  eraId: string;
+  hashes: string[];
+  reportIds: Set<string>;
 }): ArchetypeLibraryStore {
   const expectedLibId = expectedDesignDnaLibraryId(params.projectId);
   if (!params.existingState) {
@@ -228,7 +238,38 @@ function openProjectLibraryStore(params: {
   if (params.existingState.library.publicationName !== params.publicationName) {
     throw new Error(`PERSISTED_DESIGN_DNA_PUBLICATION_MISMATCH: Existing library publication "${params.existingState.library.publicationName}" does not match project "${params.projectId}".`);
   }
-  return ArchetypeLibraryStore.fromJSON(params.existingState.library);
+  const { library } = params.existingState;
+  const previous = declaredEraSources(params.existingState, params.eraId) ?? observedEraSources(library, params.eraId);
+  const unchanged = JSON.stringify([...previous].sort()) === JSON.stringify(params.hashes);
+  const retain = (item: ProvenanceRichLayoutArchetype | SynthesizedDesignRule) =>
+    item.designEraId !== params.eraId || (unchanged && params.reportIds.has(item.provenance.issueId));
+  // A rule may disappear when sources disagree. Replacing this era instead
+  // of appending to it also prevents transferring prior editor decisions.
+  return ArchetypeLibraryStore.fromJSON({
+    ...library,
+    archetypes: library.archetypes.filter(retain),
+    rules: library.rules.filter(retain),
+  });
+}
+
+export function declaredEraSources(
+  state: Pick<ProjectDesignDnaSummary, 'referenceSets' | 'eras'>, eraId: string,
+) {
+  const selection = state.referenceSets?.find(s => s.eraId === eraId);
+  const era = state.eras.find(e => e.eraId === eraId);
+  return selection?.hashes ?? era?.contributingIssueHashes;
+}
+
+export function observedEraSources(
+  library: Pick<ProjectDesignDnaSummary, 'archetypes' | 'rules'>,
+  eraId: string,
+): string[] {
+  const archetypes = filterByDesignEraStrict(eraId, library.archetypes);
+  const rules = filterByDesignEraStrict(eraId, library.rules);
+  return uniqueSortedStrings([
+    ...archetypes.flatMap(a => [a.provenance, ...a.secondaryEvidence].map(p => p.sourceSha256)),
+    ...rules.flatMap(r => [r.provenance.sourceSha256, ...(r.supportingSources ?? []).map(s => s.sourceFileHash)]),
+  ].map(hash => hash.toLowerCase()));
 }
 
 export function extractProjectDesignDna(params: {
@@ -244,7 +285,13 @@ export function extractProjectDesignDna(params: {
   state: PersistedProjectDesignDnaState;
   designProfile: DesignProfile;
 } {
-  const sortedReports = assertProjectDnaReportsReady(params.reports);
+  const seen = new Set<string>();
+  const sortedReports = assertProjectDnaReportsReady(params.reports).filter(report => {
+    const hash = report.sha256.toLowerCase();
+    if (seen.has(hash)) return false;
+    seen.add(hash);
+    return true;
+  });
   const eraId = params.eraId?.trim() || params.existingState?.activeEraId || DEFAULT_DESIGN_ERA_ID;
   const extractedAt = params.extractedAt ?? new Date().toISOString();
   const store = openProjectLibraryStore({
@@ -252,6 +299,9 @@ export function extractProjectDesignDna(params: {
     publicationName: params.publicationName,
     existingState: params.existingState,
     extractedAt,
+    eraId,
+    hashes: [...seen].sort(),
+    reportIds: new Set(sortedReports.map(report => report.fileId)),
   });
 
   const featuresList = sortedReports.map((report) => extractPublicationLayoutFeatures(report));
@@ -355,18 +405,49 @@ export function buildProjectDesignDnaConstraintBundle(params: {
   publicationName: string;
   state: PersistedProjectDesignDnaState;
   eraId?: string;
+  idmlReports?: ReadonlyArray<IdmlInspectionReport>;
+  roleStyleMappings?: ReadonlyArray<DesignDnaRoleStyleMapping>;
 }): DesignDnaConstraintBundle | null {
   const targetEraId = params.eraId?.trim() || params.state.activeEraId;
   const store = ArchetypeLibraryStore.fromJSON(params.state.library);
-  return buildEraPlanningBundleContext({
+  const eraContext = buildEraPlanningBundleContext({
     projectId: params.projectId,
     publicationName: params.publicationName,
     targetDesignEraId: targetEraId,
     allArchetypes: store.getAllArchetypes(),
     allRules: store.getAllRules(),
     eras: params.state.eras,
+    idmlReports: params.idmlReports,
     lastExtractedAt: params.state.lastExtractedAt,
-  }).bundle;
+  });
+  if (!eraContext.bundle) return null;
+
+  const roleStyleMappings = deriveEraRoleStyleMappings({
+    sourceCorpusHashes: eraContext.bundle.sourceCorpusHashes,
+    eraArchetypes: eraContext.eraArchetypes,
+    idmlReports: params.idmlReports,
+    explicitRoleStyleMappings: params.roleStyleMappings,
+  });
+  if (roleStyleMappings.length === 0) return eraContext.bundle;
+
+  const rebuilt = buildDesignDnaConstraintBundle({
+    bundleId: eraContext.bundle.bundleId,
+    designEraId: eraContext.bundle.designEraId,
+    publicationName: eraContext.bundle.publicationName,
+    corpusOrigin: eraContext.bundle.corpusOrigin,
+    calibrationStatus: eraContext.bundle.calibrationStatus,
+    targetUsage: 'local-analysis',
+    archetypes: eraContext.eraArchetypes,
+    rules: eraContext.eraRules,
+    roleStyleMappings,
+    sourceCorpusHashes: eraContext.bundle.sourceCorpusHashes,
+    createdAt: eraContext.bundle.createdAt,
+  });
+  const validated = validateDesignDnaConstraintBundle(rebuilt);
+  if (!validated.valid) {
+    throw new Error(`DESIGN_DNA_BUNDLE_INVALID: ${validated.errors.join(' | ')}`);
+  }
+  return validated.bundle;
 }
 
 export interface ProjectDesignDnaPlanningContext {
@@ -403,13 +484,30 @@ function extractAllArtifactsFromStateOrSummary(
   return { allArchetypes: [...source.archetypes], allRules: [...source.rules] };
 }
 
-export function createProjectDesignDnaPlanningContext(params: {
+export interface CreateProjectDesignDnaPlanningContextParams {
   projectId: string;
   publicationName: string;
   state?: PersistedProjectDesignDnaState | ProjectDesignDnaSummary;
   targetDesignEraId?: string;
   idmlReports?: readonly IdmlInspectionReport[];
-}): ProjectDesignDnaPlanningContext {
+}
+
+export function createProjectDesignDnaPlanningContext(
+  bundle: DesignDnaConstraintBundle | null | undefined,
+): BundleDesignDnaPlanningContext | null;
+export function createProjectDesignDnaPlanningContext(
+  params: CreateProjectDesignDnaPlanningContextParams,
+): ProjectDesignDnaPlanningContext;
+export function createProjectDesignDnaPlanningContext(
+  input: CreateProjectDesignDnaPlanningContextParams | DesignDnaConstraintBundle | null | undefined,
+): ProjectDesignDnaPlanningContext | BundleDesignDnaPlanningContext | null {
+  if (input == null) {
+    return null;
+  }
+  if ('bundleId' in input) {
+    return createBundleDesignDnaPlanningContext(input);
+  }
+  const params = input;
   const targetEraId = params.targetDesignEraId?.trim() || params.state?.activeEraId || DEFAULT_DESIGN_ERA_ID;
   if (!params.state) {
     return {
@@ -455,43 +553,60 @@ export function createProjectDesignDnaPlanningContext(params: {
   };
 }
 
+function publicationEraSummary(eraId: string, era?: DesignEra) {
+  if (!era) return {
+    eraId, label: eraId, startIssueNumber: null, endIssueNumber: null,
+    trimWidthMm: null, trimHeightMm: null, defaultColumns: null,
+  };
+  const { baselineGeometry: geometry } = era;
+  return {
+    eraId,
+    label: era.label,
+    startIssueNumber: era.startIssueNumber,
+    endIssueNumber: era.endIssueNumber,
+    trimWidthMm: geometry.trimWidthMm,
+    trimHeightMm: geometry.trimHeightMm,
+    defaultColumns: geometry.defaultColumns,
+  };
+}
+
 export function buildProjectPublicationProfile(params: {
   projectId: string;
   publicationId: string;
   publicationName: string;
-  state: PersistedProjectDesignDnaState;
+  state: PersistedProjectDesignDnaState | ProjectDesignDnaSummary;
   eraId?: string;
 }): PublicationProfile {
   const targetEraId = params.eraId?.trim() || params.state.activeEraId;
-  const store = ArchetypeLibraryStore.fromJSON(params.state.library);
-  const eraArchetypes = filterByDesignEraStrict(targetEraId, store.getAllArchetypes());
-  const eraRules = filterByDesignEraStrict(targetEraId, store.getAllRules());
+  const library = 'library' in params.state ? params.state.library : params.state;
+  const eraArchetypes = filterByDesignEraStrict(targetEraId, library.archetypes);
+  const eraRules = filterByDesignEraStrict(targetEraId, library.rules);
   const eraMeta = params.state.eras.find((e) => e.eraId === targetEraId);
-  const refHashes = [
-    ...new Set([
-      ...(params.state.referenceSets?.find((s) => s.eraId === targetEraId)?.hashes ?? []),
-      ...(eraMeta?.contributingIssueHashes ?? []),
-      ...eraArchetypes.map((a) => a.provenance.sourceSha256.toLowerCase()),
-    ]),
-  ].sort();
+  const observed = observedEraSources(library, targetEraId);
+  const refHashes = declaredEraSources(params.state, targetEraId) ?? observed;
+  if (!refHashes.length || observed.some(hash => !refHashes.includes(hash))) {
+    throw new Error('PROFILE_REFERENCE_CHANGED');
+  }
 
   return buildPublicationProfile({
     profileId: `pubprof-${params.projectId}-${targetEraId}`,
     version: params.state.stateVersion,
     publicationId: params.publicationId,
     publicationName: params.publicationName,
-    era: {
-      eraId: targetEraId,
-      label: eraMeta?.label ?? targetEraId,
-      startIssueNumber: eraMeta?.startIssueNumber ?? null,
-      endIssueNumber: eraMeta?.endIssueNumber ?? null,
-      trimWidthMm: eraMeta?.baselineGeometry.trimWidthMm ?? null,
-      trimHeightMm: eraMeta?.baselineGeometry.trimHeightMm ?? null,
-      defaultColumns: eraMeta?.baselineGeometry.defaultColumns ?? null,
-    },
+    era: publicationEraSummary(targetEraId, eraMeta),
     sourceDigests: refHashes.map((sha256) => ({ sha256, role: 'interior' as const })),
     layoutArchetypes: eraArchetypes,
     typographyRules: eraRules,
+    exceptions: params.state.overrideTraces.filter(t => t.targetDesignEraId === targetEraId).map(t => ({
+      exceptionId: t.auditSha256,
+      scope: 'archetype',
+      condition: 'recommendation-' + crypto.createHash('sha256').update(JSON.stringify(t.originalRecommendation)).digest('hex'),
+      action: t.overrideKind,
+      // Keep private reasoning in the local ledger. The trace digest binds
+      // this exception to the original reason without exporting prose.
+      rationale: 'Local editorial override recorded in the source ledger',
+      approvedByEditor: false,
+    })),
     updatedAt: params.state.lastExtractedAt ?? new Date().toISOString(),
   });
 }

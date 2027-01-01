@@ -13,8 +13,10 @@ import {
 } from '../../../packages/contracts/src/index.ts';
 import { CompositionRefusalError } from '../compiled-manuscript-composition.ts';
 import {
+  assertSucceededResultIds,
   verifyCompositionRecordArtifacts,
   type IssueCompositionArtifactStorePort,
+  type RunArtifactMetadataCache,
 } from './composition-artifacts.ts';
 import { sha256Hex } from './composition-validation.ts';
 
@@ -36,6 +38,7 @@ export interface CompositionRecoveryContext {
   readonly repository: IssueCompositionRepositoryPort;
   readonly artifacts: IssueCompositionArtifactStorePort;
   readonly jobs: IssueCompositionJobStorePort;
+  readonly runCache?: RunArtifactMetadataCache;
   readonly fault?: (point: string) => void | Promise<void>;
   readonly now?: () => Date;
 }
@@ -208,7 +211,9 @@ export async function markCompositionReconciliation(params: {
 }): Promise<void> {
   const { ctx, request, digest, job, currentRecord, derivative, qcArtifact } = params;
   const persisted = findCompositionRecord(ctx.repository, request.projectId, digest, job.jobId) ?? currentRecord;
-  const visible = await ctx.artifacts.list().catch(() => []);
+  const visible = derivative && qcArtifact
+    ? []
+    : await ctx.artifacts.list().catch(() => []);
   const findByKind = (kind: 'derivative' | 'report') => visible.find((item) => item.jobId === job.jobId && item.kind === kind);
   await saveReconciliationCandidate({
     ctx,
@@ -375,10 +380,18 @@ export async function completeCompositionRecord(params: {
   digest: string;
   record: CompleteCompositionRecord;
   job: NativeJobRecord;
+  artifactsVerified?: boolean;
 }): Promise<CompleteCompositionRecord> {
-  const { ctx, request, digest, record, job } = params;
+  const { ctx, request, digest, record, job, artifactsVerified } = params;
   if (job.state !== 'succeeded') throw new Error('COMPOSITION_JOB_NOT_SUCCEEDED');
-  await verifyCompositionRecordArtifacts(ctx.artifacts, record, job);
+  if (artifactsVerified) {
+    if (!record.derivativeArtifactId || !record.qcArtifactId) {
+      throw new Error('COMPOSITION_ARTIFACT_JOB_LINEAGE_MISMATCH');
+    }
+    assertSucceededResultIds(job.resultArtifactIds, record.derivativeArtifactId, record.qcArtifactId);
+  } else {
+    await verifyCompositionRecordArtifacts(ctx.artifacts, record, job, ctx.runCache);
+  }
   const completed = buildCompositionRecord({
     request,
     digest,
@@ -406,8 +419,9 @@ export async function completeCompositionRecord(params: {
 async function resolveSucceededArtifacts(
   artifacts: IssueCompositionArtifactStorePort,
   resultIds: readonly string[],
+  runCache?: RunArtifactMetadataCache,
 ): Promise<{ derivative: NativeArtifactMetadata; qc: NativeArtifactMetadata }> {
-  const available = await artifacts.list();
+  const available = runCache ? await runCache.list() : await artifacts.list();
   const derivative = available.find((item) => resultIds.includes(item.artifactId) && item.kind === 'derivative');
   const qc = available.find((item) => resultIds.includes(item.artifactId) && item.kind === 'report');
   if (!derivative || !qc) throw new Error('COMPOSITION_SUCCEEDED_JOB_ARTIFACTS_MISSING');
@@ -423,10 +437,9 @@ export async function recoverSucceededCompositionJob(params: {
 }): Promise<CompleteCompositionRecord> {
   const { ctx, request, digest, job, record } = params;
   if (record?.derivativeArtifactId && record.qcArtifactId) {
-    await verifyCompositionRecordArtifacts(ctx.artifacts, record, job);
     return completeCompositionRecord({ ctx, request, digest, record, job });
   }
-  const { derivative, qc } = await resolveSucceededArtifacts(ctx.artifacts, job.resultArtifactIds ?? []);
+  const { derivative, qc } = await resolveSucceededArtifacts(ctx.artifacts, job.resultArtifactIds ?? [], ctx.runCache);
   const [derivativeBytes, qcBytes] = await Promise.all([
     ctx.artifacts.read(derivative.artifactId),
     ctx.artifacts.read(qc.artifactId),
@@ -454,6 +467,5 @@ export async function recoverSucceededCompositionJob(params: {
     now: ctx.now,
   });
   ctx.repository.saveIssueComposition(pending);
-  await verifyCompositionRecordArtifacts(ctx.artifacts, pending, job);
   return completeCompositionRecord({ ctx, request, digest, record: pending, job });
 }

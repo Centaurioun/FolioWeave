@@ -4,7 +4,17 @@ import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { discoverUnitTestFiles, runDiscoveredTests, runTestProcess, sortUniquePaths } from '../scripts/run-unit-tests.ts';
+import {
+  discoverUnitTestFiles,
+  getProcessIsolationFlag,
+  parseConcurrency,
+  parseRunnerOptions,
+  parseShardSpec,
+  runDiscoveredTests,
+  runTestProcess,
+  selectShardFiles,
+  sortUniquePaths,
+} from '../scripts/run-unit-tests.ts';
 
 const repositoryRoot = process.cwd();
 const packageRegression = 'packages/design-dna/src/correctness-regression.test.ts';
@@ -170,5 +180,153 @@ test('child failure propagates and a non-Git directory fails explicitly', () => 
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(nonGit, { recursive: true, force: true });
+  }
+});
+
+test('union of shards 1..N equals exact unsharded discoverUnitTestFiles inventory with zero overlap', () => {
+  const discovered = discoverUnitTestFiles(repositoryRoot);
+  assert.ok(discovered.length > 0, 'expected non-empty discovered unit test inventory');
+
+  for (const total of [1, 2, 3, 4, 5]) {
+    const combined: string[] = [];
+    const seen = new Set<string>();
+    for (let index = 1; index <= total; index += 1) {
+      const shardFiles = selectShardFiles(discovered, { index, total });
+      for (const file of shardFiles) {
+        assert.equal(seen.has(file), false, `duplicate file "${file}" in shard ${index}/${total}`);
+        seen.add(file);
+        combined.push(file);
+      }
+    }
+    assert.equal(combined.length, discovered.length, `shard total ${total} count mismatch`);
+    assert.deepEqual(sortUniquePaths(combined), discovered, `shard total ${total} union mismatch`);
+  }
+});
+
+test('shard partitioning uses deterministic round-robin indexing and handles totals larger than file count', () => {
+  const files = ['tests/a.test.ts', 'tests/b.test.ts', 'tests/c.test.ts', 'tests/d.test.ts', 'tests/e.test.ts'];
+  assert.deepEqual(selectShardFiles(files, { index: 1, total: 3 }), ['tests/a.test.ts', 'tests/d.test.ts']);
+  assert.deepEqual(selectShardFiles(files, { index: 2, total: 3 }), ['tests/b.test.ts', 'tests/e.test.ts']);
+  assert.deepEqual(selectShardFiles(files, { index: 3, total: 3 }), ['tests/c.test.ts']);
+
+  const twoFiles = ['tests/a.test.ts', 'tests/b.test.ts'];
+  const union: string[] = [];
+  for (let index = 1; index <= 4; index += 1) {
+    union.push(...selectShardFiles(twoFiles, { index, total: 4 }));
+  }
+  assert.deepEqual(sortUniquePaths(union), twoFiles);
+  assert.deepEqual(selectShardFiles(twoFiles, { index: 3, total: 4 }), []);
+});
+
+test('invalid shard and concurrency parameters fail closed in parser and CLI', () => {
+  for (const invalidShard of ['', '0/4', '5/4', '1/0', '0/0', '-1/4', '1/-4', '1.5/4', '1/4/2', 'abc', '1/', '/4', ' 1/4 ']) {
+    assert.throws(() => parseShardSpec(invalidShard), /invalid shard/i, `expected failure for shard "${invalidShard}"`);
+  }
+  for (const invalidConcurrency of ['', '0', '-1', '1.5', 'abc', ' 2 ']) {
+    assert.throws(() => parseConcurrency(invalidConcurrency), /invalid concurrency/i, `expected failure for concurrency "${invalidConcurrency}"`);
+  }
+
+  assert.deepEqual(parseRunnerOptions([], {}), { shard: undefined, concurrency: 1 });
+  assert.deepEqual(parseRunnerOptions(['--', '--shard=2/4', '--concurrency=2'], {}), {
+    shard: { index: 2, total: 4 },
+    concurrency: 2,
+  });
+  assert.deepEqual(parseRunnerOptions(['--shard', '3/4', '--concurrency', '2'], {}), {
+    shard: { index: 3, total: 4 },
+    concurrency: 2,
+  });
+  assert.deepEqual(parseRunnerOptions([], { UNIT_TEST_SHARD: '1/3', UNIT_TEST_CONCURRENCY: '2' }), {
+    shard: { index: 1, total: 3 },
+    concurrency: 2,
+  });
+  assert.deepEqual(parseRunnerOptions(['--shard=2/3'], { UNIT_TEST_SHARD: '1/3' }), {
+    shard: { index: 2, total: 3 },
+    concurrency: 1,
+  });
+
+  assert.throws(() => parseRunnerOptions(['--unknown'], {}), /unknown unit test runner argument/i);
+  assert.throws(() => parseRunnerOptions(['--shard'], {}), /missing value for --shard/i);
+  assert.throws(() => parseRunnerOptions(['--concurrency'], {}), /missing value for --concurrency/i);
+  assert.throws(() => parseRunnerOptions(['--shard=1/4', '--shard=2/4'], {}), /duplicate --shard/i);
+  assert.throws(() => parseRunnerOptions(['--concurrency=1', '--concurrency=2'], {}), /duplicate --concurrency/i);
+  assert.throws(() => parseRunnerOptions(['--shard='], {}), /invalid shard/i);
+
+  const cliInvalid = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', 'scripts/run-unit-tests.ts', '--shard=5/4'],
+    { cwd: repositoryRoot, encoding: 'utf8' },
+  );
+  assert.notEqual(cliInvalid.status, 0);
+  assert.match(cliInvalid.stderr, /invalid shard index/i);
+
+  const cliZeroTotal = spawnSync(
+    process.execPath,
+    ['--import', 'tsx', 'scripts/run-unit-tests.ts', '--shard=1/0'],
+    { cwd: repositoryRoot, encoding: 'utf8' },
+  );
+  assert.notEqual(cliZeroTotal.status, 0);
+  assert.match(cliZeroTotal.stderr, /invalid shard total/i);
+});
+
+test('runDiscoveredTests preserves node --import tsx --test with process isolation and explicit concurrency', () => {
+  assert.equal(getProcessIsolationFlag('22.23.3'), '--experimental-test-isolation=process');
+  assert.equal(getProcessIsolationFlag('23.0.0'), '--test-isolation=process');
+
+  const root = createRepository([
+    'tests/alpha.test.ts',
+    'tests/beta.test.ts',
+    'tests/gamma.test.ts',
+  ]);
+  const emptyRepo = createRepository(['README.md']);
+  try {
+    let capturedArgs: string[] = [];
+    const status = runDiscoveredTests(
+      root,
+      (command, args) => {
+        assert.equal(command, process.execPath);
+        capturedArgs = args;
+        return 0;
+      },
+      { shard: { index: 1, total: 2 }, concurrency: 2 },
+    );
+    assert.equal(status, 0);
+    assert.deepEqual(capturedArgs, [
+      '--import',
+      'tsx',
+      getProcessIsolationFlag(),
+      '--test-concurrency=2',
+      '--test',
+      'tests/alpha.test.ts',
+      'tests/gamma.test.ts',
+    ]);
+
+    // Empty discovery must fail closed even when sharding is enabled
+    let launchedEmpty = false;
+    const emptyStatus = runDiscoveredTests(
+      emptyRepo,
+      () => {
+        launchedEmpty = true;
+        return 0;
+      },
+      { shard: { index: 1, total: 4 }, concurrency: 2 },
+    );
+    assert.equal(emptyStatus, 1);
+    assert.equal(launchedEmpty, false);
+
+    // Non-empty repo with shard index > discovered file count skips launch safely without empty --test invocation
+    let launchedOvershard = false;
+    const overshardStatus = runDiscoveredTests(
+      root,
+      () => {
+        launchedOvershard = true;
+        return 0;
+      },
+      { shard: { index: 4, total: 4 }, concurrency: 2 },
+    );
+    assert.equal(overshardStatus, 0);
+    assert.equal(launchedOvershard, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(emptyRepo, { recursive: true, force: true });
   }
 });

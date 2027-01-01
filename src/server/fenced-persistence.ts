@@ -1,8 +1,22 @@
 import { constants } from 'node:fs';
-import { chmod, lstat, open, rename, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import {
+  assertWriterFencePolicy,
+  assertWriterFenceToken,
+  type WriterFencePolicy,
+  type WriterFenceToken,
+} from './writer-authority.ts';
+
+function assertAtomicReplaceFence(options: { fencePolicy?: WriterFencePolicy; fenceToken?: WriterFenceToken }): void {
+  if (options.fencePolicy !== undefined) {
+    assertWriterFencePolicy(options.fencePolicy);
+  }
+  if (options.fenceToken !== undefined) {
+    assertWriterFenceToken(options.fenceToken);
+  }
+}
 
 export interface FencedAtomicReplaceFailure {
   readonly error: unknown;
@@ -16,6 +30,7 @@ export interface FencedAtomicReplaceOptions {
   content: Buffer | string;
   directoryPath?: string;
   fenceToken?: WriterFenceToken;
+  fencePolicy?: WriterFencePolicy;
   mode?: number;
   chmodTarget?: boolean;
   ignoreUnsupportedDirSync?: boolean;
@@ -30,11 +45,11 @@ export interface FencedAtomicReplaceOptions {
 
 /**
  * Atomically writes `tempPath` (0o600, O_EXCL | O_NOFOLLOW), fsyncs it, re-verifies
- * the active WriterFenceToken right before rename, renames onto `targetPath`, and
- * syncs the parent directory.
+ * the active WriterFenceToken/WriterFencePolicy right before rename, renames onto
+ * `targetPath`, and syncs the parent directory.
  */
 export async function fencedAtomicReplaceFile(options: FencedAtomicReplaceOptions): Promise<void> {
-  assertWriterFenceToken(options.fenceToken);
+  assertAtomicReplaceFence(options);
   const mode = options.mode ?? 0o600;
   const directoryPath = options.directoryPath ?? path.dirname(options.targetPath);
   const handle = await open(
@@ -56,7 +71,7 @@ export async function fencedAtomicReplaceFile(options: FencedAtomicReplaceOption
       handleClosed = true;
     }
     await options.onBeforeRename?.();
-    assertWriterFenceToken(options.fenceToken);
+    assertAtomicReplaceFence(options);
     await rename(options.tempPath, options.targetPath);
     renamed = true;
     await options.onAfterRename?.();
@@ -79,6 +94,62 @@ export async function fencedAtomicReplaceFile(options: FencedAtomicReplaceOption
     }
     throw error;
   }
+}
+
+export interface FencedLinkNewFileOptions {
+  targetPath: string;
+  tempPath: string;
+  content: Buffer | string;
+  fencePolicy: WriterFencePolicy;
+  directoryPath?: string;
+  mode?: number;
+  finalMode?: number;
+  ignoreEexist?: boolean;
+  ignoreUnsupportedDirSync?: boolean;
+  onBeforeLink?: () => void | Promise<void>;
+  onAfterLink?: () => void | Promise<void>;
+}
+
+/**
+ * Atomically writes `tempPath` (0o600, O_EXCL | O_NOFOLLOW), fsyncs it, re-verifies
+ * `fencePolicy` right before `link()`, links `tempPath` to `targetPath` without
+ * replacing an existing target, unlinks `tempPath`, and syncs the parent directory.
+ */
+export async function fencedLinkNewFile(options: FencedLinkNewFileOptions): Promise<void> {
+  assertWriterFencePolicy(options.fencePolicy);
+  const mode = options.mode ?? 0o600;
+  const directoryPath = options.directoryPath ?? path.dirname(options.targetPath);
+  const handle = await open(
+    options.tempPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+    mode,
+  );
+  let handleClosed = false;
+  try {
+    try {
+      await handle.writeFile(options.content);
+      if (options.finalMode !== undefined) {
+        await handle.chmod(options.finalMode);
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+      handleClosed = true;
+    }
+    await options.onBeforeLink?.();
+    assertWriterFencePolicy(options.fencePolicy);
+    await link(options.tempPath, options.targetPath).catch((error: NodeJS.ErrnoException) => {
+      if (options.ignoreEexist === true && error.code === 'EEXIST') return;
+      throw error;
+    });
+    await options.onAfterLink?.();
+  } finally {
+    if (!handleClosed) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlink(options.tempPath).catch(() => undefined);
+  }
+  await syncDirectory(directoryPath, options.ignoreUnsupportedDirSync === true);
 }
 
 export interface FencedAppendJournalOptions {

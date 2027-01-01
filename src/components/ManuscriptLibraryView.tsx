@@ -19,6 +19,8 @@ import {
 interface ManuscriptLibraryViewProps {
   projectId?: string | null;
   onImportFolder?: ImportFolder;
+  focusFolder?: boolean;
+  onReviewImport?: () => void;
   articles: StructuredArticle[];
   selectedArticleId: string | null;
   onSelectArticle: (articleId: string) => void;
@@ -29,11 +31,14 @@ interface ManuscriptLibraryViewProps {
   aiAvailable: boolean;
   aiNotice: string;
   isBusy: boolean;
+  onReviewArchetypes?: () => void;
 }
 
 export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   projectId,
   onImportFolder,
+  focusFolder,
+  onReviewImport,
   articles,
   selectedArticleId,
   onSelectArticle,
@@ -44,6 +49,7 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
   aiAvailable,
   aiNotice,
   isBusy,
+  onReviewArchetypes,
 }) => {
   const [blockSearch, setBlockSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('all');
@@ -77,13 +83,13 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 pb-6 border-b border-[#E7E2D8]">
         <div>
           <p className="text-xs uppercase tracking-widest text-[#625C56] mb-1">
-            04. İçerik Kütüphanesi ve DOCX Kaynak Blok Denetimi
+            04. İçerik Kütüphanesi
           </p>
           <h1 className="text-2xl lg:text-3xl font-serif-editorial font-semibold text-[#1C1917] text-balance">
-            Makale Yazmaları ve Kayıp Muhasebesi (Loss Accounting)
+            Yazılar ve kaynak dosyalar
           </h1>
           <p className="text-sm text-[#57534E] mt-1 max-w-2xl">
-            Word (<code className="font-mono text-xs">.docx</code>) belgelerinden paragraf sırası ve kaynak blok kimlikleri (<code className="font-mono text-xs">block-1</code>, <code className="font-mono text-xs">block-2</code>) korunarak ayrıştırılan gerçek içerik. Kaynak metin asla sessizce yeniden yazılmaz.
+            Klasörü veya tek bir Word belgesini seçin. Dizgiden önce eksik içerik ve biçim uyarılarını inceleyin.
           </p>
         </div>
 
@@ -107,7 +113,8 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
       </div>
 
       {projectId && onImportFolder && (
-        <IssueFolderImport key={projectId} projectId={projectId} onImport={onImportFolder} disabled={isBusy} />
+        <IssueFolderImport key={projectId} projectId={projectId} onImport={onImportFolder} disabled={isBusy}
+          focusFolder={focusFolder} onReviewImport={onReviewImport} />
       )}
 
       {projectId && currentArticle && (
@@ -214,15 +221,18 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
                 <div className="flex flex-col items-end gap-1.5 shrink-0">
                   <button
                     type="button"
-                    disabled={isBusy}
+                    disabled={isBusy || !aiAvailable}
+                    aria-describedby="manuscript-ai-status-note"
                     onClick={() => void onRequestAISuggestion(currentArticle.articleId)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] rounded-md transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#1C1917] bg-[#EBE6DF] hover:bg-[#DFD9CE] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#EBE6DF] rounded-md transition-colors whitespace-nowrap shrink-0"
                   >
                     <Sparkles className="w-3.5 h-3.5 text-[#9A3412]" />
                     <span>Gemini ile Arketip Öner (İsteğe Bağlı)</span>
                   </button>
-                  <span className="text-[11px] text-[#625C56] max-w-xs text-right">
-                    {aiAvailable ? 'Sunucu anahtarı hazır' : 'GEMINI_API_KEY gerekli — deterministik mod aktif'}
+                  <span id="manuscript-ai-status-note" className="text-[11px] text-[#625C56] max-w-xs text-right">
+                    {aiAvailable
+                      ? 'Sunucu anahtarı hazır'
+                      : 'Deterministik mod aktif (GEMINI_API_KEY yok). Yerel arketip sıralamaları için Tasarım DNA’sı ve Sayı Planlayıcı görünümlerini kullanın.'}
                   </span>
                 </div>
               </div>
@@ -236,17 +246,51 @@ export const ManuscriptLibraryView: React.FC<ManuscriptLibraryViewProps> = ({
 
               {/* AI Proposal Box if requested */}
               {currentProposal && (
-                <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
-                  <div className="flex items-center justify-between font-mono tabular-nums text-[#1C1917]">
-                    <strong>GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)</strong>
-                    <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
+                currentProposal.matchStatus === 'no-match' || currentProposal.recommendedArchetypeIds.length === 0 ? (
+                  <div
+                    role="status"
+                    className="p-4 bg-[#F7F5F0] border border-[#C8C0B2] rounded-md space-y-2.5 text-xs text-[#292524]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono tabular-nums text-[#1C1917]">
+                      <strong>GEMINI EŞLEŞME BULAMADI (Belirsiz — Manuel İnceleme Gerekli)</strong>
+                      <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
+                    </div>
+                    <p className="text-[#292524]">{currentProposal.rationale}</p>
+                    <div className="font-mono text-[#57534E]">
+                      İlk şablon otomatik atanmadı · Tahmini Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketip:{' '}
+                      <strong>Eşleşme yok</strong>
+                    </div>
+                    {currentProposal.unknowns.length > 0 && (
+                      <ul className="list-disc list-inside text-[#57534E] space-y-0.5">
+                        {currentProposal.unknowns.map((item, idx) => (
+                          <li key={idx}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onReviewArchetypes?.()}
+                        disabled={!onReviewArchetypes}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-white border border-[#C8C0B2] hover:bg-[#EBE6DF] disabled:opacity-60 disabled:cursor-not-allowed rounded transition-colors"
+                      >
+                        Sayı Planlayıcıda Manuel İncele
+                      </button>
+                    </div>
                   </div>
-                  <p className="text-[#292524]">{currentProposal.rationale}</p>
-                  <div className="font-mono text-[#57534E]">
-                    Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
-                    <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
+                ) : (
+                  <div className="p-4 bg-[#F3EFE6] border border-[#D6CEBE] rounded-md space-y-2 text-xs">
+                    <div className="flex items-center justify-between font-mono tabular-nums text-[#1C1917]">
+                      <strong>GEMINI YAPISAL ÖNERİSİ (Onay Bekliyor)</strong>
+                      <span>Güven: {(currentProposal.confidence * 100).toFixed(0)}%</span>
+                    </div>
+                    <p className="text-[#292524]">{currentProposal.rationale}</p>
+                    <div className="font-mono text-[#57534E]">
+                      Önerilen Tür: <strong>{currentProposal.suggestedEditorialType}</strong> · Aday Arketipler:{' '}
+                      <strong>{currentProposal.recommendedArchetypeIds.join(', ')}</strong>
+                    </div>
                   </div>
-                </div>
+                )
               )}
 
               {/* Loss Accounting Strip */}

@@ -1,37 +1,19 @@
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { z } from 'zod';
 import { ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
 import { fingerprint, loadProposal, lookupRequestKey } from '../../agent-proposal-store.ts';
+import { fencedAtomicReplaceFile, fencedLinkNewFile } from '../../fenced-persistence.ts';
+import type { WriterFencePolicy } from '../../writer-authority.ts';
 import { IssueError } from '../issue.ts';
 
 export const RECIPE_MAX_BYTES = 128 * 1024;
-export const PROPOSAL_RUN_STEPS = ['create_issue', 'bind_stories', 'plan_images', 'compose_idml'] as const;
-export const NATIVE_RUN_STEPS = [
-  'native_compose',
-  'native_reflow',
-  'native_image_qc',
-  'native_toc_convergence',
-  'native_proof_render',
-  'three_way_revision',
-] as const;
-export const RUN_STEPS = [...PROPOSAL_RUN_STEPS, ...NATIVE_RUN_STEPS] as const;
-
-export type ProposalRunStep = (typeof PROPOSAL_RUN_STEPS)[number];
-export type NativeRunStep = (typeof NATIVE_RUN_STEPS)[number];
-export type RunStep = (typeof RUN_STEPS)[number];
+export * from './run-steps.ts';
+import type { ProposalRunStep } from './run-steps.ts';
 export type PastStepReceipt = Awaited<ReturnType<typeof lookupRequestKey>>['receipt'];
-
-export function isProposalRunStep(step: string): step is ProposalRunStep {
-  return (PROPOSAL_RUN_STEPS as readonly string[]).includes(step);
-}
-
-export function isNativeRunStep(step: string): step is NativeRunStep {
-  return (NATIVE_RUN_STEPS as readonly string[]).includes(step);
-}
 
 export interface RunSelectionData {
   projectId: string;
@@ -104,59 +86,40 @@ export async function readSavedRecipeFile<TRecipe extends { source: { projectId:
   return saved.recipe;
 }
 
-export async function writeRecipeAtomically(folder: string, targetPath: string, bytes: Buffer): Promise<void> {
+export async function writeRecipeAtomically(
+  folder: string,
+  targetPath: string,
+  bytes: Buffer,
+  fencePolicy: WriterFencePolicy,
+): Promise<void> {
   if (bytes.length > RECIPE_MAX_BYTES) throw new IssueError('RECIPE_TOO_LARGE');
-  const tmp = path.join(folder, '.' + randomUUID());
-  const fd = await open(tmp, 'wx', 0o600);
-  try {
-    try {
-      await fd.writeFile(bytes);
-      await fd.sync();
-    } finally {
-      await fd.close();
-    }
-    await link(tmp, targetPath).catch((e) => {
-      if (e.code !== 'EEXIST') throw e;
-    });
-  } finally {
-    await unlink(tmp);
-  }
-  const dir = await open(folder, 'r');
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
+  await fencedLinkNewFile({
+    targetPath,
+    tempPath: path.join(folder, '.' + randomUUID()),
+    content: bytes,
+    directoryPath: folder,
+    fencePolicy,
+    mode: 0o600,
+    ignoreEexist: true,
+  });
 }
 
 export async function replaceFileAtomically(
   folder: string,
   targetPath: string,
   bytes: Buffer,
+  fencePolicy: WriterFencePolicy,
   maxBytes = RECIPE_MAX_BYTES * 4,
 ): Promise<void> {
   if (bytes.length > maxBytes) throw new IssueError('RECIPE_TOO_LARGE');
-  const { rename } = await import('node:fs/promises');
-  const tmp = path.join(folder, '.' + randomUUID());
-  const fd = await open(tmp, 'wx', 0o600);
-  try {
-    try {
-      await fd.writeFile(bytes);
-      await fd.sync();
-    } finally {
-      await fd.close();
-    }
-    await rename(tmp, targetPath);
-  } catch (error) {
-    await unlink(tmp).catch(() => undefined);
-    throw error;
-  }
-  const dir = await open(folder, 'r');
-  try {
-    await dir.sync();
-  } finally {
-    await dir.close();
-  }
+  await fencedAtomicReplaceFile({
+    targetPath,
+    tempPath: path.join(folder, '.' + randomUUID()),
+    content: bytes,
+    directoryPath: folder,
+    fencePolicy,
+    mode: 0o600,
+  });
 }
 
 export function computeStepKey(runRef: string, stage: string): string {

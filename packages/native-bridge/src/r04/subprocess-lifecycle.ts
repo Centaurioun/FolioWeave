@@ -3,6 +3,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { buildScrubbedChildEnv } from '../child-env.ts';
 import type { DurableHostLockHandle } from '../durable-host-lock.ts';
+import { escapeExtendScriptString } from '../extendscript-serialization.ts';
 import {
   RunnerSandboxError,
   type AppleEventDispatchInput,
@@ -59,10 +60,6 @@ interface OutputCaptureState {
   outputLimitError: RunnerSandboxError | undefined;
 }
 
-function escapeExtendScriptString(value: string): string {
-  return JSON.stringify(value);
-}
-
 export function buildOsascriptArgs(appName: string, bootstrapPath: string, timeoutMs: number): string[] {
   const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
   const appleScriptLines = [
@@ -92,6 +89,8 @@ export async function stageRunnerIpcArtifacts(
     `var __FW_PARAMS_PATH = ${escapeExtendScriptString(paramsPath)};`,
     `var __FW_RESULT_PATH = ${escapeExtendScriptString(resultPath)};`,
     `var __FW_HEARTBEAT_PATH = ${escapeExtendScriptString(heartbeatPath)};`,
+    `var __FW_IMAGES_PATH = ${preflight.verifiedImageJsx ? escapeExtendScriptString(preflight.verifiedImageJsx.canonicalPath) : 'null'};`,
+    `var __FW_TOC_PATH = ${preflight.verifiedTocJsx ? escapeExtendScriptString(preflight.verifiedTocJsx.canonicalPath) : 'null'};`,
     ...(preflight.verifiedR14Jsx
       ? [`var __FW_R14_PATH = ${escapeExtendScriptString(preflight.verifiedR14Jsx.canonicalPath)};`]
       : []),

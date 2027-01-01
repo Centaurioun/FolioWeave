@@ -1,6 +1,6 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { lstat, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { lstat, readdir, realpath, rm } from 'node:fs/promises';
+import { extname, join, relative, sep } from 'node:path';
 import JSZip from 'jszip';
 import { z } from 'zod';
 import {
@@ -9,10 +9,15 @@ import {
 } from '../../packages/contracts/src/index.ts';
 import type { NativePublishingEngineReceipt } from '../../packages/native-bridge/src/native-publishing-engine.ts';
 import { LinkRoots } from '../../packages/native-bridge/src/r12/native-verification-contracts.ts';
-import { readBounded, sha256Hex, verifyArtifactDigestAndSize } from './production/delivery-files.ts';
+import { fencedLinkNewFile } from './fenced-persistence.ts';
+import {
+  includePackageAsset, isValidLinkMtimeMs, readBounded, sha256Hex, verifyArtifactDigestAndSize, type DesiredLinkAsset,
+} from './production/delivery-files.ts';
+import { NativeDraftManifestSchema } from './production/native-draft-delivery.ts';
 import { type VerifiedFontLicense } from './production/delivery-inventory.ts';
-import { diagnoseLink } from './production/link-evidence.ts';
+import { parseUniqueJsonObject } from './strict-json-object.ts';
 import { readDeliveryArchive, restoreDelivery, type PackageEntry } from './production/restore-delivery.ts';
+import { assertWriterFencePolicy, type WriterFencePolicy } from './writer-authority.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const artifact = z.object({ sha256: hash, sizeBytes: z.number().int().positive() });
@@ -27,7 +32,7 @@ const TemplateAssetSchema = z.object({
   mtimeMs: z.number().int().positive(),
   ext: SupportedNonFontLinkExtensionSchema,
   assetRole: z.enum(['template-graphic', 'ad-placement', 'cover-asset', 'inline-media', 'linked-asset']).default('template-graphic'),
-}).strict();
+}).strict().refine(asset => extname(asset.name).slice(1).toLowerCase() === asset.ext, 'LINK_SCOPE_CHANGED');
 
 const VerifiedFontSchema = z.object({
   name: z.string().regex(SAFE_FONT_ENTRY_NAME),
@@ -93,23 +98,11 @@ interface ContinuityWithAssets {
   verifiedFonts?: z.infer<typeof VerifiedFontSchema>[];
 }
 
-interface DesiredLinkAsset {
-  name: string;
-  sha256: string;
-  size?: number;
-  mtimeMs?: number;
-}
-
 function computeReceiptMac(params: { key: string; body: string }): Buffer {
   return createHmac('sha256', params.key)
     .update('folioweave-native-delivery-v1\0')
     .update(params.body)
     .digest();
-}
-
-function isValidLinkMtimeMs(mtimeMs: number | undefined): mtimeMs is number {
-  if (mtimeMs === undefined || !Number.isSafeInteger(mtimeMs)) return false;
-  return mtimeMs >= Date.UTC(1980, 0) && mtimeMs < Date.UTC(2108, 0);
 }
 
 async function resolveConfiguredDataDirRunPath(runId: string): Promise<string | undefined> {
@@ -200,7 +193,13 @@ function assertExpectedNativePaths(params: { result: NativePublishingEngineRecei
   }
 }
 
-export async function recordNativeDelivery(root: string, key: string, result: NativePublishingEngineReceipt) {
+export async function recordNativeDelivery(
+  root: string,
+  key: string,
+  result: NativePublishingEngineReceipt,
+  fencePolicy: WriterFencePolicy,
+) {
+  assertWriterFencePolicy(fencePolicy);
   const q = result.composedIdmlQualification;
   if (!hasAcceptedQualification(q) || !hasVerifiedDerivativeAndPlacement(result)) {
     throw new Error('NATIVE_DELIVERY_EVIDENCE_REQUIRED');
@@ -227,10 +226,17 @@ export async function recordNativeDelivery(root: string, key: string, result: Na
     indd: result.derivativeIndd,
     pdf: result.pdfProof,
   }));
-  await writeFile(join(dir, 'editor-delivery-v1.json'), JSON.stringify({
-    body,
-    mac: computeReceiptMac({ key, body }).toString('hex'),
-  }), { flag: 'wx', mode: 0o600 });
+  await fencedLinkNewFile({
+    targetPath: join(dir, 'editor-delivery-v1.json'),
+    tempPath: join(dir, `.editor-delivery-${randomUUID()}.tmp`),
+    content: JSON.stringify({
+      body,
+      mac: computeReceiptMac({ key, body }).toString('hex'),
+    }),
+    directoryPath: dir,
+    fencePolicy,
+    mode: 0o600,
+  });
 }
 
 async function readVerifiedDeliveryReceipt(scope: {
@@ -277,38 +283,61 @@ async function assertCanonicalDirectoryIfNonEmpty(dirPath: string, hasItems: boo
   if ((await realpath(dirPath)) !== dirPath) throw new Error(errorCode);
 }
 
+async function assertLinkDirectory(dir: string, entries: readonly { name: string }[]) {
+  const folder = join(dir, 'Links');
+  const info = await lstat(folder).catch(error => {
+    if (error.code === 'ENOENT' && entries.length === 0) return undefined;
+    throw error;
+  });
+  if (!info) return;
+  if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) || await realpath(folder) !== folder) {
+    throw new Error('UNSAFE_IMAGE_DIRECTORY');
+  }
+  const expected = new Set(entries.map(entry => entry.name));
+  const files = await readdir(folder);
+  if (files.length !== expected.size || files.some(name => !expected.has('Links/' + name))) {
+    throw new Error('LINK_SCOPE_CHANGED');
+  }
+}
+
+function verifyReceiptLinkCounts(receipt: DeliveryReceipt) {
+  const roots = receipt.reopenedLinkRoots;
+  if (!roots) return;
+  if (roots.outside || roots.unresolved) throw new Error('LINK_SCOPE_CHANGED');
+  if (roots.inside !== receipt.images.length + receipt.templateAssets.length) throw new Error('LINK_SCOPE_CHANGED');
+}
+
 function mergeSharedLinkAsset(
   desired: Map<string, DesiredLinkAsset>,
   entry: DesiredLinkAsset,
 ): void {
+  if (!isValidLinkMtimeMs(entry.mtimeMs)) throw new Error('INVALID_LINK_DATE');
   const existing = desired.get(entry.name);
   if (!existing) {
     desired.set(entry.name, entry);
     return;
   }
   if (existing.sha256 !== entry.sha256) throw new Error('CONFLICTING_SHARED_ASSET');
-  if (existing.size !== undefined && entry.size !== undefined && existing.size !== entry.size) {
-    throw new Error('CONFLICTING_SHARED_ASSET');
-  }
-  if (existing.mtimeMs !== undefined && entry.mtimeMs !== undefined && existing.mtimeMs !== entry.mtimeMs) {
-    throw new Error('LINK_DATE_CHANGED');
-  }
-  if (existing.mtimeMs === undefined && entry.mtimeMs !== undefined) {
-    desired.set(entry.name, { ...existing, mtimeMs: entry.mtimeMs });
-  }
+  if (existing.mtimeMs !== entry.mtimeMs) throw new Error('LINK_DATE_CHANGED');
+  if (entry.size === undefined) return;
+  if (existing.size !== undefined && existing.size !== entry.size) throw new Error('CONFLICTING_SHARED_ASSET');
+  desired.set(entry.name, entry);
 }
 
-function collectDesiredLinkEntries(receipt: DeliveryReceipt): DesiredLinkAsset[] {
+function collectDesiredLinkEntries(
+  receipt: DeliveryReceipt, archived?: ReadonlyMap<string, { mtimeMs: number }>,
+): DesiredLinkAsset[] {
+  verifyReceiptLinkCounts(receipt);
   const desired = new Map<string, DesiredLinkAsset>();
   for (const image of receipt.images) {
+    const name = `Links/fw-${image.sha256}.${image.ext}`;
     mergeSharedLinkAsset(desired, {
-      name: `Links/fw-${image.sha256}.${image.ext}`,
-      sha256: image.sha256,
-      mtimeMs: image.mtimeMs,
+      name, sha256: image.sha256,
+      // Legacy archived images may have their timestamp only in linkInventory.
+      mtimeMs: image.mtimeMs ?? archived?.get(name)?.mtimeMs,
     });
   }
   for (const asset of receipt.templateAssets) {
-    if (!isValidLinkMtimeMs(asset.mtimeMs)) throw new Error('INVALID_LINK_DATE');
     mergeSharedLinkAsset(desired, {
       name: asset.name,
       sha256: asset.sha256,
@@ -317,56 +346,6 @@ function collectDesiredLinkEntries(receipt: DeliveryReceipt): DesiredLinkAsset[]
     });
   }
   return [...desired.values()];
-}
-
-async function readAndCheckPackageEntryBytes(params: {
-  dir: string;
-  entry: DesiredLinkAsset;
-  maxBytes: number;
-}): Promise<{ bytes: Buffer; mtimeMs: number | undefined }> {
-  const { dir, entry, maxBytes } = params;
-  let mtimeMs: number | undefined;
-  const isLink = entry.name.startsWith('Links/');
-  const bytes = await readBounded({
-    captureTime: (ms) => { if (isLink) mtimeMs = ms; },
-    path: join(dir, entry.name),
-    limit: Math.min(maxBytes, entry.size ?? 128 * 1024 * 1024),
-  });
-  verifyArtifactDigestAndSize({ bytes, sha256: entry.sha256, size: entry.size });
-  if (isLink && !isValidLinkMtimeMs(mtimeMs)) throw new Error('INVALID_LINK_DATE');
-  if (entry.mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) throw new Error('LINK_DATE_CHANGED');
-  return { bytes, mtimeMs };
-}
-
-async function includePackageAsset(params: {
-  dir: string;
-  entry: DesiredLinkAsset;
-  zip: JSZip;
-  expected: PackageEntry[];
-  included: Map<string, number | undefined>;
-  remaining: { bytes: number };
-  defaultDate: Date;
-}): Promise<void> {
-  const { dir, entry, zip, expected, included, remaining, defaultDate } = params;
-  if (included.has(entry.name)) {
-    if (entry.mtimeMs !== undefined && entry.mtimeMs !== included.get(entry.name)) {
-      throw new Error('LINK_DATE_CHANGED');
-    }
-    return;
-  }
-  const { bytes, mtimeMs } = await readAndCheckPackageEntryBytes({
-    dir,
-    entry,
-    maxBytes: remaining.bytes,
-  });
-  remaining.bytes -= bytes.length;
-  included.set(entry.name, mtimeMs);
-  expected.push({ name: entry.name, mtimeMs, sizeBytes: bytes.length, sha256: entry.sha256 });
-  zip.file(entry.name, bytes, {
-    date: mtimeMs === undefined ? defaultDate : new Date(mtimeMs),
-    createFolders: false,
-    compression: 'STORE',
-  });
 }
 
 function buildPackageManifestBuffer(receipt: DeliveryReceipt, expected: readonly PackageEntry[]): Buffer {
@@ -400,7 +379,7 @@ async function buildNativeDeliveryPackage(params: {
   const remaining = { bytes: 384 * 1024 * 1024 };
 
   const linkEntries = collectDesiredLinkEntries(receipt);
-  await assertCanonicalDirectoryIfNonEmpty(join(dir, 'Links'), linkEntries.length > 0, 'UNSAFE_IMAGE_DIRECTORY');
+  await assertLinkDirectory(dir, linkEntries);
   await assertCanonicalDirectoryIfNonEmpty(join(dir, 'Document fonts'), receipt.verifiedFonts.length > 0, 'UNSAFE_FONT_DIRECTORY');
 
   await includePackageAsset({
@@ -434,9 +413,11 @@ async function buildNativeDeliveryPackage(params: {
     verifiedFontLicenses,
   });
   await rm(root, { recursive: true, force: true });
+  await assertLinkDirectory(dir, linkEntries);
   return {
     receipt,
     verifiedEntries,
+    manifestSha256: sha256Hex(manifest),
     file: { bytes, name: `issue-${runId}.zip`, sha256: sha256Hex(bytes) },
   };
 }
@@ -481,7 +462,7 @@ const RestoredManifestSchema = delivery.extend({
   fontInventory: z.array(artifact.extend({
     name: z.string().regex(SAFE_FONT_ENTRY_NAME),
   })).max(256).default([]),
-});
+}).strict();
 
 function assertRestoredLinkDimensions(
   link: z.infer<typeof RestoredManifestSchema>['linkInventory'][number],
@@ -495,39 +476,19 @@ function assertRestoredLinkDimensions(
   if (mtimeMs !== undefined && mtimeMs !== link.mtimeMs) throw new Error('LINK_SCOPE_CHANGED');
 }
 
-function assertRestoredLinkEntryMatches(params: {
-  inventory: ReadonlyMap<string, z.infer<typeof RestoredManifestSchema>['linkInventory'][number]>;
-  name: string;
-  sha256: string;
-  sizeBytes?: number;
-  mtimeMs?: number;
-}): void {
-  const link = params.inventory.get(params.name);
-  if (!link) throw new Error('MISSING_APPROVED_LINK');
-  assertRestoredLinkDimensions(link, params.sha256, params.sizeBytes, params.mtimeMs);
-}
-
 function verifyLinkInventoryMatchesManifest(data: z.infer<typeof RestoredManifestSchema>): void {
+  if ((data.coverage === 'full-non-font-assets') !== (data.templateAssets.length > 0)) {
+    throw new Error('LINK_SCOPE_CHANGED');
+  }
   const inventory = new Map(data.linkInventory.map((link) => [link.name, link]));
   if (inventory.size !== data.linkInventory.length) throw new Error('LINK_SCOPE_CHANGED');
-  const referenced = new Set<string>();
-  for (const image of data.images) {
-    const name = `Links/fw-${image.sha256}.${image.ext}`;
-    assertRestoredLinkEntryMatches({ inventory, name, sha256: image.sha256, mtimeMs: image.mtimeMs });
-    referenced.add(name);
+  const referenced = collectDesiredLinkEntries(data, inventory);
+  for (const entry of referenced) {
+    const link = inventory.get(entry.name);
+    if (!link) throw new Error('MISSING_APPROVED_LINK');
+    assertRestoredLinkDimensions(link, entry.sha256, entry.size, entry.mtimeMs);
   }
-  for (const asset of data.templateAssets) {
-    if (!isValidLinkMtimeMs(asset.mtimeMs)) throw new Error('INVALID_LINK_DATE');
-    assertRestoredLinkEntryMatches({
-      inventory,
-      name: asset.name,
-      sha256: asset.sha256,
-      sizeBytes: asset.sizeBytes,
-      mtimeMs: asset.mtimeMs,
-    });
-    referenced.add(asset.name);
-  }
-  if (referenced.size !== inventory.size) throw new Error('LINK_SCOPE_CHANGED');
+  if (referenced.length !== inventory.size) throw new Error('LINK_SCOPE_CHANGED');
 }
 
 function assertFontInventoryEntryMatches(
@@ -558,34 +519,52 @@ function verifyFontInventoryMatchesManifest(
   return licenses;
 }
 
-async function readAndVerifyPackageManifest(archivePath: string, expectedSha256: string) {
+async function readAndVerifyPackageManifest(archivePath: string, expectedSha256: string, expectedManifestSha256?: string) {
   if (!hash.safeParse(expectedSha256).success) throw new Error('INVALID_PACKAGE_DIGEST');
   const bytes = await readBounded({ path: archivePath, limit: 386 * 1024 * 1024 });
   if (sha256Hex(bytes) !== expectedSha256) throw new Error('DELIVERY_BYTES_CHANGED');
   const manifest = (await readDeliveryArchive(bytes, 5000)).entries.get('manifest.json')?.buffer;
   if (!manifest || manifest.length > 4 * 1024 * 1024) throw new Error('INVALID_DELIVERY_MANIFEST');
-  const data = RestoredManifestSchema.parse(JSON.parse(manifest.toString('utf8')));
-  verifyLinkInventoryMatchesManifest(data);
-  const verifiedFontLicenses = verifyFontInventoryMatchesManifest(data);
-  return { bytes, manifest, data, verifiedFontLicenses };
+  if (expectedManifestSha256 !== undefined && sha256Hex(manifest) !== expectedManifestSha256) {
+    throw new Error('DELIVERY_MANIFEST_CHANGED');
+  }
+  return { bytes, manifest, ...validatedManifestInventory(manifest) };
 }
 
-// Local editor only. The package hash is supplied separately by get_delivery_package.
+function validatedManifestInventory(manifest: Buffer) {
+  const raw = parseUniqueJsonObject(manifest, { maxBytes: 4 * 1024 * 1024, maxNodes: 250_000 });
+  if (raw.packageScope === 'native-stage-draft') {
+    const data = NativeDraftManifestSchema.parse(raw);
+    return { data, entries: [data.indd, data.pdf, ...data.linkInventory], verifiedFontLicenses: undefined };
+  }
+  const data = RestoredManifestSchema.parse(raw);
+  verifyLinkInventoryMatchesManifest(data);
+  const verifiedFontLicenses = verifyFontInventoryMatchesManifest(data);
+  const entries = [
+    { name: `derivative-${data.runId}.indd`, ...data.indd },
+    { name: `proof-${data.runId}.pdf`, ...data.pdf },
+    ...data.linkInventory,
+    ...data.fontInventory,
+  ];
+  return { data, entries, verifiedFontLicenses };
+}
+
+// Local editor only. The expected digest must come separately from the producer.
 export async function restoreDownloadedDelivery(
   archivePath: string,
   expectedSha256: string,
-  options: { destinationParent?: string } = {},
+  options: { destinationParent?: string; expectedManifestSha256?: string } = {},
 ) {
-  const { bytes, manifest, data, verifiedFontLicenses } = await readAndVerifyPackageManifest(archivePath, expectedSha256);
+  const { bytes, manifest, data, entries, verifiedFontLicenses } = await readAndVerifyPackageManifest(
+    archivePath, expectedSha256, options.expectedManifestSha256,
+  );
+  const manifestSha256 = sha256Hex(manifest);
 
   const restored = await restoreDelivery(
     bytes,
     [
-      { name: 'manifest.json', sha256: sha256Hex(manifest), sizeBytes: manifest.length },
-      { name: `derivative-${data.runId}.indd`, ...data.indd },
-      { name: `proof-${data.runId}.pdf`, ...data.pdf },
-      ...data.linkInventory,
-      ...data.fontInventory,
+      { name: 'manifest.json', sha256: manifestSha256, sizeBytes: manifest.length },
+      ...entries,
     ],
     {
       destinationParent: options.destinationParent,
@@ -595,7 +574,12 @@ export async function restoreDownloadedDelivery(
   );
   return {
     ...restored,
-    sha256: expectedSha256,
+    ...(data.packageScope === 'native-stage-draft' ? {
+      packageScope: data.packageScope, publicationApproved: false as const, requiresEditorialApproval: true as const,
+    } : {}),
+    sha256: expectedSha256, manifestSha256,
+    placementInventoryVerified: 'placementNames' in data,
+    placementCount: 'placementNames' in data ? data.placementNames.length : null,
     validationStatus: 'inventory-verified' as const,
     coverage: data.coverage,
     fontsIncluded: data.fontsIncluded,
@@ -611,10 +595,7 @@ async function verifyExtractedRootLinks(
   linkInventory: ReadonlyArray<{ name: string; sha256: string; sizeBytes: number; mtimeMs: number }>,
 ): Promise<string[]> {
   const linkDir = join(root, 'Links');
-  const filesOnDisk = (await readdir(linkDir)).sort();
-  if (filesOnDisk.length !== linkInventory.length) {
-    throw new Error('DUAL_ROOT_LINK_COUNT_MISMATCH');
-  }
+  await assertLinkDirectory(root, linkInventory);
   const extensions = new Set<string>();
   for (const item of linkInventory) {
     const fileName = item.name.slice('Links/'.length);
@@ -624,41 +605,22 @@ async function verifyExtractedRootLinks(
       limit: item.sizeBytes,
       captureTime: (ms) => { actualMtime = ms; },
     });
-    const actualSha = sha256Hex(bytes);
-    const findings = diagnoseLink(
-      { sha256: item.sha256, mtimeMs: item.mtimeMs },
-      [{ name: item.name, sha256: actualSha, mtimeMs: actualMtime }],
-      { status: 'NORMAL', inside: true, name: item.name },
-    );
-    if (findings.length > 0) {
-      throw new Error(`DUAL_ROOT_LINK_VERIFICATION_FAILED:${findings.join(',')}`);
-    }
+    verifyArtifactDigestAndSize({ bytes, size: item.sizeBytes, sha256: item.sha256 });
+    if (actualMtime !== item.mtimeMs) throw new Error('DUAL_ROOT_LINK_VERIFICATION_FAILED');
     extensions.add(extname(fileName).slice(1).toLowerCase());
   }
   return [...extensions].sort();
 }
 
-export async function verifyDualRootOfflinePackage(params: {
-  packagePath: string;
-  expectedSha256: string;
-  rootParentA: string;
-  rootParentB: string;
-}) {
-  const extractedA = await restoreDownloadedDelivery(params.packagePath, params.expectedSha256, {
-    destinationParent: params.rootParentA,
-  });
-  const extractedB = await restoreDownloadedDelivery(params.packagePath, params.expectedSha256, {
-    destinationParent: params.rootParentB,
-  });
-  if (extractedA.root === extractedB.root) {
-    throw new Error('DUAL_ROOT_SEPARATION_REQUIRED');
-  }
+type ExtractedDelivery = Awaited<ReturnType<typeof restoreDownloadedDelivery>>;
+
+async function compareExtractedRoots(extractedA: ExtractedDelivery, extractedB: ExtractedDelivery) {
   const manifestRawA = await readBounded({ path: join(extractedA.root, 'manifest.json'), limit: 4 * 1024 * 1024 });
   const manifestRawB = await readBounded({ path: join(extractedB.root, 'manifest.json'), limit: 4 * 1024 * 1024 });
-  if (sha256Hex(manifestRawA) !== sha256Hex(manifestRawB)) {
+  if (sha256Hex(manifestRawA) !== extractedA.manifestSha256 || sha256Hex(manifestRawB) !== extractedA.manifestSha256) {
     throw new Error('DUAL_ROOT_MANIFEST_MISMATCH');
   }
-  const manifestA = JSON.parse(manifestRawA.toString('utf8')) as z.infer<typeof RestoredManifestSchema>;
+  const { data: manifestA } = validatedManifestInventory(manifestRawA);
   const extA = await verifyExtractedRootLinks(extractedA.root, manifestA.linkInventory);
   const extB = await verifyExtractedRootLinks(extractedB.root, manifestA.linkInventory);
   if (extA.join(',') !== extB.join(',')) {
@@ -672,8 +634,41 @@ export async function verifyDualRootOfflinePackage(params: {
     assetExtensions: extA,
     coverage: extractedA.coverage,
     fontsIncluded: extractedA.fontsIncluded,
+    manifestSha256: extractedA.manifestSha256,
+    placementCount: extractedA.placementCount,
+    placementInventoryVerified: extractedA.placementInventoryVerified,
+    relocationVerified: false as const,
     restoreKind: 'archive-extraction-only' as const,
     projectRestoreCompleted: false as const,
     requiresNativeReopen: true as const,
   };
+}
+
+function independentParents(a: string, b: string) {
+  return relative(a, b).startsWith('..' + sep) && relative(b, a).startsWith('..' + sep);
+}
+
+export async function verifyDualRootOfflinePackage(params: {
+  packagePath: string;
+  expectedSha256: string;
+  expectedManifestSha256?: string;
+  rootParentA: string;
+  rootParentB: string;
+}) {
+  const { packagePath, expectedSha256, expectedManifestSha256, rootParentA, rootParentB } = params;
+  if (!independentParents(await realpath(rootParentA), await realpath(rootParentB))) {
+    throw new Error('DUAL_ROOT_SEPARATION_REQUIRED');
+  }
+  const extract = (destinationParent: string) =>
+    restoreDownloadedDelivery(packagePath, expectedSha256, { destinationParent, expectedManifestSha256 });
+  const a = await extract(rootParentA);
+  let b: ExtractedDelivery | undefined;
+  try {
+    b = await extract(rootParentB);
+    return await compareExtractedRoots(a, b);
+  } catch (error) {
+    await rm(a.root, { recursive: true, force: true });
+    if (b) await rm(b.root, { recursive: true, force: true });
+    throw error;
+  }
 }

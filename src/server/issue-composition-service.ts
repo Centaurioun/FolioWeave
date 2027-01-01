@@ -13,6 +13,7 @@ import {
 } from './compiled-manuscript-composition.ts';
 import type { WordTransferSet } from './word-template-transfer.ts';
 import {
+  RunArtifactMetadataCache,
   buildCompositionQcBuffer,
   ensureCompositionSourceArtifact,
   getOrPutCompositionArtifact,
@@ -74,11 +75,12 @@ export class IssueCompositionService {
 
   constructor(private readonly dependencies: IssueCompositionServiceDependencies) {}
 
-  private get recoveryCtx(): CompositionRecoveryContext {
+  private createRecoveryCtx(runCache?: RunArtifactMetadataCache): CompositionRecoveryContext {
     return {
       repository: this.dependencies.repository,
       artifacts: this.dependencies.artifacts,
       jobs: this.dependencies.jobs,
+      runCache,
       fault: this.dependencies.fault,
       now: this.dependencies.now,
     };
@@ -152,13 +154,14 @@ export class IssueCompositionService {
     digest: string;
     job: NativeJobRecord;
     saved: CompleteCompositionRecord | undefined;
+    recoveryCtx: CompositionRecoveryContext;
   }): Promise<CompleteCompositionRecord | null> {
-    const { request, digest, job, saved } = params;
+    const { request, digest, job, saved, recoveryCtx } = params;
     if (saved?.classification === 'composition-refused' && saved.refusalCode) {
-      await finalizeCompositionRefusal({ ctx: this.recoveryCtx, request, digest, job, prior: saved });
+      await finalizeCompositionRefusal({ ctx: recoveryCtx, request, digest, job, prior: saved });
     }
     if (saved?.lifecycleStatus === 'completed') {
-      return this.verifyAndReturnCompleted(saved, job);
+      return this.verifyAndReturnCompleted(saved, job, recoveryCtx.runCache);
     }
     if (job.state === 'failed') this.throwFailedJobError(job, saved);
     return null;
@@ -167,10 +170,11 @@ export class IssueCompositionService {
   private async verifyAndReturnCompleted(
     saved: CompleteCompositionRecord,
     job: NativeJobRecord,
+    runCache?: RunArtifactMetadataCache,
   ): Promise<CompleteCompositionRecord> {
     const validCompleted = job.state === 'succeeded' && isIssueCompositionRecordComplete(saved);
     if (!validCompleted) throw new Error('COMPOSITION_COMPLETED_RECORD_JOB_MISMATCH');
-    await verifyCompositionRecordArtifacts(this.dependencies.artifacts, saved, job);
+    await verifyCompositionRecordArtifacts(this.dependencies.artifacts, saved, job, runCache);
     return saved;
   }
 
@@ -190,8 +194,8 @@ export class IssueCompositionService {
     digest: string,
     record: CompleteCompositionRecord,
     job: NativeJobRecord,
+    recoveryCtx: CompositionRecoveryContext,
   ): Promise<CompleteCompositionRecord> {
-    await verifyCompositionRecordArtifacts(this.dependencies.artifacts, record, job);
     let currentJob = job;
     if (job.state !== 'succeeded') {
       await this.dependencies.fault?.('before-job-succeeded');
@@ -200,7 +204,14 @@ export class IssueCompositionService {
       });
       await this.dependencies.fault?.('after-job-succeeded');
     }
-    return completeCompositionRecord({ ctx: this.recoveryCtx, request, digest, record, job: currentJob });
+    return completeCompositionRecord({
+      ctx: recoveryCtx,
+      request,
+      digest,
+      record,
+      job: currentJob,
+      artifactsVerified: true,
+    });
   }
 
   private async advanceJobAndPrepareExecution(params: {
@@ -209,8 +220,9 @@ export class IssueCompositionService {
     job: NativeJobRecord;
     saved: CompleteCompositionRecord | undefined;
     compositionMetadata: Awaited<ReturnType<typeof validateCompositionInputs>>['compositionMetadata'];
+    recoveryCtx: CompositionRecoveryContext;
   }): Promise<{ job: NativeJobRecord; earlyResult?: CompleteCompositionRecord }> {
-    const { request, digest, saved, compositionMetadata } = params;
+    const { request, digest, saved, compositionMetadata, recoveryCtx } = params;
     let { job } = params;
     if (job.state === 'queued') {
       await this.dependencies.fault?.('before-job-running');
@@ -218,17 +230,17 @@ export class IssueCompositionService {
       await this.dependencies.fault?.('after-job-running');
     }
     if (job.state === 'succeeded') {
-      return { job, earlyResult: await recoverSucceededCompositionJob({ ctx: this.recoveryCtx, request, digest, job, record: saved }) };
+      return { job, earlyResult: await recoverSucceededCompositionJob({ ctx: recoveryCtx, request, digest, job, record: saved }) };
     }
     if (saved?.derivativeArtifactId && saved.qcArtifactId) {
-      return { job, earlyResult: await this.finishSavedArtifacts(request, digest, saved, job) };
+      return { job, earlyResult: await this.finishSavedArtifacts(request, digest, saved, job, recoveryCtx) };
     }
-    if (job.state === 'reconciliation-required' && !(await this.hasVisibleJobArtifacts(job.jobId))) {
+    if (job.state === 'reconciliation-required' && !(await this.hasVisibleJobArtifacts(job.jobId, recoveryCtx.runCache))) {
       throw new Error('COMPOSITION_RECONCILIATION_REQUIRED_NO_VISIBLE_ARTIFACTS');
     }
     if (!saved || saved.lifecycleStatus === 'queued' || saved.lifecycleStatus === 'running') {
       await persistCompositionLifecycle({
-        ctx: this.recoveryCtx, request, digest, jobId: job.jobId,
+        ctx: recoveryCtx, request, digest, jobId: job.jobId,
         lifecycleStatus: 'running', existing: saved, compositionMetadata,
       });
     }
@@ -236,27 +248,31 @@ export class IssueCompositionService {
   }
 
   private async run(request: IssueCompositionRequest, digest: string, editorTransfers?: WordTransferSet): Promise<CompleteCompositionRecord> {
+    const runCache = new RunArtifactMetadataCache(this.dependencies.artifacts);
+    const recoveryCtx = this.createRecoveryCtx(runCache);
     const existingJob = await this.dependencies.jobs.findIdempotent(request.projectId, request.idempotencyKey);
     if (existingJob && existingJob.requestDigest !== digest) throw new IdempotencyConflictError();
 
     const context = this.dependencies.repository.resolve(request);
     if (!context) throw new Error('COMPOSITION_PROJECT_SOURCE_OR_PLAN_NOT_FOUND');
     const validated = await validateCompositionInputs(request, context, editorTransfers);
-    const sourceArtifact = await ensureCompositionSourceArtifact(this.dependencies.artifacts, request, context);
+    const sourceArtifact = await ensureCompositionSourceArtifact(this.dependencies.artifacts, request, context, runCache);
 
     const job = await this.ensureCompositionJob({
       request, digest, sourceArtifactId: sourceArtifact.artifactId,
       sourceSha256: sourceArtifact.sha256, compositionMetadata: validated.compositionMetadata, existingJob,
     });
     const saved = findCompositionRecord(this.dependencies.repository, request.projectId, digest, job.jobId);
-    const terminalResult = await this.handleSavedOrTerminalJob({ request, digest, job, saved });
+    const terminalResult = await this.handleSavedOrTerminalJob({ request, digest, job, saved, recoveryCtx });
     if (terminalResult) return terminalResult;
 
     const prepared = await this.advanceJobAndPrepareExecution({
-      request, digest, job, saved, compositionMetadata: validated.compositionMetadata,
+      request, digest, job, saved, compositionMetadata: validated.compositionMetadata, recoveryCtx,
     });
     if (prepared.earlyResult) return prepared.earlyResult;
-    return this.executeAndPublish({ request, digest, context, sourceArtifact, job: prepared.job, saved, validated, editorTransfers });
+    return this.executeAndPublish({
+      request, digest, context, sourceArtifact, job: prepared.job, saved, validated, editorTransfers, recoveryCtx,
+    });
   }
 
   private async finishSavedArtifacts(
@@ -264,12 +280,13 @@ export class IssueCompositionService {
     digest: string,
     saved: CompleteCompositionRecord,
     job: NativeJobRecord,
+    recoveryCtx: CompositionRecoveryContext,
   ): Promise<CompleteCompositionRecord> {
-    await verifyCompositionRecordArtifacts(this.dependencies.artifacts, saved, job);
+    await verifyCompositionRecordArtifacts(this.dependencies.artifacts, saved, job, recoveryCtx.runCache);
     try {
-      return await this.commitPersistedArtifacts(request, digest, saved, job);
+      return await this.commitPersistedArtifacts(request, digest, saved, job, recoveryCtx);
     } catch (error) {
-      await markCompositionReconciliation({ ctx: this.recoveryCtx, request, digest, job, currentRecord: saved });
+      await markCompositionReconciliation({ ctx: recoveryCtx, request, digest, job, currentRecord: saved });
       throw error;
     }
   }
@@ -283,23 +300,24 @@ export class IssueCompositionService {
     saved: CompleteCompositionRecord | undefined;
     validated: Awaited<ReturnType<typeof validateCompositionInputs>>;
     editorTransfers?: WordTransferSet;
+    recoveryCtx: CompositionRecoveryContext;
   }): Promise<CompleteCompositionRecord> {
-    const { request, digest, context, sourceArtifact, saved, validated, editorTransfers } = params;
+    const { request, digest, context, sourceArtifact, saved, validated, editorTransfers, recoveryCtx } = params;
     let { job } = params;
     let derivative: NativeArtifactMetadata | undefined;
     let qcArtifact: NativeArtifactMetadata | undefined;
     try {
       const output = await this.dependencies.compose({
         request,
-        sourceIdmlBytes: Buffer.from(context.sourceIdmlBytes),
-        articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes: Buffer.from(sourceDocxBytes) })),
+        sourceIdmlBytes: context.sourceIdmlBytes,
+        articles: context.articles.map(({ article, sourceDocxBytes }) => ({ article, sourceDocxBytes })),
         compiledArticles: validated.compiledArticles,
       });
       assertCompositionOutputValid(request, output);
 
       derivative = await getOrPutCompositionArtifact({
         artifacts: this.dependencies.artifacts, kind: 'derivative', projectId: request.projectId,
-        sourceArtifactId: sourceArtifact.artifactId, jobId: job.jobId, bytes: output.bytes,
+        sourceArtifactId: sourceArtifact.artifactId, jobId: job.jobId, bytes: output.bytes, runCache: recoveryCtx.runCache,
       });
       await this.dependencies.fault?.('after-derivative');
       const qcPayload = buildCompositionQcBuffer({
@@ -308,7 +326,7 @@ export class IssueCompositionService {
       });
       qcArtifact = await getOrPutCompositionArtifact({
         artifacts: this.dependencies.artifacts, kind: 'report', projectId: request.projectId,
-        sourceArtifactId: sourceArtifact.artifactId, jobId: job.jobId, bytes: qcPayload,
+        sourceArtifactId: sourceArtifact.artifactId, jobId: job.jobId, bytes: qcPayload, runCache: recoveryCtx.runCache,
       });
       await this.dependencies.fault?.('after-qc');
 
@@ -333,10 +351,10 @@ export class IssueCompositionService {
       this.dependencies.repository.saveIssueComposition(pendingRecord);
       await this.dependencies.fault?.('after-pending-record');
 
-      job = await this.transitionJobSucceeded({ request, digest, job, pendingRecord, derivative, qcArtifact });
-      return completeCompositionRecord({ ctx: this.recoveryCtx, request, digest, record: pendingRecord, job });
+      job = await this.transitionJobSucceeded({ request, digest, job, pendingRecord, derivative, qcArtifact, recoveryCtx });
+      return completeCompositionRecord({ ctx: recoveryCtx, request, digest, record: pendingRecord, job });
     } catch (error) {
-      await this.handleExecuteFailure({ error, request, digest, job, saved, derivative, qcArtifact });
+      await this.handleExecuteFailure({ error, request, digest, job, saved, derivative, qcArtifact, recoveryCtx });
       throw error;
     }
   }
@@ -348,8 +366,9 @@ export class IssueCompositionService {
     pendingRecord: CompleteCompositionRecord;
     derivative: NativeArtifactMetadata;
     qcArtifact: NativeArtifactMetadata;
+    recoveryCtx: CompositionRecoveryContext;
   }): Promise<NativeJobRecord> {
-    const { request, digest, job, pendingRecord, derivative, qcArtifact } = params;
+    const { request, digest, job, pendingRecord, derivative, qcArtifact, recoveryCtx } = params;
     await this.dependencies.fault?.('before-job-succeeded');
     try {
       const next = await this.dependencies.jobs.transition(job.jobId, 'succeeded', {
@@ -360,7 +379,7 @@ export class IssueCompositionService {
     } catch (error) {
       const observed = await this.dependencies.jobs.get(job.jobId);
       await persistCompositionLifecycle({
-        ctx: this.recoveryCtx, request, digest, jobId: job.jobId,
+        ctx: recoveryCtx, request, digest, jobId: job.jobId,
         lifecycleStatus: 'reconciliation-required', existing: pendingRecord,
       });
       if (observed?.state === 'running') {
@@ -378,15 +397,16 @@ export class IssueCompositionService {
     saved: CompleteCompositionRecord | undefined;
     derivative: NativeArtifactMetadata | undefined;
     qcArtifact: NativeArtifactMetadata | undefined;
+    recoveryCtx: CompositionRecoveryContext;
   }): Promise<void> {
-    const { error, request, digest, job, saved, derivative, qcArtifact } = params;
+    const { error, request, digest, job, saved, derivative, qcArtifact, recoveryCtx } = params;
     if (error instanceof CompositionRefusalError && !derivative && !qcArtifact) {
-      await handleCompositionRefusalFailure({ ctx: this.recoveryCtx, request, digest, job, saved, error });
+      await handleCompositionRefusalFailure({ ctx: recoveryCtx, request, digest, job, saved, error });
     }
     const observed = await this.dependencies.jobs.get(job.jobId).catch(() => null);
     const currentRecord = findCompositionRecord(this.dependencies.repository, request.projectId, digest, job.jobId) ?? saved;
     if (this.requiresReconciliation(observed, currentRecord)) {
-      await markCompositionReconciliation({ ctx: this.recoveryCtx, request, digest, job: observed ?? job, currentRecord, derivative, qcArtifact });
+      await markCompositionReconciliation({ ctx: recoveryCtx, request, digest, job: observed ?? job, currentRecord, derivative, qcArtifact });
     }
   }
 
@@ -398,9 +418,8 @@ export class IssueCompositionService {
     return observed?.state === 'succeeded' && currentRecord !== undefined && currentRecord.lifecycleStatus !== 'completed';
   }
 
-  private async hasVisibleJobArtifacts(jobId: string): Promise<boolean> {
-    return (await this.dependencies.artifacts.list()).some(
-      (item) => item.jobId === jobId && (item.kind === 'derivative' || item.kind === 'report'),
-    );
+  private async hasVisibleJobArtifacts(jobId: string, runCache?: RunArtifactMetadataCache): Promise<boolean> {
+    const items = runCache ? await runCache.list() : await this.dependencies.artifacts.list();
+    return items.some((item) => item.jobId === jobId && (item.kind === 'derivative' || item.kind === 'report'));
   }
 }

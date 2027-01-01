@@ -1,6 +1,42 @@
-export { normalizeStyleName, collapseStyleName } from './style-normalization.ts';
+export {
+  normalizeStyleName,
+  collapseStyleName,
+  classifyEditorialSlotRole,
+  type EditorialSlotRole,
+  type ClassifyEditorialSlotRoleOptions,
+} from './style-normalization.ts';
 
 export { SCHEMA_VERSION } from './r14/schema-version.ts';
+
+export const PROJECT_NAME_MAX_LENGTH = 256;
+export const PUBLICATION_TITLE_MAX_LENGTH = 512;
+export const ISSUE_TITLE_MAX_LENGTH = 512;
+export const ISSUE_NUMBER_MAX_LENGTH = 32;
+
+function isHighSurrogateCodeUnit(codeUnit: number): boolean {
+  return codeUnit >= 0xd800 && codeUnit <= 0xdbff;
+}
+
+/**
+ * Trim oversized legacy display metadata to a schema bound without splitting
+ * UTF-16 surrogate pairs at the boundary.
+ */
+export function normalizeBoundedDisplayText(value: string, maxLength: number): string {
+  if (typeof value !== 'string') {
+    return value;
+  }
+  if (maxLength <= 0) {
+    return '';
+  }
+  if (value.length <= maxLength) {
+    return value;
+  }
+  let end = maxLength;
+  if (isHighSurrogateCodeUnit(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
 
 export {
   ProvenanceStatusSchema,
@@ -211,6 +247,7 @@ export {
   isConsistentUploadedFileProofKind,
   UploadedFileRecordSchema,
   ProjectRecordSchema,
+  AIProposalMatchStatusSchema,
   AIArticleProposalSchema,
   type CanonicalProofKind,
   type LegacyUploadedFileProofKind,
@@ -221,6 +258,7 @@ export {
   type UploadedFileRecord,
   type NormalizedUploadedFileRecord,
   type ProjectRecord,
+  type AIProposalMatchStatus,
   type AIArticleProposal,
 } from './r14/project-files-and-ai.ts';
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -554,4 +554,283 @@ test('IssueCompositionService validates and composes two same-role source styles
     new IssueCompositionService(f.deps).compose(partialScopedReq),
     /COMPOSITION_STYLE_MAPPING_MISSING/
   );
+});
+
+test('normal compose() performs at most one artifacts.list() scan and reuses per-run metadata cache without sharing across runs', async () => {
+  const req = await proposal('dedupe-single-list-0001');
+  const f = fixture();
+  let listCalls = 0;
+  const originalList = f.deps.artifacts.list;
+  f.deps.artifacts.list = async () => {
+    listCalls += 1;
+    return originalList();
+  };
+
+  const service = new IssueCompositionService(f.deps);
+  const completed = await service.compose(req);
+  assert.equal(completed.lifecycleStatus, 'completed');
+  assert.equal(listCalls, 1, 'normal compose() must call artifacts.list() at most once');
+
+  // A subsequent compose() call on the same service instance must load fresh store state (not reuse the previous run cache).
+  listCalls = 0;
+  const reopened = await service.compose(req);
+  assert.equal(reopened.compositionId, completed.compositionId);
+  assert.equal(listCalls, 1, 'subsequent compose() must start with a fresh per-run cache');
+
+  // If the derivative metadata disappears from the store between runs, a subsequent compose() must fail closed.
+  const derivativeIndex = f.artifacts.findIndex((item) => item.artifactId === completed.derivativeArtifactId);
+  assert.ok(derivativeIndex >= 0);
+  f.artifacts.splice(derivativeIndex, 1);
+  await assert.rejects(service.compose(req), /COMPOSITION_ARTIFACT_JOB_LINEAGE_MISMATCH/);
+});
+
+test('verifyCompletedRecord() uses single artifacts.list() without get(), zero list() calls with get(), and always reads fresh state', async () => {
+  const req = await proposal('verify-completed-lookup-0001');
+  const f = fixture();
+  let listCalls = 0;
+  const originalList = f.deps.artifacts.list;
+  f.deps.artifacts.list = async () => {
+    listCalls += 1;
+    return originalList();
+  };
+
+  const service = new IssueCompositionService(f.deps);
+  const completed = await service.compose(req);
+  assert.equal(listCalls, 1);
+
+  // Without artifacts.get(), verifyCompletedRecord() must call artifacts.list() at most once.
+  listCalls = 0;
+  await service.verifyCompletedRecord(completed);
+  assert.equal(listCalls, 1, 'verifyRecordArtifacts must consolidate metadata lookup into a single list() call when get() is absent');
+
+  // With optional artifacts.get(), verifyCompletedRecord() must call list() zero times and get() twice.
+  let getCalls = 0;
+  f.deps.artifacts.get = async (artifactId) => {
+    getCalls += 1;
+    const found = f.artifacts.find((item) => item.artifactId === artifactId);
+    return found ? { ...found } : null;
+  };
+  listCalls = 0;
+  await service.verifyCompletedRecord(completed);
+  assert.equal(listCalls, 0, 'verifyCompletedRecord() must call artifacts.list() zero times when get() is provided');
+  assert.equal(getCalls, 2, 'verifyCompletedRecord() must look up derivative and qc artifacts via get()');
+
+  // Tampering with stored derivative bytes must be caught immediately on reopen verification.
+  f.artifactBytes.set(completed.derivativeArtifactId!, Buffer.from('tampered derivative bytes'));
+  await assert.rejects(service.verifyCompletedRecord(completed), /COMPOSITION_ARTIFACT_REOPEN_INTEGRITY_FAILURE/);
+});
+
+test('verifyCompletedRecord() reads fresh metadata and bytes from disk via LocalArtifactStore and rejects tampered blobs', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-verify-fresh-disk-'));
+  t.after(async () => rm(root, { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(root);
+  t.after(async () => releaseLeasedTestProjectRepository(repository));
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Fresh reopen test', publicationTitle: 'Synthetic Journal' });
+  const idmlBytes = await buildSyntheticIdmlBuffer('two-stories-with-orphan');
+  const docxBytes = await buildSyntheticDocxBuffer('plain-article');
+  const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', idmlBytes, false);
+  const docx = await repository.ingestBuffer(project.projectId, 'article.docx', docxBytes, false);
+  const article = docx.article!;
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  repository.saveIssuePlan({
+    ...plan,
+    version: 2,
+    articles: [{
+      articleId: article.articleId, position: 1, sectionLabel: 'Test', archetypeCandidates: ['synthetic'],
+      estimatedPages: { min: 1, max: 1, source: 'heuristic-unmeasured' }, targetIssueFileId: idml.file.fileId,
+      targetStoryId: 'u320', bindingStatus: 'confirmed', locked: false, reviewRequired: false,
+    }],
+  });
+  const compiledDocx = await compileDocxFidelity(docxBytes, { articleId: article.articleId, sourceFileId: docx.file.fileId });
+  const baseRequest = {
+    schemaVersion: SCHEMA_VERSION, projectId: project.projectId,
+    idmlSourceFileId: idml.file.fileId, idmlSourceSha256: idml.file.sha256,
+    planId: plan.planId, planVersion: 2, mode: 'single' as const,
+    articles: [{
+      articleId: article.articleId, docxFileId: docx.file.fileId, docxSha256: docx.file.sha256,
+      targetStoryId: 'u320', lossReportDigest: computeDocxLossReportDigest(compiledDocx.lossReport),
+      roleStyleMappings: [...new Set(article.segments.map((segment) => segment.role))].map((role) => ({ role, paragraphStyleId: `style-${role}` })),
+      blocks: article.segments.map((segment, orderIndex) => ({
+        sourceBlockId: segment.sourceBlockId, orderIndex, role: segment.role, preservationStatus: segment.preservationStatus,
+      })),
+    }],
+    idempotencyKey: 'fresh-disk-verify-key',
+  };
+  const request = { ...baseRequest, proposalDigest: await digestIssueCompositionProposal(baseRequest) } as IssueCompositionRequest;
+
+  const jobs = new NativeJobStore(path.join(root, 'jobs'));
+  await jobs.load();
+  const artifactRoot = path.join(root, 'artifacts');
+  const artifacts = new LocalArtifactStore(artifactRoot, { jobStateLookup: async (jobId) => (await jobs.get(jobId))?.state ?? null });
+  await artifacts.load();
+
+  let listCalls = 0;
+  let getCalls = 0;
+  const wrappedArtifacts: IssueCompositionServiceDependencies['artifacts'] = {
+    list: async () => { listCalls += 1; return artifacts.list(); },
+    get: async (artifactId) => { getCalls += 1; return artifacts.get(artifactId); },
+    read: (artifactId) => artifacts.read(artifactId),
+    putSource: (input) => artifacts.putSource(input),
+    putDerivative: (input) => artifacts.putDerivative(input),
+    putReport: (input) => artifacts.putReport(input),
+  };
+
+  const service = new IssueCompositionService({
+    repository: {
+      resolve: (value) => {
+        const snapshot = repository.getWorkspaceSnapshot(value.projectId);
+        const sourceIdml = repository.getFile(value.idmlSourceFileId);
+        const sourceIdmlBytes = repository.getFileBuffer(value.idmlSourceFileId);
+        const resolvedArticles = value.articles.map((item) => {
+          const sourceDocx = repository.getFile(item.docxFileId);
+          const sourceDocxBytes = repository.getFileBuffer(item.docxFileId);
+          const sourceArticle = repository.getArticle(item.articleId);
+          return sourceDocx && sourceDocxBytes && sourceArticle ? { article: sourceArticle, sourceDocx, sourceDocxBytes } : undefined;
+        });
+        const currentPlan = repository.getIssuePlan(value.planId);
+        if (!snapshot || !sourceIdml || !sourceIdmlBytes || !currentPlan || resolvedArticles.some((item) => !item)) return undefined;
+        return { project: snapshot.project, sourceIdml, sourceIdmlBytes, articles: resolvedArticles as NonNullable<typeof resolvedArticles[number]>[], plan: currentPlan };
+      },
+      findCompositionByRequestDigest: (projectId, digest) => repository.findCompositionByRequestDigest(projectId, digest),
+      findCompositionByJobId: (jobId) => repository.findCompositionByJobId(jobId),
+      saveIssueComposition: (record) => repository.saveIssueComposition(record),
+    },
+    artifacts: wrappedArtifacts,
+    jobs,
+    compose: ({ request: req, sourceIdmlBytes }) => {
+      const bytes = Buffer.from('composed derivative payload');
+      return {
+        bytes, warnings: [], overset: 'not-measured', nativeLayoutVerified: false,
+        classification: 'structurally-composed', structuralValidationReport: qcReport(req, sourceIdmlBytes, bytes),
+      };
+    },
+  });
+
+  const completed = await service.compose(request);
+  assert.equal(listCalls, 1, 'compose() with LocalArtifactStore performs a single list() scan');
+
+  listCalls = 0;
+  getCalls = 0;
+  await service.verifyCompletedRecord(completed);
+  assert.equal(listCalls, 0, 'verifyCompletedRecord() uses LocalArtifactStore.get() without calling list()');
+  assert.equal(getCalls, 2);
+
+  // Tamper the persisted derivative blob on disk and ensure verifyCompletedRecord() fails closed.
+  const derivativePath = path.join(artifactRoot, 'objects', 'derivative', `${completed.derivativeArtifactId}.blob`);
+  await writeFile(derivativePath, Buffer.from('corrupted derivative payload!'));
+  await assert.rejects(service.verifyCompletedRecord(completed), /Artifact integrity check failed|COMPOSITION_ARTIFACT_REOPEN_INTEGRITY_FAILURE/);
+});
+
+test('markReconciliation skips artifacts.list() when derivative and qcArtifact are already known', async () => {
+  const req = await proposal('mark-reconciliation-skip-list-0001');
+  const f = fixture({ failAt: 'before-pending-record' });
+  let listCalls = 0;
+  const originalList = f.deps.artifacts.list;
+  f.deps.artifacts.list = async () => {
+    listCalls += 1;
+    return originalList();
+  };
+
+  await assert.rejects(new IssueCompositionService(f.deps).compose(req), /FAULT:before-pending-record/);
+  assert.equal(listCalls, 1, 'markReconciliation must not call artifacts.list() when derivative and qcArtifact are already passed');
+});
+
+test('commitPersistedArtifacts and recoverSucceededJob do not run duplicate verifyRecordArtifacts passes', async () => {
+  // 1. commitPersistedArtifacts path (fault before-job-succeeded leaves saved record with both artifact IDs and job running/reconciliation-required)
+  {
+    const req = await proposal('no-dup-verify-commit-0001');
+    const f = fixture({ failAt: 'before-job-succeeded' });
+    await assert.rejects(new IssueCompositionService(f.deps).compose(req), /FAULT:before-job-succeeded/);
+
+    const readIds: string[] = [];
+    const originalRead = f.deps.artifacts.read;
+    f.deps.artifacts.read = async (artifactId) => {
+      readIds.push(artifactId);
+      return originalRead(artifactId);
+    };
+    const completed = await new IssueCompositionService(f.deps).compose(req);
+    assert.equal(completed.lifecycleStatus, 'completed');
+    const derivativeReads = readIds.filter((id) => id === completed.derivativeArtifactId).length;
+    const qcReads = readIds.filter((id) => id === completed.qcArtifactId).length;
+    assert.equal(derivativeReads, 1, 'commitPersistedArtifacts recovery must verify derivative artifact only once');
+    assert.equal(qcReads, 1, 'commitPersistedArtifacts recovery must verify QC artifact only once');
+  }
+
+  // 2. recoverSucceededJob path (fault before-completed-record leaves job succeeded and saved record with both artifact IDs)
+  {
+    const req = await proposal('no-dup-verify-recover-0001');
+    const f = fixture({ failAt: 'before-completed-record' });
+    await assert.rejects(new IssueCompositionService(f.deps).compose(req), /FAULT:before-completed-record/);
+
+    const readIds: string[] = [];
+    const originalRead = f.deps.artifacts.read;
+    f.deps.artifacts.read = async (artifactId) => {
+      readIds.push(artifactId);
+      return originalRead(artifactId);
+    };
+    const completed = await new IssueCompositionService(f.deps).compose(req);
+    assert.equal(completed.lifecycleStatus, 'completed');
+    const derivativeReads = readIds.filter((id) => id === completed.derivativeArtifactId).length;
+    const qcReads = readIds.filter((id) => id === completed.qcArtifactId).length;
+    assert.equal(derivativeReads, 1, 'recoverSucceededJob must verify derivative artifact only once');
+    assert.equal(qcReads, 1, 'recoverSucceededJob must verify QC artifact only once');
+  }
+});
+
+test('IssueCompositionService passes immutable source and output buffers without defensive Buffer.from() copies', async () => {
+  const req = await proposal('no-buffer-copies-0001');
+  const f = fixture();
+  const originalIdmlSnapshot = Buffer.from(f.context.sourceIdmlBytes);
+  const originalDocxSnapshots = f.context.articles.map((item: { sourceDocxBytes: Buffer }) => Buffer.from(item.sourceDocxBytes));
+  let composedOutputBuffer: Buffer | undefined;
+
+  let composeReceivedIdml: Buffer | undefined;
+  let composeReceivedDocx: Buffer[] = [];
+  let putSourceBuffer: Buffer | undefined;
+  let putDerivativeBuffer: Buffer | undefined;
+  let putReportBuffer: Buffer | undefined;
+
+  const originalCompose = f.deps.compose;
+  f.deps.compose = async (input) => {
+    composeReceivedIdml = input.sourceIdmlBytes;
+    composeReceivedDocx = input.articles.map((item) => item.sourceDocxBytes);
+    const output = await originalCompose(input);
+    composedOutputBuffer = output.bytes;
+    return output;
+  };
+  const originalPutSource = f.deps.artifacts.putSource;
+  f.deps.artifacts.putSource = async (input) => {
+    putSourceBuffer = input.bytes;
+    return originalPutSource(input);
+  };
+  const originalPutDerivative = f.deps.artifacts.putDerivative;
+  f.deps.artifacts.putDerivative = async (input) => {
+    putDerivativeBuffer = input.bytes;
+    return originalPutDerivative(input);
+  };
+  const originalPutReport = f.deps.artifacts.putReport;
+  f.deps.artifacts.putReport = async (input) => {
+    putReportBuffer = input.bytes;
+    return originalPutReport(input);
+  };
+
+  const completed = await new IssueCompositionService(f.deps).compose(req);
+  assert.equal(completed.lifecycleStatus, 'completed');
+
+  // Verify reference identity (no defensive Buffer.from() copies)
+  assert.strictEqual(composeReceivedIdml, f.context.sourceIdmlBytes, 'sourceIdmlBytes passed to compose() without copying');
+  assert.strictEqual(putSourceBuffer, f.context.sourceIdmlBytes, 'sourceIdmlBytes passed to putSource() without copying');
+  assert.strictEqual(composeReceivedDocx.length, f.context.articles.length);
+  for (let i = 0; i < f.context.articles.length; i += 1) {
+    assert.strictEqual(composeReceivedDocx[i], f.context.articles[i].sourceDocxBytes, `sourceDocxBytes[${i}] passed to compose() without copying`);
+  }
+  assert.strictEqual(putDerivativeBuffer, composedOutputBuffer, 'output.bytes passed to putDerivative() without copying');
+  assert.ok(Buffer.isBuffer(putReportBuffer) && putReportBuffer.byteLength > 0);
+
+  // Verify downstream callers did not mutate source buffers
+  assert.deepEqual(f.context.sourceIdmlBytes, originalIdmlSnapshot);
+  for (let i = 0; i < originalDocxSnapshots.length; i += 1) {
+    assert.deepEqual(f.context.articles[i].sourceDocxBytes, originalDocxSnapshots[i]);
+  }
 });

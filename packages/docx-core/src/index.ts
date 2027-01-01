@@ -7,9 +7,10 @@ import {
 import {
   loadAndValidateZipArchive,
   scanArchiveXmlEntries,
-  ZipSecurityLimits,
+  type ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import { DEFAULT_MAX_XML_NESTING_DEPTH } from './safe-xml-parser.ts';
+import { parseDocxDocumentBody } from './document-body.ts';
 import { hasParagraphContent } from './paragraph-projection.ts';
 import {
   getChildren,
@@ -35,9 +36,11 @@ import {
   inferEditorialType,
 } from './r07/unsupported-accounting.ts';
 
-export { walkParagraphChildren };
+export { createEmptyParagraphExtraction, walkParagraphChildren };
 
 export {
+  assertXmlNestingDepth,
+  DEFAULT_MAX_XML_NESTING_DEPTH,
   parseSafeDocxXml,
   createBoundedXmlEntityDecoder,
   SAFE_DOCX_XML_ENTITY_LIMITS,
@@ -170,6 +173,7 @@ export interface DocxParseOptions {
   maxSingleEntryUncompressedBytes?: number;
   maxEntries?: number;
   maxCompressionRatio?: number;
+  maxXmlDepth?: number;
 }
 
 const METADATA_ONLY_PARSER_FLAGS = new Set([
@@ -203,7 +207,10 @@ export async function parseDocxBuffer(
 
   const sourceSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  const { entries } = await loadAndValidateZipArchive(buffer, limits);
+  const { entries, directoryEntries } = await loadAndValidateZipArchive(buffer, limits, {
+    entryFilter: (entry) => !entry.path.startsWith('word/media/'),
+    copyStoreEntries: false,
+  });
 
   if (!entries.has('word/document.xml')) {
     throw new Error(
@@ -211,25 +218,23 @@ export async function parseDocxBuffer(
     );
   }
 
-  const decodedXmlEntries = scanArchiveXmlEntries(entries);
+  const maxXmlDepth = options.maxXmlDepth ?? DEFAULT_MAX_XML_NESTING_DEPTH;
+  const decodedXmlEntries = scanArchiveXmlEntries(entries, { maxDepth: maxXmlDepth });
 
-  let embeddedMediaCount = 0;
-  for (const name of entries.keys()) {
-    if (name.startsWith('word/media/')) {
-      embeddedMediaCount++;
-    }
-  }
-
-  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
+  const embeddedMediaCount = directoryEntries.filter(
+    (entry) => !entry.isDirectory && entry.path.startsWith('word/media/')
+  ).length;
 
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
-  const relEntries = parseRelationships(entries, 'word/document.xml');
+  const relEntries = parseRelationships(entries, 'word/document.xml', maxXmlDepth);
 
   // Parse footnotes and endnotes into separate maps so IDs never cross-wire
-  const footnoteDataById = loadNoteMap(entries, 'word/footnotes.xml', 'footnote');
-  const endnoteDataById = loadNoteMap(entries, 'word/endnotes.xml', 'endnote');
+  const footnoteDataById = loadNoteMap(entries, 'word/footnotes.xml', 'footnote', maxXmlDepth);
+  const endnoteDataById = loadNoteMap(entries, 'word/endnotes.xml', 'endnote', maxXmlDepth);
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml');
+  const docTree = parseDocxDocumentBody(decodedXmlEntries, {
+    maxDepth: maxXmlDepth,
+  });
   const bodyChildren = extractDocumentBodyChildren(docTree);
 
   const state = createDocxAccountingState(relEntries, footnoteDataById, endnoteDataById);
@@ -240,7 +245,13 @@ export async function parseDocxBuffer(
 
     if (matchesTag(tag, 'p')) {
       const acc = createEmptyParagraphExtraction();
-      walkParagraphChildren(getChildren(blockNode), acc);
+      walkParagraphChildren(
+        getChildren(blockNode),
+        acc,
+        { inDeletion: false, inInsertion: false, revisionBuffer: null },
+        0,
+        maxXmlDepth
+      );
 
       // Preserve exact source text without trimming leading/trailing spaces!
       const rawText = acc.text.replace(/\r\n/g, '\n');
@@ -265,7 +276,8 @@ export async function parseDocxBuffer(
       state.tablesDetected++;
       const tblSummary = extractTableSummary(
         blockNode,
-        `word/document.xml/body/tbl[${state.tablesDetected - 1}]`
+        `word/document.xml/body/tbl[${state.tablesDetected - 1}]`,
+        maxXmlDepth
       );
       accountTableBlock(state, tblSummary);
     } else {
@@ -275,12 +287,13 @@ export async function parseDocxBuffer(
 
   emitTrailingNotes(state);
 
-  const headlineSeg = state.segments.find((s) => s.role === 'headline') ?? state.segments[0];
+  const headlineSeg = state.segments.find((s) => s.role === 'headline' && s.charCount > 0 && s.text.trim());
   const subtitleSeg = state.segments.find((s) => s.role === 'subtitle') ?? null;
   const bylineSeg = state.segments.find((s) => s.role === 'byline') ?? null;
 
-  const title =
-    headlineSeg?.text?.trim()?.slice(0, 180) || options.fileName.replace(/\.docx$/i, '');
+  // Only the fallback excerpt is bounded. An authored title can be longer.
+  const excerpt = state.segments[0]?.text.trim().slice(0, 180).replace(/[\uD800-\uDBFF]$/u, '');
+  const title = headlineSeg?.text.trim() || excerpt || options.fileName.replace(/\.docx$/i, '');
   const editorialType = inferEditorialType(state.segments);
   const lossAccounting = buildLossAccounting(state, embeddedMediaCount);
 

@@ -18,6 +18,8 @@ import {
 import type { DesignDnaProvider } from './design-dna-adapter.ts';
 import { UNASSIGNED_ARCHETYPE_ID } from './index.ts';
 import { assertOfflinePageFitHonesty } from './page-fit.ts';
+import { type ExistingArticleBinding, assertBindingContinuity } from './binding-continuity.ts';
+export type { ExistingArticleBinding } from './binding-continuity.ts';
 
 export interface BudgetOptimizationInput {
   plan: VersionedIssuePlan;
@@ -25,6 +27,7 @@ export interface BudgetOptimizationInput {
   sectionConstraints?: readonly IssueSectionConstraint[];
   sectionConstraintsUseStableIds?: boolean;
   lockedArticles?: readonly LockedArticleConstraint[];
+  existingBindingsByArticleId?: ReadonlyMap<string, ExistingArticleBinding>;
   knownArticleIds?: ReadonlySet<string>;
   requireAllKnownArticles?: boolean;
   knownArchetypeIds?: ReadonlySet<string>;
@@ -242,7 +245,7 @@ export function computePlacementSchedule(
       orderIndex: g.orderIndex,
       articleIds: g.placements.map((p) => p.articleId),
       startPageMin: first.startPageMin,
-      endPageMin: first.startPageMin + effectiveMinPages - 1,
+      endPageMin: Math.max(last.endPageMin, first.startPageMin + effectiveMinPages - 1),
       startPageMax: first.startPageMax,
       endPageMax: Math.max(last.endPageMax, first.startPageMax + effectiveMaxPages - 1),
       estimatedMinPages: effectiveMinPages,
@@ -541,22 +544,63 @@ function validateScheduledConstraints(
 }
 
 function toAlternativePlanArticles(
+  input: BudgetOptimizationInput,
   scheduledPlacements: readonly PlannedArticlePlacement[],
+  lockedArticles: readonly LockedArticleConstraint[],
   persistedSectionIds: ReadonlyMap<string, string>,
   forceReviewRequired: boolean
 ): IssuePlanArticleItem[] {
-  return scheduledPlacements.map((p) => ({
-    articleId: p.articleId,
-    position: p.position,
-    sectionLabel: p.sectionLabel,
-    ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
-    archetypeCandidates: p.archetypeCandidates,
-    estimatedPages: p.estimatedPages,
-    bindingStatus: p.bindingStatus,
-    locked: p.locked,
-    reviewRequired: forceReviewRequired ? true : p.reviewRequired,
-    notes: p.notes,
-  }));
+  const existingPlanArticleById = new Map(
+    input.plan.articles.map((item) => [item.articleId, item] as const)
+  );
+  const lockedArticleById = new Map(
+    lockedArticles.map((lock) => [lock.articleId, lock] as const)
+  );
+
+  return scheduledPlacements.map((p) => {
+    const sourceItem = existingPlanArticleById.get(p.articleId);
+    const existingBinding = input.existingBindingsByArticleId?.get(p.articleId);
+    const lock = lockedArticleById.get(p.articleId);
+
+    const targetIssueFileId =
+      lock?.targetIssueFileId !== undefined
+        ? lock.targetIssueFileId
+        : sourceItem?.targetIssueFileId !== undefined
+        ? sourceItem.targetIssueFileId
+        : existingBinding?.targetIssueFileId;
+    const targetStoryId =
+      lock?.targetStoryId !== undefined
+        ? lock.targetStoryId
+        : sourceItem?.targetStoryId !== undefined
+        ? sourceItem.targetStoryId
+        : existingBinding?.targetStoryId;
+    const target = { targetIssueFileId, targetStoryId };
+    assertBindingContinuity(sourceItem, target);
+    assertBindingContinuity(existingBinding, target);
+    const bindingStatus =
+      sourceItem?.bindingStatus ?? existingBinding?.bindingStatus ?? p.bindingStatus;
+    const notes =
+      existingBinding?.notes !== undefined && existingBinding.notes.trim().length > 0
+        ? existingBinding.notes
+        : sourceItem?.notes !== undefined && sourceItem.notes.trim().length > 0
+        ? sourceItem.notes
+        : p.notes;
+
+    return {
+      articleId: p.articleId,
+      position: p.position,
+      sectionLabel: p.sectionLabel,
+      ...(persistedSectionIds.has(p.articleId) ? { sectionId: persistedSectionIds.get(p.articleId)! } : {}),
+      archetypeCandidates: p.archetypeCandidates,
+      estimatedPages: p.estimatedPages,
+      ...(targetIssueFileId !== undefined ? { targetIssueFileId } : {}),
+      ...(targetStoryId !== undefined ? { targetStoryId } : {}),
+      bindingStatus,
+      locked: p.locked,
+      reviewRequired: forceReviewRequired ? true : p.reviewRequired,
+      notes,
+    };
+  });
 }
 
 function buildCompactAlternativePlan(
@@ -591,7 +635,13 @@ function buildCompactAlternativePlan(
     planId: `${input.plan.planId}-alt-compact`,
     status: 'proposed',
     nativeLayoutVerified: false,
-    articles: toAlternativePlanArticles(compactSchedule.scheduledPlacements, persistedSectionIds, false),
+    articles: toAlternativePlanArticles(
+      input,
+      compactSchedule.scheduledPlacements,
+      lockedArticles,
+      persistedSectionIds,
+      false
+    ),
   };
   const compactResolved: ConstraintViolationCode[] = [];
   if (
@@ -683,7 +733,13 @@ function buildDeferOverflowAlternativePlan(
     planId: `${input.plan.planId}-alt-defer-overflow`,
     status: 'proposed',
     nativeLayoutVerified: false,
-    articles: toAlternativePlanArticles(deferSchedule.scheduledPlacements, persistedSectionIds, true),
+    articles: toAlternativePlanArticles(
+      input,
+      deferSchedule.scheduledPlacements,
+      lockedArticles,
+      persistedSectionIds,
+      true
+    ),
   };
   const resolvedByDefer: ConstraintViolationCode[] = [];
   if (deferSchedule.totalMinPages <= input.plan.targetPageBudget) {

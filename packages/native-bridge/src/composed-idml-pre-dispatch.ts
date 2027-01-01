@@ -11,6 +11,7 @@ import {
   buildDocxContentLedger,
   projectDocxLedgerParagraphs,
   type DocxContentLedger,
+  type DocxLedgerProjectionResult,
   type ProjectedDocxBlock,
 } from '../../docx-core/src/index.ts';
 import {
@@ -52,24 +53,15 @@ export function buildComposedIdmlPageLookup(idmlReport: IdmlInspectionReport): {
   const docSpreads = idmlReport.spreads.filter((s) => s.spreadType === 'document-spread');
   const docPages = docSpreads.flatMap((s) => s.pages);
   const pageOriginById = new Map<string, { readonly top: number; readonly left: number }>();
-  for (const page of docPages) {
+  const pageIndexById = new Map<string, number>();
+  for (let idx = 0; idx < docPages.length; idx += 1) {
+    const page = docPages[idx]!;
     const origin = page.worldBounds ?? page.geometricBounds;
     pageOriginById.set(page.pageId, {
       top: origin ? origin.top : 0,
       left: origin ? origin.left : 0,
     });
-  }
-  const pageNumbers = docPages.map((p) => (/^[1-9]\d*$/.test(p.name) ? Number(p.name) : NaN));
-  const allUniquePositiveIntegers =
-    docPages.length > 0 &&
-    pageNumbers.every((n) => Number.isSafeInteger(n) && n >= 1) &&
-    new Set(pageNumbers).size === pageNumbers.length;
-  const orderedPages = allUniquePositiveIntegers
-    ? [...docPages].sort((a, b) => Number(a.name) - Number(b.name))
-    : docPages;
-  const pageIndexById = new Map<string, number>();
-  for (let idx = 0; idx < orderedPages.length; idx += 1) {
-    pageIndexById.set(orderedPages[idx]!.pageId, idx);
+    pageIndexById.set(page.pageId, idx);
   }
   return { pageIndexById, pageOriginById };
 }
@@ -87,7 +79,7 @@ async function validateDocxParagraphLedger(
   docxBuffer: Buffer,
   docxStat: FileDigestAndStat,
   targetStoryId: string,
-): Promise<readonly ProjectedDocxBlock[]> {
+): Promise<DocxLedgerProjectionResult> {
   const contentLedger: DocxContentLedger = await buildDocxContentLedger(docxBuffer, {
     articleId: `art-${targetStoryId}`,
     sourceFileId: `file-${docxStat.sha256.slice(0, 12)}`,
@@ -101,21 +93,22 @@ async function validateDocxParagraphLedger(
     );
   }
 
-  const ledgerParagraphBlocks = contentLedger.blocks.filter((b) => b.kind === 'paragraph');
-  if (ledgerParagraphBlocks.length === 0) {
+  if (contentLedger.blocks.length === 0) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains zero text blocks.');
   }
-  if (ledgerParagraphBlocks.length !== contentLedger.blocks.length) {
+
+  const nonParagraphBlocks = contentLedger.blocks.filter((b) => b.kind !== 'paragraph');
+  if (nonParagraphBlocks.length > 0) {
     throw new DocxPlacementError(
       'DESTEKLENMEYEN_ICERIK',
-      `DOCX contains non-paragraph blocks (${contentLedger.blocks.length - ledgerParagraphBlocks.length}); composed IDML qualification requires pure paragraph blocks.`,
+      `DOCX contains non-paragraph blocks (${nonParagraphBlocks.length}); composed IDML qualification requires pure paragraph blocks.`,
     );
   }
   const projection = projectDocxLedgerParagraphs(contentLedger.blocks);
   if (projection.blocks.length === 0 || projection.blocks.every((b) => b.text.length === 0)) {
     throw new DocxPlacementError('BOS_METIN', 'DOCX contains only empty paragraph text.');
   }
-  return projection.blocks;
+  return projection;
 }
 
 function computeIdmlFrameLocalBounds(
@@ -181,7 +174,7 @@ function assertSingleFrameAssignmentMatches(
 
 function validateComposedIdmlOverflowLayout(input: {
   readonly overflowLayout: OverflowLayoutResult;
-  readonly ledgerParagraphBlocks: readonly ProjectedDocxBlock[];
+  readonly projection: DocxLedgerProjectionResult;
   readonly composedReport: IdmlInspectionReport;
   readonly targetStoryId: string;
   readonly expectedPlanRevision: number;
@@ -190,7 +183,7 @@ function validateComposedIdmlOverflowLayout(input: {
 }): void {
   const {
     overflowLayout,
-    ledgerParagraphBlocks,
+    projection,
     composedReport,
     targetStoryId,
     expectedPlanRevision,
@@ -198,13 +191,7 @@ function validateComposedIdmlOverflowLayout(input: {
     orderedFrameIds,
   } = input;
 
-  const expectedSourceTextHash = computeOverflowSourceTextHash(
-    ledgerParagraphBlocks.map((b) => ({
-      sourceBlockId: b.ledgerBlockId,
-      orderIndex: b.orderIndex,
-      text: b.text,
-    })),
-  );
+  const expectedSourceTextHash = computeOverflowSourceTextHash(projection.flowBlocks);
   const validated = validateOverflowLayoutBinding(overflowLayout, {
     expectedStoryId: targetStoryId,
     expectedSourceTextHash,
@@ -476,7 +463,7 @@ export async function runComposedIdmlPreDispatchGate(input: {
     requiresApproval: true,
   }, effectiveContext);
 
-  const ledgerParagraphBlocks = await validateDocxParagraphLedger(docxBuffer, docxStat, request.targetStoryId);
+  const projection = await validateDocxParagraphLedger(docxBuffer, docxStat, request.targetStoryId);
   const composedReport = await inspectIdmlBuffer(composedIdmlBuffer, {
     fileId: `composed-${composedIdmlStat.sha256.slice(0, 12)}`,
     fileName: path.basename(composedIdmlStat.canonicalPath),
@@ -490,7 +477,7 @@ export async function runComposedIdmlPreDispatchGate(input: {
   if (guards.overflowLayout !== undefined) {
     validateComposedIdmlOverflowLayout({
       overflowLayout: guards.overflowLayout,
-      ledgerParagraphBlocks,
+      projection,
       composedReport,
       targetStoryId: request.targetStoryId,
       expectedPlanRevision: guards.expectedOverflowPlanRevision ?? guards.currentPlanVersion,
@@ -506,13 +493,16 @@ export async function runComposedIdmlPreDispatchGate(input: {
     maxSingleEntryUncompressedBytes: 25 * 1024 * 1024,
     maxEntries: 1500,
     maxCompressionRatio: 120,
+  }, {
+    entryFilter: (entry) => entry.path === targetStory.filePath,
+    copyStoreEntries: false,
   });
   const storyEntry = entries.get(targetStory.filePath);
   if (!storyEntry) throw new Error(`COMPOSED_IDML_STORY_MISSING: "${targetStory.filePath}" not found in IDML archive.`);
   const idmlParagraphs = extractStoryParagraphsFromXml(storyEntry.buffer.toString('utf8'));
-  assertIdmlParagraphsMatchLedger(idmlParagraphs, ledgerParagraphBlocks, request.targetStoryId);
+  assertIdmlParagraphsMatchLedger(idmlParagraphs, projection.blocks, request.targetStoryId);
 
-  const expectedBlocks = ledgerParagraphBlocks.map((b, idx) => ({
+  const expectedBlocks = projection.blocks.map((b, idx) => ({
     text: b.text,
     styleName: idmlParagraphs[idx]!.paragraphStyleId || null,
   }));

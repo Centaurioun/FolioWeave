@@ -10,19 +10,11 @@ import {
   StructuredArticle,
   VersionedIssuePlan,
   VersionedIssuePlanSchema,
+  classifyEditorialSlotRole,
   collapseStyleName,
 } from '../../contracts/src/index.ts';
 
 export const UNASSIGNED_ARCHETYPE_ID = 'unassigned-archetype' as const;
-
-const IDML_PARAGRAPH_STYLE_SLOT_RULES: ReadonlyArray<{ pattern: RegExp; slot: string }> = [
-  { pattern: /caption|altyazi|resimalti|fotografalti|cutline/, slot: 'caption' },
-  { pattern: /subtitle|subhead|dek|deck|spot|altbaslik/, slot: 'subtitle' },
-  { pattern: /heading|arabaslik/, slot: 'heading' },
-  { pattern: /headline|title|baslik/, slot: 'headline' },
-  { pattern: /byline|author|yazar|imza/, slot: 'byline' },
-  { pattern: /quote|alinti/, slot: 'pullQuote' },
-];
 
 function groupBy<T>(
   items: readonly T[],
@@ -58,9 +50,8 @@ function deriveExpectedSlotsForSpread(
     if (!stories) continue;
     for (const story of stories) {
       for (const styleName of story.appliedParagraphStyles) {
-        const normalized = normalizeSlot(styleName);
-        const matched = IDML_PARAGRAPH_STYLE_SLOT_RULES.find(({ pattern }) => pattern.test(normalized));
-        if (matched) expectedSlots.add(matched.slot);
+        const role = classifyEditorialSlotRole(styleName, { includeBody: false });
+        if (role) expectedSlots.add(role);
       }
     }
   }
@@ -479,6 +470,12 @@ export function applyIssuePlanUpdate(
     );
   }
 
+  if (patch.status === 'native-verified') {
+    throw new Error(
+      'FABRICATED_NATIVE_FIT_REJECTED: Offline issue planner cannot produce a "native-verified" issue plan without authorized Adobe InDesign execution.'
+    );
+  }
+
   const candidate: VersionedIssuePlan = {
     ...existing,
     issueTitle: patch.issueTitle ?? existing.issueTitle,
@@ -549,6 +546,7 @@ export {
 } from './page-fit.ts';
 export {
   type BudgetOptimizationInput,
+  type ExistingArticleBinding,
   computeParityPadding,
   computePlacementSchedule,
   validateAndOptimizeIssueBudget,

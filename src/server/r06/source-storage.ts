@@ -1,3 +1,4 @@
+import {printImageType,validPrintSignature} from '../print-images.ts';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import {
@@ -14,7 +15,11 @@ import {
 } from 'node:fs';
 import {
   DesignProfile,
+  ISSUE_TITLE_MAX_LENGTH,
+  normalizeBoundedDisplayText,
+  PROJECT_NAME_MAX_LENGTH,
   ProjectRecord,
+  PUBLICATION_TITLE_MAX_LENGTH,
   SCHEMA_VERSION,
   StructuredArticle,
   UploadedFileRecord,
@@ -150,11 +155,13 @@ export function validateIncomingSourceFile(
 ): { sanitizedName: string; lower: string } {
   const sanitizedName = sanitizeFilename(originalName);
   const lower = sanitizedName.toLowerCase();
-  if (!/\.(idml|zip|docx|pdf|png|jpe?g|indt|indd)$/.test(lower)) {
+  if (!/\.(idml|zip|docx|pdf|png|jpe?g|tiff?|psd|ai|eps|indt|indd)$/.test(lower)) {
     throw new Error(
       `DESTEKLENMEYEN_DOSYA_TURU: "${sanitizedName}" kabul edilmedi. İzin verilen türler: .idml, .docx, .pdf, .png, .jpg, .indd.`,
     );
   }
+  const printMime=printImageType(lower);
+  if(printMime && !validPrintSignature(printMime,buffer)) throw Error('INVALID_PRINT_IMAGE_SIGNATURE');
   assertValidMagicSignature({ lower, buffer });
   return { sanitizedName, lower };
 }
@@ -432,12 +439,26 @@ export function buildCleanProjectRecords(input: {
   emptyCleanProfile: DesignProfile;
   initialPlan: VersionedIssuePlan;
 } {
+  const trimmedName = typeof input.name === 'string' ? input.name.trim() : '';
+  if (!trimmedName) {
+    throw new Error('Proje adı (name) zorunludur.');
+  }
+  if (trimmedName.length > PROJECT_NAME_MAX_LENGTH) {
+    throw new Error(`Proje adı (name) en fazla ${PROJECT_NAME_MAX_LENGTH} karakter olabilir.`);
+  }
+  const trimmedPublicationTitle = typeof input.publicationTitle === 'string' ? input.publicationTitle.trim() : '';
+  if (!trimmedPublicationTitle) {
+    throw new Error('Yayın/dergi adı (publicationTitle) zorunludur.');
+  }
+  if (trimmedPublicationTitle.length > PUBLICATION_TITLE_MAX_LENGTH) {
+    throw new Error(`Yayın/dergi adı (publicationTitle) en fazla ${PUBLICATION_TITLE_MAX_LENGTH} karakter olabilir.`);
+  }
   const projectId = `proj-${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   const record: ProjectRecord = {
     projectId,
-    name: input.name.trim(),
-    publicationTitle: input.publicationTitle.trim(),
+    name: trimmedName,
+    publicationTitle: trimmedPublicationTitle,
     issnOrCode: input.issnOrCode?.trim() || undefined,
     createdAt: now,
     isSampleData: false,
@@ -469,7 +490,7 @@ export function buildCleanProjectRecords(input: {
     planId: `plan-${projectId}-01`,
     projectId,
     publicationId: `pub-${projectId}`,
-    issueTitle: `${record.publicationTitle} — Yeni Sayı Taslağı`,
+    issueTitle: normalizeBoundedDisplayText(`${record.publicationTitle} — Yeni Sayı Taslağı`, ISSUE_TITLE_MAX_LENGTH),
     issueNumber: '1',
     version: 1,
     updatedAt: now,

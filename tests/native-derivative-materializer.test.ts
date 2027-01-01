@@ -22,7 +22,7 @@ test('materializes a byte-identical IDML derivative with verified private file i
   try {
     const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
     const f = fixture(bytes);
-    const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs, { recordMaterialization: async record => { f.records.push(record); } });
+    const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs, { recordMaterialization: async record => { f.records.push(record); } }, { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' } });
     const result = await materializer.materialize('art_22222222-2222-4222-8222-222222222222');
     assert.deepEqual(await readFile(result.absolutePath), bytes);
     assert.equal(result.sha256, sha(bytes));
@@ -48,7 +48,7 @@ test('refuses invalid IDs, wrong lineage, unsuccessful jobs, and non-IDML bytes'
       ['art_22222222-2222-4222-8222-222222222222', fixture(bytes, { sourceArtifactId: 'art_33333333-3333-4333-8333-333333333333' })],
       ['art_22222222-2222-4222-8222-222222222222', fixture(Buffer.from('not idml'))],
     ] as const) {
-      const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs, { recordMaterialization: async r => { f.records.push(r); } });
+      const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs, { recordMaterialization: async r => { f.records.push(r); } }, { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' } });
       await assert.rejects(materializer.materialize(id));
     }
   } finally { await rm(root, { recursive: true, force: true }); }
@@ -59,7 +59,7 @@ test('retains published file and refuses on provenance persistence failure', asy
   try {
     const bytes = await buildSyntheticIdmlBuffer('minimal-valid');
     const f = fixture(bytes);
-    const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs, { recordMaterialization: async () => { throw Error('manifest unavailable'); } });
+    const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs, { recordMaterialization: async () => { throw Error('manifest unavailable'); } }, { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' } });
     await assert.rejects(materializer.materialize('art_22222222-2222-4222-8222-222222222222'), /manifest unavailable/);
     const entries = await readdir(root);
     assert.equal(entries.filter(name => name.endsWith('.idml')).length, 1);
@@ -76,7 +76,7 @@ test('removes only its own temporary file after pre-publication write, chmod, or
       const f = fixture(bytes);
       const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs,
         { recordMaterialization: async record => { f.records.push(record); } },
-        { fault: async (point) => { if (point === faultPoint) throw new Error(`INJECT_${faultPoint}`); } });
+        { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' }, fault: async (point) => { if (point === faultPoint) throw new Error(`INJECT_${faultPoint}`); } });
       await assert.rejects(materializer.materialize('art_22222222-2222-4222-8222-222222222222'), new RegExp(`INJECT_${faultPoint}`));
       assert.deepEqual(await readdir(root), [], `${faultPoint} must not leave an unpublished temp or published file`);
       assert.equal(f.records.length, 0, `${faultPoint} must not publish manifest state`);
@@ -92,7 +92,7 @@ test('does not remove a replacement occupying the temporary path after an inject
     const replacement = Buffer.from('replacement owned by another actor');
     const materializer = new NativeDerivativeMaterializer(root, f.artifacts, f.jobs,
       { recordMaterialization: async record => { f.records.push(record); } },
-      { fault: async (point, tempPath) => {
+      { fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' }, fault: async (point, tempPath) => {
         if (point !== 'after-temp-write') return;
         await rename(tempPath, `${tempPath}.moved`);
         await writeFile(tempPath, replacement, { mode: 0o600 });

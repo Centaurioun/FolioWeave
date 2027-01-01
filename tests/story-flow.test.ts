@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { planWholeIssue } from '../packages/issue-planner/src/whole-issue-planner.ts';
-import { analyzeStoryFlows, planStoryContinuation } from '../packages/story-flow/src/index.ts';
+import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, planStoryContinuation, solveOverflowLayout } from '../packages/story-flow/src/index.ts';
 import { digestIssueCompositionProposal, SCHEMA_VERSION, type StructuredArticle, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
 
 async function threadedReport() {
@@ -555,4 +555,75 @@ test('continuation planning retains whole-issue section page budgets when caller
   }));
   assert.equal(result.status, 'refused');
   assert.ok(result.diagnostics.some((item) => item.code === 'section-budget-exceeded'));
+});
+
+test('solveOverflowLayout preserves Story Flow head-to-tail order when initialFrames arrive reversed and avoids reserved archive IDs', async () => {
+  const report = await threadedReport();
+  const flow = analyzeStoryFlows(report).find((entry) => entry.storyId === 'u500');
+  assert.ok(flow && flow.status === 'verified-structural-chain');
+  assert.ok(flow.orderedFrameIds.length >= 2);
+
+  const storyFrames = report.textFrames.filter((frame) => frame.parentStoryId === 'u500' && frame.isVisible);
+  const reversedFrames = [...storyFrames].reverse();
+  const reservedFrameIds = report.textFrames.map((frame) => frame.frameId);
+  const reservedPageIds = report.spreads.flatMap((spread) => spread.pages.map((page) => page.pageId));
+  const reservedSpreadIds = report.spreads.map((spread) => spread.spreadId);
+
+  const solved = solveOverflowLayout({
+    storyId: 'u500',
+    blocks: Array.from({ length: 5 }, (_, idx) => ({
+      sourceBlockId: `block-${idx + 1}`,
+      orderIndex: idx,
+      role: 'body' as const,
+      text: `Türkçe makale paragrafı ${idx + 1}: İstanbul, İzmir, Çanakkale ve Şanlıurfa üzerinden uzun metin akışı testi. `.repeat(2),
+      styleName: 'Body',
+      headingLevel: null,
+    })),
+    initialFrames: reversedFrames.map((frame, idx) => ({
+      frameId: frame.frameId,
+      pageIndex: idx,
+      pageId: frame.pageId ?? 'p30',
+      spreadId: frame.spreadId,
+      widthPt: 200,
+      heightPt: 90,
+      columnCount: 1,
+      columnGutterPt: 12,
+    })),
+    existingLinks: reversedFrames.map((frame) => ({
+      frameId: frame.frameId,
+      previousFrameId: frame.previousFrameId,
+      nextFrameId: frame.nextFrameId,
+    })),
+    typography: DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
+    existingTotalPageCount: report.counts.pages,
+    reservedFrameIds: [...reservedFrameIds, 'cont-u500-frame-1'],
+    reservedPageIds: [...reservedPageIds, 'cont-u500-page-1'],
+    reservedSpreadIds: [...reservedSpreadIds, 'cont-u500-spread-1'],
+    policy: {
+      allowFrameExpansion: false,
+      allowPageExpansion: true,
+      maxContinuationFrames: 0,
+      maxContinuationPages: 8,
+      targetPageBudget: report.counts.pages + 8,
+      templatePageGeometry: {
+        pageWidthPt: 595,
+        pageHeightPt: 842,
+        frameWidthPt: 200,
+        frameHeightPt: 90,
+        columnCount: 1,
+        columnGutterPt: 12,
+      },
+    },
+  });
+
+  assert.equal(solved.status, 'fit');
+  assert.equal(solved.threadCheck.status, 'verified-structural-chain');
+  assert.deepEqual(
+    solved.binding.orderedFrameIds.slice(0, flow.orderedFrameIds.length),
+    flow.orderedFrameIds
+  );
+  assert.ok(solved.generatedFrames.length >= 1);
+  assert.equal(solved.generatedFrames[0]!.frameId, 'cont-u500-frame-2');
+  assert.equal(solved.generatedPages[0]!.pageId, 'cont-u500-page-2');
+  assert.equal(solved.generatedPages[0]!.spreadId, 'cont-u500-spread-2');
 });

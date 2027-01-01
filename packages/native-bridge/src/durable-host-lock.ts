@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 
@@ -123,6 +122,26 @@ export class HostLockStateError extends Error {
   }
 }
 
+export interface HostRecoveryBarrierErrorOptions {
+  readonly stage: string;
+  readonly reason: string;
+  readonly details?: Record<string, unknown>;
+}
+
+export class HostRecoveryBarrierError extends Error {
+  readonly stage: string;
+  readonly reason: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(message: string, options: HostRecoveryBarrierErrorOptions) {
+    super(message);
+    this.name = 'HostRecoveryBarrierError';
+    this.stage = options.stage;
+    this.reason = options.reason;
+    this.details = options.details;
+  }
+}
+
 // Internal handoff. Reconciliation callbacks run outside the mutation guard,
 // and their decisions are checked against the original file identity on return.
 class StaleLockDecisionRequired extends Error {
@@ -202,6 +221,14 @@ async function normalizeAllowedSystemPrefix(absolutePath: string): Promise<strin
   return absolutePath;
 }
 
+function getErrnoCode(err: unknown): string | undefined {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
 async function assertNoUnsafeSymlinkPrefix(targetDir: string): Promise<void> {
   const resolved = path.resolve(targetDir);
   const root = path.parse(resolved).root;
@@ -212,8 +239,8 @@ async function assertNoUnsafeSymlinkPrefix(targetDir: string): Promise<void> {
     let st;
     try {
       st = await lstat(current);
-    } catch (err: any) {
-      if (err?.code === 'ENOENT') {
+    } catch (err: unknown) {
+      if (getErrnoCode(err) === 'ENOENT') {
         break;
       }
       throw err;
@@ -266,8 +293,8 @@ async function verifyLockFileIdentityAndLockId(
   expectedIdentity: LockFileIdentity | undefined,
   expectedLockId: string,
 ): Promise<LockFileVerificationResult> {
-  const before = await lstat(lockFilePath).catch((err: any) => {
-    if (err?.code === 'ENOENT') return null;
+  const before = await lstat(lockFilePath).catch((err: unknown) => {
+    if (getErrnoCode(err) === 'ENOENT') return null;
     throw err;
   });
   if (!before) {
@@ -283,9 +310,9 @@ async function verifyLockFileIdentityAndLockId(
   let handle;
   try {
     handle = await open(lockFilePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') return 'missing';
-    if (err?.code === 'ELOOP') return 'unsafe';
+  } catch (err: unknown) {
+    if (getErrnoCode(err) === 'ENOENT') return 'missing';
+    if (getErrnoCode(err) === 'ELOOP') return 'unsafe';
     throw err;
   }
 
@@ -427,8 +454,8 @@ export class DurableHostLockHandle {
         };
       }
       if (verification === 'match') {
-        await unlink(this._lockFilePath).catch((err: any) => {
-          if (err?.code !== 'ENOENT') throw err;
+        await unlink(this._lockFilePath).catch((err: unknown) => {
+          if (getErrnoCode(err) !== 'ENOENT') throw err;
         });
       }
     } finally {
@@ -523,9 +550,9 @@ export function probeProcessState(pid: number): ProcessProbeState {
   try {
     process.kill(pid, 0);
     return 'alive';
-  } catch (err: any) {
-    if (err?.code === 'ESRCH') return 'dead';
-    if (err?.code === 'EPERM') return 'alive';
+  } catch (err: unknown) {
+    if (getErrnoCode(err) === 'ESRCH') return 'dead';
+    if (getErrnoCode(err) === 'EPERM') return 'alive';
     return 'unknown';
   }
 }
@@ -564,10 +591,7 @@ function isValidHostLockPayload(value: unknown): value is HostLockPayload {
 }
 
 export function resolveMachineWideLockFilePath(): string {
-  if (process.env.FOLIOWEAVE_HOST_LOCK_PATH) {
-    return path.resolve(process.env.FOLIOWEAVE_HOST_LOCK_PATH);
-  }
-  return path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock');
+  return COORDINATED_HOST_LOCK_PATH;
 }
 
 export function resolveDefaultLockFilePath(workspaceRoot?: string): string {
@@ -743,8 +767,8 @@ async function acquireDurableHostLockInternal(
     const directory = await open(lockDir, fsConstants.O_RDONLY);
     try { await directory.sync(); } finally { await directory.close(); }
     return new DurableHostLockHandle(initialPayload, lockFilePath, heartbeatIntervalMs, fileIdentity);
-  } catch (err: any) {
-    if (err?.code !== 'EEXIST') {
+  } catch (err: unknown) {
+    if (getErrnoCode(err) !== 'EEXIST') {
       throw err;
     }
   }
@@ -894,12 +918,21 @@ async function escalateLockOnPrimaryError(
   previousState: ReservationState,
   err: unknown,
 ): Promise<void> {
+  const isBarrierError = err instanceof HostRecoveryBarrierError;
+  const transitionDetails: Record<string, unknown> = isBarrierError
+    ? {
+        error: err.message,
+        stage: err.stage,
+        reason: err.reason,
+        ...(err.details ? { barrierDetails: err.details } : {}),
+      }
+    : { error: String(err) };
   try {
     if (lock.state === 'dispatched' || lock.state === 'response-received') {
-      await lock.transitionState('unknown-outcome', { error: String(err) });
+      await lock.transitionState('unknown-outcome', transitionDetails);
     }
     if (lock.state === 'unknown-outcome') {
-      await lock.transitionState('reconciliation-required', { error: String(err) });
+      await lock.transitionState('reconciliation-required', transitionDetails);
     }
   } catch (transErr) {
     // Preserve original error and retain escalation failure as secondary diagnostics.
@@ -932,7 +965,7 @@ export async function withDurableHostLock<T>(
     const previousState = lock.state;
     if (previousState === 'reconciliation-required') {
       retainLockOnError = true;
-    } else if (isPostDispatchLockState(previousState)) {
+    } else if (err instanceof HostRecoveryBarrierError || isPostDispatchLockState(previousState)) {
       retainLockOnError = true;
       await escalateLockOnPrimaryError(lock, previousState, err);
     }
