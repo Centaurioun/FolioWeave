@@ -71,6 +71,7 @@ import {
   createLoopbackOriginGuards,
   createReadOnlyApiGate,
   isApiRequestPath,
+  createCanonicalApiPathMiddleware,
   installWriterRouteWrapper,
 } from './r01/server-security-middleware.ts';
 
@@ -326,6 +327,7 @@ function configureExpressApp(params: {
   };
   const wrapWriterRoute = installWriterRouteWrapper(app, repository, readOnly);
 
+  app.use(createCanonicalApiPathMiddleware());
   app.use(createApiAuthMiddleware({
     localApiToken,
     bootSecret,

@@ -7,7 +7,7 @@ import type { Express } from 'express';
 import test from 'node:test';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { digestIssueCompositionProposal, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
-import { applyIssuePlanUpdate, planWholeIssue } from '../packages/issue-planner/src/index.ts';
+import { applyIssuePlanUpdate, estimateHeuristicPageRange, planWholeIssue, UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows } from '../packages/story-flow/src/index.ts';
 import { createLeasedTestProjectRepository } from './helpers/project-repository.ts';
 import { createAppServer } from '../server.ts';
@@ -371,4 +371,104 @@ test('Story Flow analysis rejects stale report identity instead of serving it as
   const response = await postAnalysis(context);
 
   assert.equal(response.status, 409);
+});
+
+test('continuation accepts UI-authored plans with single-archetype picks, unlocked reordering, and mixed Turkish section labels without sectionConstraints', async (t) => {
+  const context = await makeContext(t);
+  const secondDocx = await context.repository.ingestBuffer(
+    context.project.projectId,
+    'second-article.docx',
+    await buildSyntheticDocxBuffer('simple-article'),
+    false,
+  );
+  assert.ok(secondDocx.article);
+  const snapshot = context.repository.getWorkspaceSnapshot(context.project.projectId)!;
+  const current = context.repository.getIssuePlan(context.plan.planId)!;
+  const primaryArch = snapshot.archetypes[0];
+  const secondaryArch = snapshot.archetypes[1] ?? snapshot.archetypes[0];
+  assert.ok(primaryArch);
+
+  // Simulate IssuePlannerView authoring: single-element archetypeCandidates,
+  // unlocked manual reordering (secondDocx first, bound article second),
+  // and distinct Turkish sectionLabel values without sectionConstraints.
+  const { sectionConstraints: _omittedSectionConstraints, ...currentWithoutSections } = current;
+  const uiEditedPlan: VersionedIssuePlan = {
+    ...currentWithoutSections,
+    version: current.version + 1,
+    updatedAt: '2026-11-08T12:00:00.000Z',
+    articles: [
+      {
+        articleId: secondDocx.article.articleId,
+        position: 1,
+        sectionLabel: 'Işık & Şehir Notları',
+        archetypeCandidates: [secondaryArch ? secondaryArch.archetypeId : UNASSIGNED_ARCHETYPE_ID],
+        estimatedPages: estimateHeuristicPageRange(secondDocx.article, secondaryArch),
+        targetIssueFileId: null,
+        targetStoryId: null,
+        bindingStatus: 'unassigned',
+        locked: false,
+        reviewRequired: true,
+      },
+      {
+        articleId: context.article.articleId,
+        position: 2,
+        sectionLabel: 'İstanbul Özel Dosyası',
+        archetypeCandidates: [primaryArch.archetypeId],
+        estimatedPages: estimateHeuristicPageRange(context.article, primaryArch),
+        targetIssueFileId: context.idml.fileId,
+        targetStoryId: context.storyId,
+        bindingStatus: 'confirmed',
+        locked: false,
+        reviewRequired: true,
+      },
+    ],
+  };
+  context.repository.saveIssuePlan(uiEditedPlan);
+  const before = context.repository.getIssuePlan(uiEditedPlan.planId);
+
+  const response = await postContinuation({ ...context, plan: uiEditedPlan }, {
+    expectedPlanVersion: uiEditedPlan.version,
+  });
+
+  assert.equal(response.status, 200, await response.clone().text());
+  const payload = await response.json() as {
+    result: {
+      status: string;
+      nativeLayoutVerified: false;
+      alternatives: Array<{ kind: string; budgetImpact: { pageDelta: number } }>;
+      diagnostics: Array<{ code: string }>;
+    };
+  };
+  assert.equal(payload.result.status, 'proposed', JSON.stringify(payload.result.diagnostics));
+  assert.equal(payload.result.nativeLayoutVerified, false);
+  assert.deepEqual(payload.result.alternatives.map((item) => item.kind), [
+    'preserve-existing-threading',
+    'review-required-continuation-page',
+  ]);
+  assert.equal(payload.result.alternatives[1].budgetImpact.pageDelta, 1);
+  // Strictly read-only: persisted plan must remain unchanged
+  assert.deepEqual(context.repository.getIssuePlan(uiEditedPlan.planId), before);
+
+  // Tampering estimatedPages.max on the UI-edited plan without a matching archetype change
+  // must still fail closed with whole-issue-schedule-mismatch.
+  const tamperedPlan: VersionedIssuePlan = {
+    ...uiEditedPlan,
+    version: uiEditedPlan.version + 1,
+    articles: uiEditedPlan.articles.map((item) =>
+      item.articleId === context.article.articleId
+        ? { ...item, estimatedPages: { ...item.estimatedPages, max: item.estimatedPages.max + 2 } }
+        : item
+    ),
+  };
+  context.repository.saveIssuePlan(tamperedPlan);
+  const tamperedResponse = await postContinuation({ ...context, plan: tamperedPlan }, {
+    expectedPlanVersion: tamperedPlan.version,
+  });
+  assert.equal(tamperedResponse.status, 200);
+  const tamperedPayload = await tamperedResponse.json() as {
+    result: { status: string; alternatives: unknown[]; diagnostics: Array<{ code: string }> };
+  };
+  assert.equal(tamperedPayload.result.status, 'refused');
+  assert.deepEqual(tamperedPayload.result.alternatives, []);
+  assert.ok(tamperedPayload.result.diagnostics.some((diagnostic) => diagnostic.code === 'whole-issue-schedule-mismatch'));
 });

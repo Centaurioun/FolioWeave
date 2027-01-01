@@ -155,6 +155,16 @@ export const IdmlSpreadRecordSchema = z.object({
       worldBounds: IdmlGeometryBoundsSchema.nullable().optional(),
       coordinateFrame: z.enum(['raw-object', 'spread-world']).optional(),
       polygon: z.array(z.object({ x: z.number(), y: z.number() })).nullable().optional(),
+      itemTransform: z.string().nullable().optional(),
+      marginsPt: z
+        .object({
+          top: z.number(),
+          right: z.number(),
+          bottom: z.number(),
+          left: z.number(),
+        })
+        .nullable()
+        .optional(),
     })
   ),
   textFrameIds: z.array(z.string()),

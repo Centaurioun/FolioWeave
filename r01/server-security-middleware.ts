@@ -309,3 +309,13 @@ export function createApiErrorHandler(): express.ErrorRequestHandler {
     return res.status(statusCode).json({ error: code });
   };
 }
+export function createCanonicalApiPathMiddleware(): express.RequestHandler {
+  return (req, res, next) => {
+    if (!isApiRequestPath(req)) return next();
+    if (req.path !== '/api' && !req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(400).json({ error: 'API_PATH_CASE_INVALID' });
+    }
+    return next();
+  };
+}

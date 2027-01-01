@@ -18,6 +18,7 @@ import {
 import {
   discoverIdmlArchive,
   parseDesignMapAndLayers,
+  parseDocumentMargins,
   parseIdmlResources,
 } from './r08/archive-discovery.ts';
 import { resolveSpreadsAndFrames } from './r08/spread-frame-resolution.ts';
@@ -215,6 +216,11 @@ async function buildUncachedIdmlArchiveSession(
   const xmlParser = createSafeXmlParser(IDML_XML_PARSER_OPTIONS);
   const { findings, addFinding } = createFindingRecorder();
   const designMap = parseDesignMapAndLayers(archive.validatedXmlDocs, xmlParser, addFinding);
+  const documentMarginsPt = parseDocumentMargins(
+    archive.validatedXmlDocs,
+    designMap.declaredPreferencesRefs,
+    xmlParser
+  );
   const resolvedSpreads = resolveSpreadsAndFrames({
     zipManifest: archive.zipManifest,
     declaredSpreadRefs: designMap.declaredSpreadRefs,
@@ -222,6 +228,7 @@ async function buildUncachedIdmlArchiveSession(
     rawFiles: archive.validatedXmlDocs,
     xmlParser,
     layerVisibility: designMap.layerVisibility,
+    documentMarginsPt,
     addFinding,
   });
   const { stories, storyMap } = classifyIdmlStories({

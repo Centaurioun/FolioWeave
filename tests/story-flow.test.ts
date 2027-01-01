@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
-import { planWholeIssue } from '../packages/issue-planner/src/whole-issue-planner.ts';
+import { estimateHeuristicPageRange, planWholeIssue, projectWholeIssueScheduleFromPlan, UNASSIGNED_ARCHETYPE_ID } from '../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, DEFAULT_TURKISH_TYPOGRAPHY_LOCK, planStoryContinuation, solveOverflowLayout } from '../packages/story-flow/src/index.ts';
 import { digestIssueCompositionProposal, SCHEMA_VERSION, type StructuredArticle, type VersionedIssuePlan } from '../packages/contracts/src/index.ts';
 
@@ -626,4 +626,119 @@ test('solveOverflowLayout preserves Story Flow head-to-tail order when initialFr
   assert.equal(solved.generatedFrames[0]!.frameId, 'cont-u500-frame-2');
   assert.equal(solved.generatedPages[0]!.pageId, 'cont-u500-page-2');
   assert.equal(solved.generatedPages[0]!.spreadId, 'cont-u500-spread-2');
+});
+
+test('projectWholeIssueScheduleFromPlan preserves editorial order, single archetype picks, and tr-TR fallback section IDs', async () => {
+  const report = await threadedReport();
+  const artA = article({ articleId: 'art-a', title: 'Birinci Yazı', editorialType: 'essay' });
+  const artB = article({ articleId: 'art-b', title: 'İkinci Yazı', editorialType: 'essay' });
+  const artC = article({ articleId: 'art-c', title: 'Üçüncü Yazı', editorialType: 'essay' });
+  const arch1 = {
+    schemaVersion: SCHEMA_VERSION,
+    archetypeId: 'arch-essay-1',
+    label: 'Deneme 1',
+    description: 'Tek sütun deneme',
+    sourceEvidence: [{ issueId: 'issue-1', pageIndex: 0, sourceFileHash: '1'.repeat(64) }],
+    contentRole: 'essay' as const,
+    expectedSlots: ['headline', 'body'],
+    hardConstraints: [],
+    softConstraints: [],
+    adjustableGeometry: true,
+    confidence: null,
+    status: 'approved' as const,
+  };
+  const plan: VersionedIssuePlan = {
+    schemaVersion: SCHEMA_VERSION,
+    planId: 'plan-ui-edited',
+    projectId: 'project-1',
+    publicationId: 'publication-1',
+    issueTitle: 'Editör Tarafından Düzenlenmiş Sayı',
+    issueNumber: '12',
+    version: 3,
+    updatedAt: '2026-11-08T00:00:00.000Z',
+    status: 'proposed',
+    targetPageBudget: 24,
+    articles: [
+      {
+        articleId: artB.articleId,
+        position: 1,
+        sectionLabel: 'İSTANBUL Özel',
+        archetypeCandidates: [arch1.archetypeId],
+        estimatedPages: estimateHeuristicPageRange(artB, arch1),
+        targetIssueFileId: report.fileId,
+        targetStoryId: 'u500',
+        bindingStatus: 'confirmed',
+        locked: false,
+        reviewRequired: true,
+      },
+      {
+        articleId: artA.articleId,
+        position: 2,
+        sectionLabel: 'IŞIK Dosyası',
+        archetypeCandidates: [UNASSIGNED_ARCHETYPE_ID],
+        estimatedPages: estimateHeuristicPageRange(artA),
+        targetIssueFileId: null,
+        targetStoryId: null,
+        bindingStatus: 'unassigned',
+        locked: false,
+        reviewRequired: true,
+      },
+      {
+        articleId: artC.articleId,
+        position: 3,
+        sectionLabel: 'İSTANBUL Özel',
+        archetypeCandidates: [arch1.archetypeId],
+        estimatedPages: estimateHeuristicPageRange(artC, arch1),
+        targetIssueFileId: null,
+        targetStoryId: null,
+        bindingStatus: 'unassigned',
+        locked: false,
+        reviewRequired: true,
+      },
+    ],
+    createdBy: 'user-or-ai-proposal',
+    nativeLayoutVerified: false,
+    isSampleData: false,
+  };
+
+  const projected = projectWholeIssueScheduleFromPlan({
+    plan,
+    articles: [artA, artB, artC],
+    fallbackArchetypes: [arch1],
+    knownArticleIds: new Set([artA.articleId, artB.articleId, artC.articleId]),
+    knownArchetypeIds: new Set([arch1.archetypeId]),
+    inspectedIdmlByFileId: new Map([[report.fileId, report]]),
+  });
+
+  assert.deepEqual(projected.placements.map((p) => p.articleId), [artB.articleId, artA.articleId, artC.articleId]);
+  assert.deepEqual(projected.placements.map((p) => p.archetypeCandidates), [
+    [arch1.archetypeId],
+    [UNASSIGNED_ARCHETYPE_ID],
+    [arch1.archetypeId],
+  ]);
+  assert.equal(projected.sections.length, 3);
+  assert.match(projected.sections[0].sectionId, /istanbul-özel$/);
+  assert.match(projected.sections[1].sectionId, /ışık-dosyası$/);
+  assert.match(projected.sections[2].sectionId, /istanbul-özel-2$/);
+  assert.equal(projected.nativeLayoutVerified, false);
+
+  const continuation = await planStoryContinuation(await continuationInput(report, {
+    article: artB,
+    plan,
+    wholeIssueResult: { ...projected, plan },
+  }));
+  assert.equal(continuation.status, 'proposed', JSON.stringify(continuation.diagnostics));
+  assert.equal(continuation.alternatives.length, 2);
+
+  // Unknown archetype must fail closed
+  const badPlan: VersionedIssuePlan = {
+    ...plan,
+    articles: plan.articles.map((item, idx) => idx === 0 ? { ...item, archetypeCandidates: ['unknown-arch'] } : item),
+  };
+  assert.throws(() => projectWholeIssueScheduleFromPlan({
+    plan: badPlan,
+    articles: [artA, artB, artC],
+    fallbackArchetypes: [arch1],
+    knownArchetypeIds: new Set([arch1.archetypeId]),
+  }), /MISSING_OR_UNSUPPORTED_ARCHETYPE/);
 });

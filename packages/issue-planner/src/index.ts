@@ -558,6 +558,10 @@ export {
   planWholeIssue,
   type WholeIssuePlanningInput,
 } from './whole-issue-planner.ts';
+export {
+  projectWholeIssueScheduleFromPlan,
+  type SavedPlanScheduleProjectionInput,
+} from './saved-plan-schedule.ts';
 // Note: layout-constraint-contract.ts and script-typography-checks.ts are Node/server-only
 // modules (they import `node:crypto`) and must be imported directly rather than re-exported
 // from this browser-imported barrel.

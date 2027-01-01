@@ -523,6 +523,18 @@ test('composes a synthetic output, reports its status, and reopens the completed
   expect(storyFlowA11y.violations).toEqual([]);
   expect(await readOnlySnapshot()).toBe(beforeStoryFlow);
 
+  const handoffButton = storyFlow.getByTestId('story-flow-handoff-review-required-continuation-page');
+  await expect(handoffButton).toBeVisible();
+  await handoffButton.click();
+  const handoffBanner = page.getByTestId('story-flow-continuation-banner');
+  await expect(handoffBanner).toBeVisible();
+  await expect(handoffBanner).toContainText('+1 sayfa');
+  await expect(handoffBanner).toContainText('salt okunurdur');
+  expect(await readOnlySnapshot()).toBe(beforeStoryFlow);
+  await handoffBanner.getByRole('button', { name: 'Bağlamı Kapat' }).click();
+  await expect(handoffBanner).toHaveCount(0);
+  expect(await readOnlySnapshot()).toBe(beforeStoryFlow);
+
   await openSection(page, /Mizanpaj Çalışma Alanı/);
   await page.getByRole('radio', { name: 'Tek makale' }).check();
   const storyMappings = page.getByLabel('Etkin Story');
