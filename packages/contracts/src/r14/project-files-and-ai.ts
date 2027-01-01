@@ -1,6 +1,13 @@
 import { z } from 'zod';
 import { SCHEMA_VERSION } from './schema-version.ts';
 import { EditorialContentRoleSchema } from './archetype-design-profile.ts';
+import {
+  AIProposalMatchStatusSchema,
+  createAIArticleProposalSchema,
+  type AIProposalMatchStatus,
+} from '../ai-proposal.ts';
+
+export { AIProposalMatchStatusSchema, type AIProposalMatchStatus };
 
 // ---------------------------------------------------------------------------
 // 7. PROJECT & FILE METADATA CONTRACTS
@@ -118,15 +125,9 @@ export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
 // 8. AI PROPOSAL CONTRACTS (Section 6.6 & 16)
 // ---------------------------------------------------------------------------
 
-export const AIArticleProposalSchema = z.object({
-  schemaVersion: z.literal(SCHEMA_VERSION),
-  articleId: z.string().min(1),
-  suggestedEditorialType: EditorialContentRoleSchema,
-  recommendedArchetypeIds: z.array(z.string().min(1)).min(1),
-  rationale: z.string().min(1),
-  confidence: z.number().min(0).max(1),
-  unknowns: z.array(z.string()),
-  reviewRequired: z.literal(true),
-});
+export const AIArticleProposalSchema = createAIArticleProposalSchema(
+  SCHEMA_VERSION,
+  EditorialContentRoleSchema,
+);
 
 export type AIArticleProposal = z.infer<typeof AIArticleProposalSchema>;

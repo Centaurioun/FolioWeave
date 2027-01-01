@@ -552,6 +552,7 @@ export default function App({ initialHealth }: AppProps) {
               aiAvailable={Boolean(health?.aiProvider.available)}
               aiNotice={health?.aiProvider.notice ?? ''}
               isBusy={isBusy}
+              onReviewArchetypes={() => requestNavigation('sayi-planlayici')}
             /></Suspense>
           )}
 

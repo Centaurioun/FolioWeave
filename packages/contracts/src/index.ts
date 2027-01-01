@@ -247,6 +247,7 @@ export {
   isConsistentUploadedFileProofKind,
   UploadedFileRecordSchema,
   ProjectRecordSchema,
+  AIProposalMatchStatusSchema,
   AIArticleProposalSchema,
   type CanonicalProofKind,
   type LegacyUploadedFileProofKind,
@@ -257,6 +258,7 @@ export {
   type UploadedFileRecord,
   type NormalizedUploadedFileRecord,
   type ProjectRecord,
+  type AIProposalMatchStatus,
   type AIArticleProposal,
 } from './r14/project-files-and-ai.ts';
 
