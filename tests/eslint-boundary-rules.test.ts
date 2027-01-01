@@ -102,3 +102,35 @@ test('ESLint boundary rules allow valid browser globals, type-only server import
   );
   assert.deepEqual(serverMessages, []);
 });
+
+test('ESLint boundary rules reject browser globals in r01/ server modules', async () => {
+  const topLevelMessages = await lintSynthetic(
+    'r01/__synthetic-browser-global__.ts',
+    'export const href = window.location.href;\nexport const title = document.title;\n',
+  );
+  assert.equal(
+    topLevelMessages.filter((m) => m.ruleId === 'no-restricted-globals' && m.severity === 2).length,
+    2,
+    `Expected 2 no-restricted-globals errors in r01/, got: ${JSON.stringify(topLevelMessages)}`,
+  );
+
+  const nestedMessages = await lintSynthetic(
+    'r01/neon106/__synthetic-browser-global__.ts',
+    [
+      'export const ua = navigator.userAgent;',
+      'export const token = localStorage.getItem("k");',
+      'export const isEl = (v: unknown) => v instanceof HTMLElement;',
+    ].join('\n'),
+  );
+  assert.equal(
+    nestedMessages.filter((m) => m.ruleId === 'no-restricted-globals' && m.severity === 2).length,
+    3,
+    `Expected 3 no-restricted-globals errors in r01/neon106/, got: ${JSON.stringify(nestedMessages)}`,
+  );
+
+  const validMessages = await lintSynthetic(
+    'r01/__synthetic-valid-server__.ts',
+    'export function formatRoute(id: string): string { return `/api/${id}`; }\n',
+  );
+  assert.deepEqual(validMessages, []);
+});
