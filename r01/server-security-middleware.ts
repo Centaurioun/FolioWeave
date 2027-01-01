@@ -174,8 +174,8 @@ function attachAutoPairedSession(
   return true;
 }
 
-export function isApiRequestPath(pathname: string): boolean {
-  const normalizedPath = pathname.toLowerCase();
+export function isApiRequestPath(req: express.Request): boolean {
+  const normalizedPath = req.path.toLowerCase();
   return normalizedPath === '/api' || normalizedPath.startsWith('/api/');
 }
 
@@ -208,7 +208,7 @@ export function createApiAuthMiddleware(params: {
 }): express.RequestHandler {
   const { isStandardLoopbackApiRequest, ...tokenDeps } = params;
   return (req, res, next) => {
-    if (!isApiRequestPath(req.path)) return next();
+    if (!isApiRequestPath(req)) return next();
     res.setHeader('Cache-Control', 'no-store');
     if (!isStandardLoopbackApiRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
@@ -289,7 +289,7 @@ export function installWriterRouteWrapper(
 
 export function createReadOnlyApiGate(): express.RequestHandler {
   return (req, res, next) => {
-    if (!isApiRequestPath(req.path)) return next();
+    if (!isApiRequestPath(req)) return next();
     if (READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path))) {
       return next();
     }
@@ -303,7 +303,7 @@ function hasPayloadTooLargeStatus(error: unknown): boolean {
 
 export function createApiErrorHandler(): express.ErrorRequestHandler {
   return (error, req, res, next) => {
-    if (!isApiRequestPath(req.path)) return next(error);
+    if (!isApiRequestPath(req)) return next(error);
     if (res.headersSent) return;
     res.setHeader('Cache-Control', 'no-store');
     if (isProjectWriterAuthorityError(error)) {
