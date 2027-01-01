@@ -14,15 +14,14 @@
     return /^(png|jpg|jpeg|pdf|ai|psd|tif|tiff|eps)$/.test(name.slice(prefix.length).toLowerCase());
   }
 
-  function extractLinkXmpString(link, prop) {
+  function verifyRequestedXmp(link, prop, expected, code) {
+    if (typeof expected === "undefined") return null;
+    var observed = null;
     try {
-      if (!link || !link.linkXmp) return null;
-      if (typeof link.linkXmp[prop] !== "string") return null;
-      var val = link.linkXmp[prop].replace(/^\s+|\s+$/g, "");
-      return val.length ? val.slice(0, 512) : null;
-    } catch (_eXmp) {
-      return null;
-    }
+      observed = link.linkXmp[prop];
+    } catch (_eXmp) {}
+    requireImage(typeof observed === "string" && observed === expected, code);
+    return observed;
   }
 
   function singleDocumentReady(docs) {
@@ -255,8 +254,8 @@
     var b = relativeBounds(box, task.page), g = relativeBounds(graphic, task.page);
     var cropBounds = measuredImageCrop(b, g, item.fit);
     var ppiPair = rt.extractEffectivePpiPair(graphic);
-    var captionText = extractLinkXmpString(current, "description");
-    var creditText = extractLinkXmpString(current, "author");
+    var captionText = verifyRequestedXmp(current, "description", item.captionText, "image-caption-mismatch");
+    var creditText = verifyRequestedXmp(current, "author", item.creditText, "image-credit-mismatch");
     var frameResult = {
       frameRef: item.frameRef,
       sha256: item.sha256,

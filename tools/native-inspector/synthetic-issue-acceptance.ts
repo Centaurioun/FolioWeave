@@ -1,10 +1,11 @@
-// node --import tsx tools/native-inspector/synthetic-issue-acceptance.ts [--native]
+// node --import tsx tools/native-inspector/synthetic-issue-acceptance.ts [--multi] [--native]
 // No arguments prepares a fresh synthetic issue. Only --native permits host dispatch.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { tmpdir } from 'node:os';
 import { crc32, deflateSync } from 'node:zlib';
 import JSZip from 'jszip';
 import { z } from 'zod';
@@ -16,6 +17,7 @@ import { isDirectEntrypoint } from '../../src/server/direct-entrypoint.ts';
 import { NativeStageRecordSchema, type NativeStageRecord } from '../../src/server/production/neon106/native-run-stages.ts';
 import { NativeDraftManifestSchema } from '../../src/server/production/native-draft-delivery.ts';
 import { RunSelection } from '../../src/server/production/run.ts';
+import { publicationInputs } from './synthetic-publication.ts';
 import type { DoctorReport } from '../setup-cli.ts';
 
 const stages = ['native_compose', 'native_reflow', 'native_image_qc', 'native_toc_convergence', 'native_proof_render'] as const;
@@ -115,23 +117,17 @@ function fixedInput() {
 
 async function createWorkspace() {
   const cwd = await realpath(DEFAULT_WORKSPACE_ROOT);
-  const artifacts = path.join(cwd, '.local', 'artifacts');
-  for (const dir of [path.dirname(artifacts), artifacts]) {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const st = await lstat(dir);
-    assert(st.isDirectory(), dir);
-    assert.equal(st.uid, process.getuid?.(), dir);
-    assert.equal(st.mode & 0o022, 0, dir);
-    assert.equal(await realpath(dir), dir);
-  }
-  const root = await mkdtemp(path.join(artifacts, 'synthetic-issue-'));
+  // Simulate an installed client's independent private data and inbox roots.
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), 'fw-synthetic-issue-'));
+  const info = await lstat(root);
+  assert(info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0);
   const home = path.join(root, 'home'), data = path.join(root, 'data'), inbox = path.join(root, 'inbox');
   const recovery = path.join(root, 'recovery');
   for (const dir of [home, data, inbox, recovery]) await mkdir(dir, { mode: 0o700 });
   return { cwd, root, home, data, inbox, recovery };
 }
 
-async function session(native: boolean) {
+async function session(native: boolean, multi: boolean) {
   const { cwd, root, home, data, inbox, recovery } = await createWorkspace();
   log({ root, native, node: process.version });
   const env = { ...buildScrubbedChildEnv(['PATH', 'LANG']), HOME: home, FOLIOWEAVE_DATA_DIR: data,
@@ -158,7 +154,7 @@ async function session(native: boolean) {
     if (!restore) assert.equal(reply.ok, true, diagnostic);
     return restore ? reply : reply.data;
   }
-  return { home, data, inbox, recovery, native, save, invoke, cli };
+  return { home, data, inbox, recovery, native, multi, save, invoke, cli };
 }
 type Session = Awaited<ReturnType<typeof session>>;
 
@@ -187,6 +183,7 @@ async function setup(s: Session) {
 
 async function inputs(s: Session) {
   const files = { 'structured.docx': await manuscript(), 'template.idml': await template(), 'chart.png': chart(), 'reserved.pdf': fixedInput() };
+  if (s.multi) Object.assign(files, await publicationInputs(files['structured.docx'], files['template.idml']));
   for (const [name, bytes] of Object.entries(files)) await writeFile(path.join(s.inbox, name), bytes, { flag: 'wx', mode: 0o400 });
   const hashes = Object.fromEntries(Object.entries(files).map(([name, bytes]) => [name, sha(bytes)]));
   await s.save('sources.json', hashes);
@@ -196,38 +193,56 @@ async function inputs(s: Session) {
 }
 type Hashes = Record<string, string>;
 
-async function importSources({ cli }: Session, hashes: Hashes) {
+async function importSources({ cli, multi }: Session, hashes: Hashes) {
   const created = await cli('project create', { requestKey: randomUUID(), name: 'Synthetic CLI', publicationTitle: 'Synthetic' });
   assert.equal(created.state, 'applied');
   const projectId = created.projectId;
   const inventory = await cli('inbox preview');
   assert.equal(inventory.total, Object.keys(hashes).length);
-  const references = z.array(z.object({ reference: z.string() })).parse(inventory.items).map(i => i.reference);
-  const imported = await cli('inbox import', { projectId, requestKey: randomUUID(), snapshot: inventory.snapshot, references });
+  const inboxReferences = z.array(z.object({ reference: z.string() })).parse(inventory.items).map(i => i.reference);
+  const imported = await cli('inbox import', { projectId, requestKey: randomUUID(), snapshot: inventory.snapshot, references: inboxReferences });
   assert.equal(imported.state, 'applied');
   const overview = await cli('project show', { projectId });
   const files = z.array(z.object({ kind: z.string(), fileId: z.string(), sha256: z.string() })).parse(overview.files);
   function source(kind: string, name: string) {
-    const file = files.find(f => f.kind === kind);
+    const file = files.find(f => f.kind === kind && f.sha256 === hashes[name]);
     assert(file && file.sha256 === hashes[name], name);
     return { fileId: file.fileId, sourceSha256: file.sha256 };
   }
   const layoutFile = source('idml', 'template.idml');
   const layout = { layoutFileId: layoutFile.fileId, layoutSha256: layoutFile.sourceSha256 };
-  const policy = { scenario: 'compact', reservedPages: [2], fixedPageAssets: [{ page: 2, role: 'advertisement', ...source('pdf', 'reserved.pdf') }] };
-  return { projectId, word: source('docx', 'structured.docx'), image: source('image', 'chart.png'),
+  const page = multi ? 4 : 2;
+  const references = multi ? ['opening.idml', 'previous.idml', 'template.idml'].map(name => source('idml', name)) : undefined;
+  if (references) await verifyProfile(cli, projectId, references);
+  const words = (multi ? ['structured.docx', 'second.docx'] : ['structured.docx']).map(name => source('docx', name));
+  const policy = { scenario: 'compact', reservedPages: multi ? [3, 4] : [2], fixedPageAssets: [{ page, role: 'advertisement', ...source('pdf', 'reserved.pdf') }] };
+  return { projectId, words, references, image: source('image', 'chart.png'),
     recipe: { layout, policy, nativeWordStructures: true, allowDraftFontWarnings: true } };
 }
+async function verifyProfile(cli: Session['cli'], projectId: string, references: { sourceSha256: string }[]) {
+  const design = await cli('publication design', { projectId });
+  const scope = { projectId, eraId: design.eraId, expectedVersion: design.stateVersion };
+  const profile = await cli('publication profile', scope);
+  const observed = z.array(z.object({ sha256: z.string() })).parse(profile.sourceDigests);
+  assert.deepEqual(observed.map(s => s.sha256).sort(), references.map(r => r.sourceSha256).sort());
+  assert.equal(profile.evidence, 'approximate-structural-idml');
+  const exported = await cli('publication export', { ...scope, expectedDigest: profile.expectedDigest });
+  const imported = await cli('publication import', { ...scope, bundleSha256: exported.bundleSha256 });
+  assert.match(imported.draftSha256, /^[a-f0-9]{64}$/);
+  assert.equal((await cli('publication profile', scope)).expectedDigest, profile.expectedDigest);
+}
+
 type Imported = Awaited<ReturnType<typeof importSources>>;
 
-async function bindStory({ cli }: Session, { projectId, word, recipe }: Imported) {
+async function bindStory({ cli }: Session, { projectId, words, references, recipe }: Imported) {
   const source = { kind: 'new', projectId, issueTitle: 'Eligibility', issueNumber: '97', targetPageBudget: 16,
-    manuscripts: [{ ...word, section: 'Articles' }] };
-  const start = await cli('issue produce', { recipe: { ...recipe, source, requestKey: randomUUID() }, allowedStages: ['create_issue'], maxProposals: 1 });
+    manuscripts: words.map(word => ({ ...word, section: 'Articles' })) };
+  const selected = references ? { ...recipe, layout: undefined, references } : recipe;
+  const start = await cli('issue produce', { recipe: { ...selected, source, requestKey: randomUUID() }, allowedStages: ['create_issue'], maxProposals: 1 });
   assert.equal(start.view?.stage, 'bind_stories', JSON.stringify(start));
   const plan = { projectId, planId: start.view.planId, expectedVersion: start.view.expectedVersion };
   const targets = await cli('templates inspect', { ...plan, ...recipe.layout, view: 'stories' });
-  assert.equal(targets.total, 1);
+  assert.equal(targets.total, words.length);
   const bound = await cli('issue auto', { ...RunSelection.parse(start.resume), allowedStages: ['bind_stories'], maxProposals: 1 });
   assert(bound.proposed === 1 && bound.view?.expectedVersion === plan.expectedVersion + 1, JSON.stringify(bound));
   return { ...plan, expectedVersion: bound.view.expectedVersion };
@@ -313,6 +328,8 @@ async function receipt(dir: string, name: string, documentId: string, operation:
 type DocumentIds = { original: string; reopened: string };
 
 async function verifyPlacement(dir: string, frameRef: string, hashes: Hashes, { original, reopened }: DocumentIds) {
+  const multi = Boolean(hashes['second.docx']);
+  const adPage = multi ? 4 : 2;
   const png = hashes['chart.png'], pdf = hashes['reserved.pdf'];
   const links = path.join(dir, 'Links');
   const chartName = 'fw-' + png + '.png';
@@ -328,18 +345,18 @@ async function verifyPlacement(dir: string, frameRef: string, hashes: Hashes, { 
     assert(frame.measuredEffectivePpi >= 300);
     assert.equal(frame.linkedFilePath, path.join(links, chartName));
     const fixed = await receipt(dir, applied ? 'place-fixed-pages' : 'verify-fixed-pages', id, 'fixed-page-assets');
-    assert.equal(fixed.physicalPages, 2);
-    assert.deepEqual(fixed.pages, [2]);
+    assert.equal(fixed.physicalPages, adPage);
+    assert.deepEqual(fixed.pages, [adPage]);
     assert.deepEqual(fixed.sourceSha256s, [pdf]);
   }
   const stories = await receipt(dir, 'verify-reopened-article-stories', reopened, 'verify-reopened-article-stories');
-  assert.equal(stories.verified, 1);
+  assert.equal(stories.verified, multi ? 2 : 1);
 }
 
-async function verifyProof(dir: string, result: NativeStageRecord) {
+async function verifyProof(dir: string, result: NativeStageRecord, pageCount: number) {
   assert(result.reopenVerified);
-  assert.equal(result.pageCount, 2);
-  assert.equal(result.proofPages?.length, 2);
+  assert.equal(result.pageCount, pageCount);
+  assert.equal(result.proofPages?.length, pageCount);
   const { derivativeInddPath: indd, derivativeInddSha256: inddSha, pdfProofPath: pdf, pdfProofSha256: pdfSha } = result;
   assert(indd);
   assert(inddSha);
@@ -353,12 +370,13 @@ async function verifyProof(dir: string, result: NativeStageRecord) {
   await verifyFiles(dir, { [path.basename(indd)]: inddSha, [path.basename(pdf)]: pdfSha });
   const inspected = await inspectExportedPdfFile(pdf);
   assert(hasAuthenticatedPopplerBrand(inspected));
-  assert.equal(inspected.pageCount, 2);
+  assert.equal(inspected.pageCount, pageCount);
   const pages = path.join(dir, path.basename(pdf, '.pdf').replace(/^proof-/, 'proof-pages-'));
-  const [one, two] = result.proofPages;
-  assert.equal(one.pageNumber, 1);
-  assert.equal(two.pageNumber, 2);
-  await verifyFiles(pages, { 'page-001.png': one.pngSha256, 'page-002.png': two.pngSha256 });
+  const [one] = result.proofPages;
+  for (const [index, page] of result.proofPages.entries()) {
+    assert.equal(page.pageNumber, index + 1);
+    await verifyFiles(pages, { ['page-' + String(index + 1).padStart(3, '0') + '.png']: page.pngSha256 });
+  }
   return { indd, inddSha, pdf, pdfSha, reopened: true, pages: result.pageCount, fonts: result.pdfFontSummary,
     firstPage: path.join(pages, 'page-001.png'), firstPageSha: one.pngSha256 };
 }
@@ -404,7 +422,9 @@ async function packageAndRestore(s: Session, selection: Selection, proof: Proof,
   const name = 'draft-' + digest + '.zip';
   assert.equal(packed.path, path.join(dir, name));
   await verifyFiles(dir, { [name]: digest });
-  const restored = await s.cli('issue restore', { path: packed.path, sha256: digest });
+  assert.match(packed.manifestSha256, /^[a-f0-9]{64}$/);
+  const restored = await s.cli('issue restore', { path: packed.path, sha256: digest, manifestSha256: packed.manifestSha256 });
+  assert.equal(restored.placementInventoryVerified, true);
   assert.equal(restored.sha256, digest);
   assert.equal(restored.restoreKind, 'archive-extraction-only');
   assert(restored.requiresNativeReopen);
@@ -451,17 +471,26 @@ async function dispatchStages(s: Session, selection: Selection) {
 
 async function runNative(s: Session, { selection, frameRef }: Prepared, hashes: Hashes) {
   const [compose, reflow, image, toc, proof] = await dispatchStages(s, selection);
-  assert.equal(compose.storyChecks?.length, 1);
-  assert.equal(compose.storyChecks[0].checkStatus, 'verified-active');
+  const articleCount = s.multi ? 2 : 1;
+  assert.equal(compose.storyChecks?.length, articleCount);
+  for (const check of compose.storyChecks) assert.equal(check.checkStatus, 'verified-active');
   assert.deepEqual(compose.oversetStoryIds, []);
   assert.equal(reflow.oversetAfter, false);
   assert.equal(reflow.rolledBack, false);
   assert(toc.tocConvergence?.converged);
   const index = await s.cli('issue toc', { ...selection, limit: 1 });
-  assert.equal(index.measuredArticleCount, 1);
+  assert.equal(index.measuredArticleCount, articleCount);
+  assert.equal(index.articles[0].untrustedTitle, 'Kutu başlığı');
   assert.equal(index.articles[0].physicalPage, 1);
   assert.equal(index.articles[0].pageLabel, '1');
-  assert.equal(index.convergence.tocContentVerified, false);
+  assert.equal(index.convergence.tocContentVerified, s.multi);
+  if (s.multi) {
+    assert.equal(index.convergence.tocEntriesCount, articleCount);
+    const second = await s.cli('issue toc', { ...selection, offset: 1, limit: 1 });
+    assert.equal(second.articles[0].physicalPage, 2);
+    assert.equal(second.articles[0].pageLabel, '2');
+    assert.equal(second.articles[0].untrustedTitle, 'Kıyı boyunca');
+  }
   const qc = image.imageQc;
   assert(qc);
   assert.equal(qc.totalImages, 2);
@@ -473,7 +502,7 @@ async function runNative(s: Session, { selection, frameRef }: Prepared, hashes: 
   assert.notEqual(compose.documentId, proof.documentId);
   const dir = path.join(s.data, '.local', 'artifacts', 'publishing', 'run-' + selection.runRef.slice(0, 16));
   await verifyPlacement(dir, frameRef, hashes, { original: compose.documentId, reopened: proof.documentId });
-  const artifacts = await verifyProof(dir, proof);
+  const artifacts = await verifyProof(dir, proof, s.multi ? 4 : 2);
   const final = await s.cli('issue native-stages', selection);
   assert.equal(final.nextNativeStage, null);
   assert(final.nativeLayoutVerified);
@@ -486,8 +515,8 @@ async function runNative(s: Session, { selection, frameRef }: Prepared, hashes: 
 }
 
 async function main(args: string[]) {
-  assert(args.length === 0 || (args.length === 1 && args[0] === '--native'), 'Expected no arguments or --native.');
-  const s = await session(args.length === 1);
+  assert(new Set(args).size === args.length && args.every(arg => arg === '--multi' || arg === '--native'), 'Expected [--multi] [--native].');
+  const s = await session(args.includes('--native'), args.includes('--multi'));
   const report = await setup(s);
   const hashes = await inputs(s);
   let result;

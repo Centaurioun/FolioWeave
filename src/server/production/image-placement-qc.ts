@@ -1,4 +1,5 @@
 import {
+  NativeImagePlacementSpecSchema,
   SUPPORTED_NON_FONT_LINK_EXTENSIONS,
   type NativeImagePlacementSpec,
   type SupportedNonFontLinkExtension,
@@ -51,6 +52,7 @@ export interface PostReopenImageObservation {
 }
 
 export type ImagePlacementIssueCode =
+  | 'IMAGE_PLACEMENT_SPEC_INVALID'
   | 'IMAGE_EXTENSION_UNSUPPORTED'
   | 'IMAGE_DUPLICATE_FRAME_ASSIGNMENT'
   | 'IMAGE_AMBIGUOUS_FILENAME_REFUSED'
@@ -63,6 +65,9 @@ export type ImagePlacementIssueCode =
   | 'IMAGE_CREDIT_BINDING_MISSING'
   | 'IMAGE_CAPTION_BINDING_MISSING'
   | 'POST_REOPEN_IMAGE_MISSING'
+  | 'POST_REOPEN_DUPLICATE_FRAME'
+  | 'POST_REOPEN_UNEXPECTED_FRAME'
+  | 'POST_REOPEN_PAGE_MISMATCH'
   | 'POST_REOPEN_LINK_BROKEN'
   | 'POST_REOPEN_LINK_SHA_MISMATCH'
   | 'POST_REOPEN_PPI_DROPPED'
@@ -71,7 +76,7 @@ export type ImagePlacementIssueCode =
 
 export interface ImagePlacementFinding {
   readonly frameRef: string;
-  readonly assetSha256: string;
+  readonly assetSha256?: string;
   readonly pageIndex: number;
   readonly phase: 'pre-placement' | 'post-reopen';
   readonly severity: 'error' | 'warning';
@@ -98,7 +103,7 @@ const SUPPORTED_EXT_SET = new Set<string>(SUPPORTED_NON_FONT_LINK_EXTENSIONS);
 
 function pushFinding(
   findings: ImagePlacementFinding[],
-  candidate: { frameRef: string; assetSha256: string; pageIndex: number },
+  candidate: { frameRef: string; assetSha256?: string; pageIndex: number },
   phase: 'pre-placement' | 'post-reopen',
   code: ImagePlacementIssueCode,
   detail: string,
@@ -129,7 +134,7 @@ function checkExtensionAndAmbiguity(
   }
   seenFrames.add(candidate.frameRef);
   if (candidate.suggestionStatus === 'ambiguous') {
-    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_AMBIGUOUS_FILENAME_REFUSED', `Ambiguous image match for ${candidate.filename ?? candidate.frameRef} requires explicit human pick.`);
+    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_AMBIGUOUS_FILENAME_REFUSED', 'Ambiguous image match requires an explicit selection.');
   }
   const normalized = normalizeExtension(candidate.extension);
   if (!normalized) {
@@ -138,47 +143,74 @@ function checkExtensionAndAmbiguity(
   return normalized;
 }
 
-function isCropBoundsValid(bounds: ImageCropBounds): boolean {
+function isCropBoundsValid(bounds: ImageCropBounds | undefined): bounds is ImageCropBounds {
+  if (!bounds) return false;
   const coords = [bounds.topPt, bounds.leftPt, bounds.bottomPt, bounds.rightPt];
   if (coords.some((value) => !Number.isFinite(value))) return false;
   return bounds.rightPt > bounds.leftPt && bounds.bottomPt > bounds.topPt;
+}
+
+function isMeasuredDimension(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function isValidAspectLimit(limit: number) {
+  return Number.isFinite(limit) && limit >= 0 && limit <= 1;
 }
 
 function checkAspectAndCrop(candidate: ImagePlacementCandidate, findings: ImagePlacementFinding[]): void {
   if (candidate.cropBounds && !isCropBoundsValid(candidate.cropBounds)) {
     pushFinding(findings, candidate, 'pre-placement', 'IMAGE_CROP_BOUNDS_INVALID', 'Crop bounds must be finite with rightPt > leftPt and bottomPt > topPt.');
   }
-  const hasDimensions =
-    candidate.sourceWidthPx && candidate.sourceHeightPx &&
-    candidate.frameWidthPt && candidate.frameHeightPt &&
-    candidate.sourceHeightPx > 0 && candidate.frameHeightPt > 0;
-  if (!hasDimensions || candidate.fit === 'cover') return;
+  const dimensions = [candidate.sourceWidthPx, candidate.sourceHeightPx, candidate.frameWidthPt, candidate.frameHeightPt];
+  if (dimensions.every(n => n === undefined)) return;
+  const limit = candidate.maxAspectRatioDrift ?? DEFAULT_MAX_ASPECT_DRIFT;
+  if (!dimensions.every(isMeasuredDimension) || !isValidAspectLimit(limit)) {
+    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_ASPECT_RATIO_MISMATCH', 'Complete positive source and frame dimensions are required.');
+    return;
+  }
+  if (candidate.fit === 'cover') return;
   const sourceAspect = candidate.sourceWidthPx! / candidate.sourceHeightPx!;
   const frameAspect = candidate.frameWidthPt! / candidate.frameHeightPt!;
   const relativeDrift = Math.abs(sourceAspect - frameAspect) / Math.max(sourceAspect, frameAspect);
-  const limit = candidate.maxAspectRatioDrift ?? DEFAULT_MAX_ASPECT_DRIFT;
-  if (relativeDrift > limit) {
+  if (!Number.isFinite(relativeDrift) || relativeDrift > limit) {
     pushFinding(findings, candidate, 'pre-placement', 'IMAGE_ASPECT_RATIO_MISMATCH', `Aspect ratio drift ${relativeDrift.toFixed(3)} exceeds ${limit}.`);
   }
 }
 
+type Attribution = Pick<ImagePlacementCandidate, 'rightsStatus' | 'requireCredit' | 'creditText' | 'requireCaption' | 'captionText'>;
+
+function missingAttribution(text: string | undefined, required: boolean | undefined) {
+  if (text === undefined) return required;
+  return typeof text !== 'string' || !text.trim();
+}
+
+export function imageAttributionIssues(candidate: Attribution, requireRights: boolean) {
+  const issues: Array<{ code: ImagePlacementIssueCode; detail: string }> = [];
+  const checkRights = requireRights || candidate.rightsStatus !== undefined;
+  if (candidate.rightsStatus === 'restricted') {
+    issues.push({ code: 'IMAGE_RIGHTS_RESTRICTED', detail: 'Image rights are restricted for editorial publication.' });
+  } else if (checkRights && candidate.rightsStatus !== 'confirmed') {
+    issues.push({ code: 'IMAGE_RIGHTS_UNCONFIRMED', detail: 'Image rights confirmation is required before placement.' });
+  }
+  if (missingAttribution(candidate.creditText, candidate.requireCredit)) {
+    issues.push({ code: 'IMAGE_CREDIT_BINDING_MISSING', detail: 'Required credit line is missing.' });
+  }
+  if (missingAttribution(candidate.captionText, candidate.requireCaption)) {
+    issues.push({ code: 'IMAGE_CAPTION_BINDING_MISSING', detail: 'Required caption text is missing.' });
+  }
+  return issues;
+}
+
 function checkPpiAndAttribution(candidate: ImagePlacementCandidate, findings: ImagePlacementFinding[]): void {
   const minimumPpi = candidate.minimumPpi ?? DEFAULT_MINIMUM_EFFECTIVE_PPI;
-  if (candidate.measuredEffectivePpi === undefined) {
+  if (!isMeasuredDimension(candidate.measuredEffectivePpi)) {
     pushFinding(findings, candidate, 'pre-placement', 'IMAGE_EFFECTIVE_PPI_MISSING', 'Effective PPI measurement is required before placement.');
   } else if (candidate.measuredEffectivePpi < minimumPpi) {
     pushFinding(findings, candidate, 'pre-placement', 'IMAGE_EFFECTIVE_PPI_TOO_LOW', `Effective PPI ${candidate.measuredEffectivePpi} is below ${minimumPpi}.`);
   }
-  if (candidate.rightsStatus === 'restricted') {
-    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_RIGHTS_RESTRICTED', 'Image rights are restricted for editorial publication.');
-  } else if (candidate.rightsStatus !== 'confirmed') {
-    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_RIGHTS_UNCONFIRMED', 'Image rights confirmation is required before placement.');
-  }
-  if (candidate.requireCredit && !candidate.creditText?.trim()) {
-    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_CREDIT_BINDING_MISSING', 'Required credit line is missing.');
-  }
-  if (candidate.requireCaption && !candidate.captionText?.trim()) {
-    pushFinding(findings, candidate, 'pre-placement', 'IMAGE_CAPTION_BINDING_MISSING', 'Required caption text is missing.');
+  for (const issue of imageAttributionIssues(candidate, true)) {
+    pushFinding(findings, candidate, 'pre-placement', issue.code, issue.detail);
   }
 }
 
@@ -201,17 +233,17 @@ function toPlacementSpec(
   };
 }
 
-function collectAssetReuse(candidates: readonly ImagePlacementCandidate[]): ReusedAssetRecord[] {
-  const framesByAsset = new Map<string, string[]>();
+function collectAssetReuse(candidates: readonly NativeImagePlacementSpec[]): ReusedAssetRecord[] {
+  const framesByAsset = new Map<string, Set<string>>();
   for (const candidate of candidates) {
-    const existing = framesByAsset.get(candidate.assetSha256) ?? [];
-    existing.push(candidate.frameRef);
+    const existing = framesByAsset.get(candidate.assetSha256) ?? new Set<string>();
+    existing.add(candidate.frameRef);
     framesByAsset.set(candidate.assetSha256, existing);
   }
   const reused: ReusedAssetRecord[] = [];
   for (const [assetSha256, frameRefs] of framesByAsset) {
-    if (frameRefs.length > 1) {
-      reused.push({ assetSha256, frameRefs, placementCount: frameRefs.length });
+    if (frameRefs.size > 1) {
+      reused.push({ assetSha256, frameRefs: [...frameRefs], placementCount: frameRefs.size });
     }
   }
   return reused;
@@ -225,22 +257,26 @@ export function evaluatePrePlacementImageQc(
   const placements: NativeImagePlacementSpec[] = [];
 
   for (const candidate of candidates) {
+    const start = findings.length;
     const extension = checkExtensionAndAmbiguity(candidate, seenFrames, findings);
     checkAspectAndCrop(candidate, findings);
     checkPpiAndAttribution(candidate, findings);
-    if (extension) placements.push(toPlacementSpec(candidate, extension));
+    if (!extension || findings.length !== start) continue;
+    const parsed = NativeImagePlacementSpecSchema.safeParse(toPlacementSpec(candidate, extension));
+    if (parsed.success) placements.push(parsed.data);
+    else pushFinding(findings, candidate, 'pre-placement', 'IMAGE_PLACEMENT_SPEC_INVALID', 'Invalid image placement specification.');
   }
 
   return {
     passed: findings.every((finding) => finding.severity !== 'error'),
     placements,
-    reusedAssets: collectAssetReuse(candidates),
+    reusedAssets: collectAssetReuse(placements),
     findings,
   };
 }
 
 function cropBoundsMatch(expected: ImageCropBounds, actual: ImageCropBounds | undefined): boolean {
-  if (!actual) return false;
+  if (!isCropBoundsValid(expected) || !isCropBoundsValid(actual)) return false;
   const epsilon = 0.01;
   return (
     Math.abs(expected.topPt - actual.topPt) <= epsilon &&
@@ -259,14 +295,17 @@ function verifySinglePostReopenPlacement(
     pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_IMAGE_MISSING', `Placement missing after reopen for frame ${expected.frameRef}.`);
     return;
   }
+  if (observed.pageIndex !== expected.pageIndex) {
+    pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_PAGE_MISMATCH', 'Observed image is on a different page.');
+  }
   if (observed.linkStatus !== 'normal') {
     pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_LINK_BROKEN', `Post-reopen link status is "${observed.linkStatus}".`);
   }
-  if (observed.linkedAssetSha256 && observed.linkedAssetSha256 !== expected.assetSha256) {
-    pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_LINK_SHA_MISMATCH', 'Post-reopen linked asset SHA-256 changed.');
+  if (observed.linkedAssetSha256 !== expected.assetSha256) {
+    pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_LINK_SHA_MISMATCH', 'Post-reopen linked asset SHA-256 is missing or changed.');
   }
   const minPpi = expected.minimumPpi ?? DEFAULT_MINIMUM_EFFECTIVE_PPI;
-  if (observed.measuredEffectivePpi === undefined || observed.measuredEffectivePpi < minPpi) {
+  if (!isMeasuredDimension(observed.measuredEffectivePpi) || observed.measuredEffectivePpi < minPpi) {
     pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_PPI_DROPPED', `Post-reopen effective PPI ${observed.measuredEffectivePpi ?? 'missing'} < ${minPpi}.`);
   }
   if (expected.cropBounds && !cropBoundsMatch(expected.cropBounds, observed.cropBounds)) {
@@ -280,12 +319,47 @@ function verifyPostReopenAttribution(
   observed: PostReopenImageObservation,
   findings: ImagePlacementFinding[],
 ): void {
-  if (expected.captionText && observed.observedCaptionText !== expected.captionText) {
+  if (expected.captionText !== undefined && observed.observedCaptionText !== expected.captionText) {
     pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_ATTRIBUTION_MISMATCH', 'Post-reopen caption binding does not match.');
   }
-  if (expected.creditText && observed.observedCreditText !== expected.creditText) {
+  if (expected.creditText !== undefined && observed.observedCreditText !== expected.creditText) {
     pushFinding(findings, expected, 'post-reopen', 'POST_REOPEN_ATTRIBUTION_MISMATCH', 'Post-reopen credit binding does not match.');
   }
+}
+
+function indexExpectedPlacements(placements: readonly NativeImagePlacementSpec[], findings: ImagePlacementFinding[]) {
+  const expected = new Map<string, NativeImagePlacementSpec>();
+  for (const placement of placements) {
+    if (expected.has(placement.frameRef)) {
+      pushFinding(findings, placement, 'post-reopen', 'POST_REOPEN_DUPLICATE_FRAME', 'Multiple placements target the same frame.');
+    } else if (!NativeImagePlacementSpecSchema.safeParse(placement).success) {
+      pushFinding(findings, placement, 'post-reopen', 'IMAGE_PLACEMENT_SPEC_INVALID', 'Invalid expected image placement.');
+    } else {
+      expected.set(placement.frameRef, placement);
+    }
+  }
+  return expected;
+}
+
+function indexObservedPlacements(
+  observations: readonly PostReopenImageObservation[],
+  expected: ReadonlyMap<string, NativeImagePlacementSpec>,
+  findings: ImagePlacementFinding[],
+) {
+  const byFrame = new Map<string, PostReopenImageObservation>();
+  for (const observation of observations) {
+    const placement = expected.get(observation.frameRef);
+    if (!placement) {
+      pushFinding(findings, { ...observation, assetSha256: observation.linkedAssetSha256 }, 'post-reopen',
+        'POST_REOPEN_UNEXPECTED_FRAME', 'Observation is not a requested image placement.');
+    } else if (byFrame.has(observation.frameRef)) {
+      pushFinding(findings, placement, 'post-reopen', 'POST_REOPEN_DUPLICATE_FRAME', 'Multiple observations for one frame.');
+    } else {
+      byFrame.set(observation.frameRef, observation);
+    }
+  }
+
+  return byFrame;
 }
 
 export function verifyPostReopenImagePlacements(
@@ -293,10 +367,9 @@ export function verifyPostReopenImagePlacements(
   observations: readonly PostReopenImageObservation[],
 ): ImagePlacementQcResult {
   const findings: ImagePlacementFinding[] = [];
-  const byFrame = new Map<string, PostReopenImageObservation>();
-  for (const observation of observations) byFrame.set(observation.frameRef, observation);
-
-  for (const placement of placements) {
+  const expected = indexExpectedPlacements(placements, findings);
+  const byFrame = indexObservedPlacements(observations, expected, findings);
+  for (const placement of expected.values()) {
     verifySinglePostReopenPlacement(placement, byFrame.get(placement.frameRef), findings);
   }
   return {
