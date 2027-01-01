@@ -170,7 +170,11 @@ function recordRelationshipNodes(nodes: OrderedXmlNode[], output: RelationshipMa
   }
 }
 
-export function parseRelationships(entries: ArchiveEntries, partPath: string): RelationshipMap {
+export function parseRelationships(
+  entries: ArchiveEntries,
+  partPath: string,
+  maxNestingDepth?: number
+): RelationshipMap {
   const slash = partPath.lastIndexOf('/');
   const relPath =
     slash >= 0
@@ -185,7 +189,14 @@ export function parseRelationships(entries: ArchiveEntries, partPath: string): R
   if (matchedEntries.length === 0) return new Map();
   const output: RelationshipMap = new Map();
   for (const [matchedPath, entry] of matchedEntries) {
-    recordRelationshipNodes(parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, matchedPath), output);
+    recordRelationshipNodes(
+      parseSafeDocxXml<OrderedXmlNode[]>(
+        entry.buffer,
+        matchedPath,
+        maxNestingDepth !== undefined ? { maxDepth: maxNestingDepth } : undefined
+      ),
+      output
+    );
   }
   return output;
 }
@@ -383,12 +394,17 @@ function isSeparatorOrReservedNote(id: string | null, typeAttr: string | null): 
 export function extractRawNotes(
   entries: ArchiveEntries,
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
-  kind: 'footnote' | 'endnote'
+  kind: 'footnote' | 'endnote',
+  maxNestingDepth?: number
 ): RawNoteEntry[] {
   const entry = entries.get(partPath);
   if (!entry) return [];
-  const rels = parseRelationships(entries, partPath);
-  const tree = parseSafeDocxXml<OrderedXmlNode[]>(entry.buffer, partPath);
+  const rels = parseRelationships(entries, partPath, maxNestingDepth);
+  const tree = parseSafeDocxXml<OrderedXmlNode[]>(
+    entry.buffer,
+    partPath,
+    maxNestingDepth !== undefined ? { maxDepth: maxNestingDepth } : undefined
+  );
   const output: RawNoteEntry[] = [];
   for (const root of tree) {
     for (const note of getChildren(root)) {

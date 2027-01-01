@@ -98,6 +98,8 @@ export function applyRoleStyleUpdate(
   };
 }
 
+export { createSharedEmphasisAction, type SharedEmphasisAction } from './sharedEmphasisAction.ts';
+
 export function toggleExpandedArticleLimit(
   previous: Record<string, number>,
   articleId: string
@@ -128,6 +130,7 @@ export function formatArticleReadinessLabel(item: ArticleReadinessWithCompiled):
   if (item.lossReportUnsupported) return 'Desteklenmeyen DOCX yapısı';
   if (!item.compiledEntry) return 'Kayıp raporu bekleniyor';
   if (item.blockedCount > 0) return `${item.blockedCount} engelli blok`;
+  if (item.resolvedEmphasis.conflictingRunPairs.length > 0) return 'Çakışan vurgu eşlemeleri';
   if (item.missingRolesCount > 0 && item.missingEmphasisCount > 0) {
     return `${item.missingRolesCount} eksik rol · ${item.missingEmphasisCount} eksik vurgu`;
   }

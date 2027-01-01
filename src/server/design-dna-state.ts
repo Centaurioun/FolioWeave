@@ -21,6 +21,7 @@ import {
   ArchetypeLibraryStore,
   assertNoCrossEraContamination,
   assertProjectDnaReportsReady,
+  buildDesignDnaConstraintBundle,
   buildEraPlanningBundleContext,
   buildEraSnapshotsMap,
   buildPublicationProfile,
@@ -42,6 +43,7 @@ import {
   syncDesignProfileWithExtractedState,
   synthesizeDesignRules,
   uniqueSortedStrings,
+  validateDesignDnaConstraintBundle,
   validateDesignDnaEraProvenance,
   validateDesignDnaLibraryProvenance,
   type DesignDnaConstraintBundle,
@@ -54,6 +56,11 @@ import {
   LiveDesignDnaAdapter,
   OfflineFallbackDesignDnaProvider,
 } from '../../packages/issue-planner/src/design-dna-adapter.ts';
+import {
+  createProjectDesignDnaPlanningContext as createBundleDesignDnaPlanningContext,
+  deriveEraRoleStyleMappings,
+  type ProjectDesignDnaPlanningContext as BundleDesignDnaPlanningContext,
+} from './design-dna-planning-helpers.ts';
 
 export const DEFAULT_DESIGN_ERA_ID = 'era-2026-default';
 
@@ -398,18 +405,49 @@ export function buildProjectDesignDnaConstraintBundle(params: {
   publicationName: string;
   state: PersistedProjectDesignDnaState;
   eraId?: string;
+  idmlReports?: ReadonlyArray<IdmlInspectionReport>;
+  roleStyleMappings?: ReadonlyArray<DesignDnaRoleStyleMapping>;
 }): DesignDnaConstraintBundle | null {
   const targetEraId = params.eraId?.trim() || params.state.activeEraId;
   const store = ArchetypeLibraryStore.fromJSON(params.state.library);
-  return buildEraPlanningBundleContext({
+  const eraContext = buildEraPlanningBundleContext({
     projectId: params.projectId,
     publicationName: params.publicationName,
     targetDesignEraId: targetEraId,
     allArchetypes: store.getAllArchetypes(),
     allRules: store.getAllRules(),
     eras: params.state.eras,
+    idmlReports: params.idmlReports,
     lastExtractedAt: params.state.lastExtractedAt,
-  }).bundle;
+  });
+  if (!eraContext.bundle) return null;
+
+  const roleStyleMappings = deriveEraRoleStyleMappings({
+    sourceCorpusHashes: eraContext.bundle.sourceCorpusHashes,
+    eraArchetypes: eraContext.eraArchetypes,
+    idmlReports: params.idmlReports,
+    explicitRoleStyleMappings: params.roleStyleMappings,
+  });
+  if (roleStyleMappings.length === 0) return eraContext.bundle;
+
+  const rebuilt = buildDesignDnaConstraintBundle({
+    bundleId: eraContext.bundle.bundleId,
+    designEraId: eraContext.bundle.designEraId,
+    publicationName: eraContext.bundle.publicationName,
+    corpusOrigin: eraContext.bundle.corpusOrigin,
+    calibrationStatus: eraContext.bundle.calibrationStatus,
+    targetUsage: 'local-analysis',
+    archetypes: eraContext.eraArchetypes,
+    rules: eraContext.eraRules,
+    roleStyleMappings,
+    sourceCorpusHashes: eraContext.bundle.sourceCorpusHashes,
+    createdAt: eraContext.bundle.createdAt,
+  });
+  const validated = validateDesignDnaConstraintBundle(rebuilt);
+  if (!validated.valid) {
+    throw new Error(`DESIGN_DNA_BUNDLE_INVALID: ${validated.errors.join(' | ')}`);
+  }
+  return validated.bundle;
 }
 
 export interface ProjectDesignDnaPlanningContext {
@@ -446,13 +484,30 @@ function extractAllArtifactsFromStateOrSummary(
   return { allArchetypes: [...source.archetypes], allRules: [...source.rules] };
 }
 
-export function createProjectDesignDnaPlanningContext(params: {
+export interface CreateProjectDesignDnaPlanningContextParams {
   projectId: string;
   publicationName: string;
   state?: PersistedProjectDesignDnaState | ProjectDesignDnaSummary;
   targetDesignEraId?: string;
   idmlReports?: readonly IdmlInspectionReport[];
-}): ProjectDesignDnaPlanningContext {
+}
+
+export function createProjectDesignDnaPlanningContext(
+  bundle: DesignDnaConstraintBundle | null | undefined,
+): BundleDesignDnaPlanningContext | null;
+export function createProjectDesignDnaPlanningContext(
+  params: CreateProjectDesignDnaPlanningContextParams,
+): ProjectDesignDnaPlanningContext;
+export function createProjectDesignDnaPlanningContext(
+  input: CreateProjectDesignDnaPlanningContextParams | DesignDnaConstraintBundle | null | undefined,
+): ProjectDesignDnaPlanningContext | BundleDesignDnaPlanningContext | null {
+  if (input == null) {
+    return null;
+  }
+  if ('bundleId' in input) {
+    return createBundleDesignDnaPlanningContext(input);
+  }
+  const params = input;
   const targetEraId = params.targetDesignEraId?.trim() || params.state?.activeEraId || DEFAULT_DESIGN_ERA_ID;
   if (!params.state) {
     return {

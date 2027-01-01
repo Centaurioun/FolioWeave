@@ -1,3 +1,4 @@
+import {scriptEquation} from '../script-equation.ts';
 import type { DocxTrackedRevision } from '../../../contracts/src/index.ts';
 import {
   assertXmlTraversalDepth,
@@ -272,6 +273,11 @@ function tryWalkParagraphAnnotationChild(
   return false;
 }
 
+function captureLiteralMath(node: OrderedXmlNode, state: TraversalState) {
+  const literal = getTagName(node)==='m:oMath' ? scriptEquation(node,0)?.text ?? null : null;
+  if (literal !== null) captureInlineText(literal, state.acc, state.ctx);
+}
+
 function tryWalkParagraphMediaOrMathChild(
   node: OrderedXmlNode,
   tag: string | null,
@@ -284,6 +290,7 @@ function tryWalkParagraphMediaOrMathChild(
     return true;
   }
   if (isMathTag(tag)) {
+    captureLiteralMath(node, state);
     state.acc.hasMath = true;
     state.acc.hasUnsupportedConstruct = true;
     return true;
@@ -453,23 +460,36 @@ function createInitialTableAggregation(
 
 export function extractTableSummary(
   tblNode: OrderedXmlNode,
-  prefix: string
+  prefix: string,
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): TableExtractionSummary {
-  const traversed = traverseTableNode<ParagraphExtraction>(tblNode, prefix, {
-    parseParagraph: (pNode) => {
-      const acc = createEmptyParagraphExtraction();
-      walkParagraphChildren(getChildren(pNode), acc);
-      const flags = Array.from(acc.unsupportedFlags);
-      return {
-        paragraph: acc,
-        unsupportedFlags: flags,
-        hasUnsupportedConstruct:
-          acc.hasMath ||
-          acc.hasUnsupportedConstruct ||
-          flags.some(isUnsupportedConstructFlag),
-      };
+  const traversed = traverseTableNode<ParagraphExtraction>(
+    tblNode,
+    prefix,
+    {
+      parseParagraph: (pNode) => {
+        const acc = createEmptyParagraphExtraction();
+        walkParagraphChildren(
+          getChildren(pNode),
+          acc,
+          { inDeletion: false, inInsertion: false, revisionBuffer: null },
+          0,
+          maxDepth
+        );
+        const flags = Array.from(acc.unsupportedFlags);
+        return {
+          paragraph: acc,
+          unsupportedFlags: flags,
+          hasUnsupportedConstruct:
+            acc.hasMath ||
+            acc.hasUnsupportedConstruct ||
+            flags.some(isUnsupportedConstructFlag),
+        };
+      },
     },
-  });
+    0,
+    maxDepth
+  );
 
   const agg = createInitialTableAggregation(traversed);
   for (const p of collectTraversedTableParagraphs(traversed)) {
@@ -513,9 +533,19 @@ interface NoteAccumulationState {
   hasUnsupported: boolean;
 }
 
-function accumulateNoteParagraph(pNode: OrderedXmlNode, noteState: NoteAccumulationState): void {
+function accumulateNoteParagraph(
+  pNode: OrderedXmlNode,
+  noteState: NoteAccumulationState,
+  maxDepth = DEFAULT_MAX_XML_DEPTH
+): void {
   const acc = createEmptyParagraphExtraction();
-  walkParagraphChildren(getChildren(pNode), acc);
+  walkParagraphChildren(
+    getChildren(pNode),
+    acc,
+    { inDeletion: false, inInsertion: false, revisionBuffer: null },
+    0,
+    maxDepth
+  );
   noteState.paraTexts.push(acc.text.replace(/\r\n/g, '\n'));
   noteState.revisions.push(...acc.revisions);
   noteState.embedRelIds.push(...acc.embedRelIds);
@@ -531,7 +561,8 @@ function accumulateNoteParagraph(pNode: OrderedXmlNode, noteState: NoteAccumulat
 }
 
 function extractSingleNoteData(
-  rawNote: ReturnType<typeof extractRawNotes>[number]
+  rawNote: ReturnType<typeof extractRawNotes>[number],
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): ExtractedNoteData | null {
   const noteState: NoteAccumulationState = {
     paraTexts: [],
@@ -543,7 +574,7 @@ function extractSingleNoteData(
 
   if (rawNote.unmappedContent) noteState.unsupported.add('unmapped-note-content');
   for (const pNode of rawNote.paragraphs) {
-    accumulateNoteParagraph(pNode, noteState);
+    accumulateNoteParagraph(pNode, noteState, maxDepth);
   }
 
   if (!noteState.paraTexts.length && !noteState.hasUnsupported) return null;
@@ -561,11 +592,12 @@ function extractSingleNoteData(
 export function loadNoteMap(
   entries: Parameters<typeof extractRawNotes>[0],
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml',
-  kind: 'footnote' | 'endnote'
+  kind: 'footnote' | 'endnote',
+  maxDepth = DEFAULT_MAX_XML_DEPTH
 ): Map<string, ExtractedNoteData> {
   const map = new Map<string, ExtractedNoteData>();
-  for (const rawNote of extractRawNotes(entries, partPath, kind)) {
-    const data = extractSingleNoteData(rawNote);
+  for (const rawNote of extractRawNotes(entries, partPath, kind, maxDepth)) {
+    const data = extractSingleNoteData(rawNote, maxDepth);
     if (data) map.set(rawNote.id, data);
   }
   return map;

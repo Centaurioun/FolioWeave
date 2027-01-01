@@ -295,9 +295,13 @@ export async function composeOverflowSafeV1(input: {
   const frameWidthPt = initialFrame.widthPt, frameHeightPt = initialFrame.heightPt;
   const pageWidthPt = initialFrame.pageBoundsPt.right, pageHeightPt = initialFrame.pageBoundsPt.bottom;
   const typography = { ...profile.typography, marginsPt: { ...profile.typography.marginsPt }, insetPt: { ...profile.typography.insetPt } };
+  const reservedFrameIds = new Set(report.textFrames.map((frame) => frame.frameId));
+  const reservedPageIds = new Set(report.spreads.flatMap((candidate) => candidate.pages.map((candidatePage) => candidatePage.pageId)));
+  const reservedSpreadIds = new Set(report.spreads.map((candidate) => candidate.spreadId));
   const layout = solveOverflowLayout({
     storyId: item.targetStoryId, blocks,
     initialFrames, typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: initialFrame.pageBoundsPt,
+    reservedFrameIds, reservedPageIds, reservedSpreadIds,
     planRevision: request.planVersion, sourceDocumentSha256: request.idmlSourceSha256,
     policy: { allowFrameExpansion: profile.geometry.allowFrameExpansion, allowPageExpansion: profile.geometry.allowPageExpansion,
       maxContinuationFrames: profile.geometry.maxContinuationFrames, maxContinuationPages: profile.geometry.maxContinuationPages,

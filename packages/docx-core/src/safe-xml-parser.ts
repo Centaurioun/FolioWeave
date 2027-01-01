@@ -1,16 +1,34 @@
 import type { EntityDecoderOptions } from 'fast-xml-parser';
-import { DEFAULT_MAX_XML_DEPTH, parseSafeXml } from '../../idml-core/src/xml-security-gate.ts';
+import {
+  DEFAULT_MAX_XML_DEPTH,
+  parseSafeXml,
+  validateXmlSecurity,
+} from '../../idml-core/src/xml-security-gate.ts';
 
 export const SAFE_DOCX_XML_ENTITY_LIMITS = {
   maxTotalExpansions: 10_000,
   maxExpandedLength: 100_000,
 } as const;
 
+export const DEFAULT_MAX_XML_NESTING_DEPTH = DEFAULT_MAX_XML_DEPTH;
+
 export interface SafeDocxXmlParserOptions {
   preserveOrder?: boolean;
   maxTotalExpansions?: number;
   maxExpandedLength?: number;
   maxDepth?: number;
+  maxNestingDepth?: number;
+}
+
+/**
+ * Linear-time XML element nesting depth guard delegating to the unified XML security gate.
+ */
+export function assertXmlNestingDepth(
+  xmlText: string,
+  entryPath: string,
+  maxDepth = DEFAULT_MAX_XML_NESTING_DEPTH,
+): void {
+  validateXmlSecurity(xmlText, entryPath, { maxDepth });
 }
 
 const PREDEFINED_XML_ENTITIES: Record<string, string> = {
@@ -178,7 +196,7 @@ export function parseSafeDocxXml<T = unknown>(
     options.maxTotalExpansions ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxTotalExpansions;
   const maxExpandedLength =
     options.maxExpandedLength ?? SAFE_DOCX_XML_ENTITY_LIMITS.maxExpandedLength;
-  const maxDepth = options.maxDepth ?? DEFAULT_MAX_XML_DEPTH;
+  const maxDepth = options.maxDepth ?? options.maxNestingDepth ?? DEFAULT_MAX_XML_DEPTH;
 
   return parseSafeXml<T>(xmlInput, entryPath, {
     ignoreAttributes: false,

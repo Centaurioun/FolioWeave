@@ -82,7 +82,7 @@ const IssuePlanPatchRequestSchema = z.object({
   issueTitle: z.string().optional(),
   issueNumber: z.string().optional(),
   targetPageBudget: z.number().int().positive().optional(),
-  status: VersionedIssuePlanSchema.shape.status.optional(),
+  status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'failed']).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
   sectionConstraints: z.array(IssueSectionConstraintSchema.strict()).optional(),
   compositionProfileRef: CompositionProfileRefSchema.nullable().optional(),
@@ -514,6 +514,9 @@ async function handleOptimizePreviewRequest(ctx: ServerRouteContext, req: expres
 }
 
 function handleExportIssuePlanRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+  if (!ctx.isSupportedDownloadRequest(req)) {
+    return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
+  }
   const plan = ctx.repository.getIssuePlan(req.params.id);
   if (!plan) return res.status(404).json({ error: 'Dışa aktarılacak sayı planı bulunamadı.' });
   const { layoutConstraintContract, canonicalSha256 } = buildValidatedLayoutConstraintContract(plan, ctx.repository);

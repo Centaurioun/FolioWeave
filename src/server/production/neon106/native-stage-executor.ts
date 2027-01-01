@@ -28,7 +28,7 @@ import { compileArticleForComposition } from '../../compiled-manuscript-composit
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import { ProjectRepository } from '../../repository.ts';
-import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
+import { assertWriterFenceToken, getLeaseWriterFenceToken, tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { projectNativeWordStructures } from '../native-word-structures.ts';
@@ -950,8 +950,16 @@ export async function advanceNativeStage(
     if (reason !== null && !skipRevision) throw new IssueError('STEP_CHANGED_RESUME_FIRST');
     const runDir = await ensurePrivateRunDir(root, selection.runRef);
     const { runner, hostIdentity } = await openStageRunner(root, options, ledger, nextStage);
+    const fence = getLeaseWriterFenceToken(lease.lease);
+    const fencedRunner: AppleEventScriptRunner = async request => {
+      assertWriterFenceToken(fence);
+      const result = await runner(request);
+      assertWriterFenceToken(fence);
+      return result;
+    };
+    assertWriterFenceToken(fence);
     const saved = await runWithNativeHostLock(
-      { root, repo, selection, plan, composition, ledger, runDir, runner, options },
+      { root, repo, selection, plan, composition, ledger, runDir, runner: fencedRunner, options },
       { stage: nextStage, digest: currentDigest, hostIdentity }, STAGE_HANDLERS[nextStage],
     );
     return {

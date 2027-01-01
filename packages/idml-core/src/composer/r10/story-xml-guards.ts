@@ -1,8 +1,13 @@
 import { XMLBuilder, XMLValidator } from 'fast-xml-parser';
+import { assertXmlSafeNoEntities } from '../../xml-security-gate.ts';
 import {
-  assertXmlSafeNoEntities,
-  createSafeXmlParser,
-} from '../../xml-security-gate.ts';
+  createOrderedStoryXmlParser,
+  getLocalName,
+  getOrderedChildren,
+  getOrderedTagName,
+  UNSUPPORTED_STORY_LOCAL_TAGS,
+} from '../../story-ast.ts';
+import { decodeXmlEntities } from '../../xml-entities.ts';
 import type {
   ComposerGuardReasonCode,
   IdmlRichObjectGuardEntry,
@@ -10,20 +15,19 @@ import type {
   OrderedXmlNode,
 } from './types.ts';
 
+export {
+  decodeXmlEntities,
+  getLocalName,
+  getOrderedChildren,
+  getOrderedTagName,
+  UNSUPPORTED_STORY_LOCAL_TAGS,
+};
+
 interface TaggedOrderedNode {
   node: OrderedXmlNode;
   tagName: string;
 }
 
-const NAMED_XML_ENTITIES: Record<string, string> = {
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  amp: '&',
-};
-
-const NON_ELEMENT_KEYS = new Set([':@', '#text', '__cdata', '__comment']);
 const STORY_STRUCTURE_LOCAL_TAGS = new Set(['ParagraphStyleRange', 'CharacterStyleRange', 'Content']);
 
 export function escapeXml(value: string): string {
@@ -33,28 +37,6 @@ export function escapeXml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
-}
-
-function isValidUnicodeScalar(cp: number): boolean {
-  return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff);
-}
-
-function decodeNumericEntity(digits: string, radix: number, fallback: string): string {
-  const cp = Number.parseInt(digits, radix);
-  return isValidUnicodeScalar(cp) ? String.fromCodePoint(cp) : fallback;
-}
-
-export function decodeXmlEntities(value: string): string {
-  return value.replace(
-    /&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|quot|apos|amp);/g,
-    (match, entity: string) => {
-      const named = NAMED_XML_ENTITIES[entity];
-      if (named !== undefined) return named;
-      if (entity.startsWith('#x')) return decodeNumericEntity(entity.slice(2), 16, match);
-      if (entity.startsWith('#')) return decodeNumericEntity(entity.slice(1), 10, match);
-      return match;
-    },
-  );
 }
 
 const RAW_UNESCAPED_XML_ATTR_CHAR = /[<"]|&(?!#x[0-9a-fA-F]+;|#[0-9]+;|(?:lt|gt|quot|apos|amp);)/;
@@ -70,16 +52,7 @@ export function toIdmlText(value: string): string {
   return value.replace(/\r\n?|\n/g, '\u2028');
 }
 
-export const storyXmlParser = createSafeXmlParser({
-  ignoreAttributes: false,
-  attributeNamePrefix: '@_',
-  preserveOrder: true,
-  trimValues: false,
-  parseTagValue: false,
-  cdataPropName: '__cdata',
-  commentPropName: '__comment',
-  ignorePiTags: false,
-});
+export const storyXmlParser = createOrderedStoryXmlParser();
 
 export const storyXmlBuilder = new XMLBuilder({
   ignoreAttributes: false,
@@ -90,28 +63,6 @@ export const storyXmlBuilder = new XMLBuilder({
   commentPropName: '__comment',
   suppressEmptyNode: true,
 });
-
-export const UNSUPPORTED_STORY_LOCAL_TAGS: ReadonlySet<string> = new Set([
-  'Table',
-  'Footnote',
-  'Note',
-  'HyperlinkTextSource',
-  'CrossReferenceSource',
-  'TextFrame',
-  'Rectangle',
-  'Oval',
-  'Polygon',
-  'GraphicLine',
-  'Group',
-  'AnchoredObjectSetting',
-  'ContentType',
-  'TextVariable',
-  'TextVariableInstance',
-  'XMLElement',
-  'HiddenText',
-  'Change',
-  'Story',
-]);
 
 const UNSUPPORTED_TAG_REASON_MAP: Record<string, ComposerGuardReasonCode> = {
   Table: 'FW-05-006:UNSUPPORTED_TABLE',
@@ -167,25 +118,6 @@ export const STORY_METADATA_LOCAL_TAGS: ReadonlySet<string> = new Set([
   'StoryPreference',
   'InCopyExportOption',
 ]);
-
-export function getOrderedTagName(node: OrderedXmlNode): string | null {
-  for (const key of Object.keys(node)) {
-    if (!NON_ELEMENT_KEYS.has(key)) {
-      return key;
-    }
-  }
-  return null;
-}
-
-export function getLocalName(tagName: string): string {
-  const colonIdx = tagName.indexOf(':');
-  return colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName;
-}
-
-export function getOrderedChildren(node: OrderedXmlNode, tagName: string): OrderedXmlNode[] {
-  const value = node[tagName];
-  return Array.isArray(value) ? (value as OrderedXmlNode[]) : [];
-}
 
 function isWhitespaceTextNode(node: OrderedXmlNode): boolean {
   return '#text' in node && typeof node['#text'] === 'string' && node['#text'].trim() === '';
