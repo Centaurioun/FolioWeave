@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { z } from 'zod';
 import { ProposalHash, ProposalId } from '../../../../packages/contracts/src/agent-proposals.ts';
+import type { WriterFencePolicy } from '../../writer-authority.ts';
 import {
   NativeArticleStartSchema,
   NativeFontReconciliationEntrySchema,
@@ -233,12 +234,16 @@ export async function readNativeStageLedger(
   }
 }
 
-export async function writeNativeStageLedger(root: string, ledger: NativeStageLedger): Promise<NativeStageLedger> {
+export async function writeNativeStageLedger(
+  root: string,
+  ledger: NativeStageLedger,
+  fencePolicy: WriterFencePolicy,
+): Promise<NativeStageLedger> {
   const validated = NativeStageLedgerSchema.parse(ledger);
   const folder = await recipeDirectory(root);
   const targetPath = path.join(folder, stageLedgerFilename(validated.runRef));
   const bytes = Buffer.from(JSON.stringify(validated), 'utf8');
-  await replaceFileAtomically(folder, targetPath, bytes, RECIPE_MAX_BYTES * 4);
+  await replaceFileAtomically(folder, targetPath, bytes, fencePolicy, RECIPE_MAX_BYTES * 4);
   return validated;
 }
 

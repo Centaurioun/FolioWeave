@@ -367,18 +367,22 @@ export async function executeAuthorityRun(
   input: Parameters<Parameters<typeof import('../../src/server/execution-authority-routes.ts').registerExecutionAuthorityRoutes>[1]['execute']>[1],
   productionFailures: Map<string, string | MeasuredOverflow>,
 ) {
-  const { repository, executionAuthorityRoot, approvalHmacKey } = ctx;
+  const { repository, executionAuthorityRoot, approvalHmacKey, writerFenceToken } = ctx;
   // The coordinator owns the durable reservation and terminal outcome. No
   // legacy job admission or caller supplied native request is accepted.
   if (!approvalHmacKey) {
     throw new Error('EXECUTION_AUTHORITY_NATIVE_KEY_UNAVAILABLE');
   }
+  if (!writerFenceToken) {
+    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  }
+  const fencePolicy = { mode: 'fenced', token: writerFenceToken } as const;
   const verifyApproval: VerifyNativePublishingApproval = (...args) =>
     verifyNativePublishingApprovalWithKey(...args, approvalHmacKey);
 
   const worker = createCoordinatedNativeWorker<ExecutionProjection>({
     trustedDataRoot: executionAuthorityRoot,
-    onDelivery: (receipt) => recordNativeDelivery(executionAuthorityRoot, approvalHmacKey, receipt),
+    onDelivery: (receipt) => recordNativeDelivery(executionAuthorityRoot, approvalHmacKey, receipt, fencePolicy),
     verifyApproval,
     resolveRequest: async (execution) => {
       const descriptor = execution.scope.descriptor;
@@ -395,8 +399,8 @@ export async function executeAuthorityRun(
 
       const workspaceRoot = realpathSync(executionAuthorityRoot);
       const [docxPath, composedIdmlPath] = await Promise.all([
-        materializeExecutionInput(workspaceRoot, docx, resolved.native.nativeSourceDocxSha256, 'docx'),
-        materializeExecutionInput(workspaceRoot, composed, resolved.native.nativeComposedIdmlSha256, 'idml'),
+        materializeExecutionInput(workspaceRoot, docx, resolved.native.nativeSourceDocxSha256, 'docx', { fencePolicy }),
+        materializeExecutionInput(workspaceRoot, composed, resolved.native.nativeComposedIdmlSha256, 'idml', { fencePolicy }),
       ]);
       const outputScope = path.join(workspaceRoot, '.local', 'artifacts', 'publishing', resolved.productionRunId);
       const { approval, admissionClaim } = buildApprovalAndClaim({

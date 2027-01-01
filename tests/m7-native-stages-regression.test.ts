@@ -295,11 +295,11 @@ test('native stages bind the applied run receipt and reject out-of-order or repe
   assert.equal(runner.mock.callCount(), calls);
   assert.deepEqual(await readNativeStageLedger(ctx.root, selection), composed.ledger);
   const changedHost = { ...composed.record, hostIdentity: 'another host' };
-  await writeNativeStageLedger(ctx.root, { ...composed.ledger, stages: { native_compose: changedHost } });
+  await writeNativeStageLedger(ctx.root, { ...composed.ledger, stages: { native_compose: changedHost } }, { mode: 'explicit-unfenced', reason: 'unit-test' });
   await assert.rejects(advanceNativeStage(ctx.root, ctx.repo, selection, options), /NATIVE_HOST_IDENTITY_CHANGED/);
   for (const status of ['running', 'completed'] as const) {
     const outOfOrder = { ...composed.record, stage: 'native_proof_render' as const, status };
-    await writeNativeStageLedger(ctx.root, { ...composed.ledger, stages: { ...composed.ledger.stages, native_proof_render: outOfOrder } });
+    await writeNativeStageLedger(ctx.root, { ...composed.ledger, stages: { ...composed.ledger.stages, native_proof_render: outOfOrder } }, { mode: 'explicit-unfenced', reason: 'unit-test' });
     if (status === 'running') {
       assert.equal((await inspectNativeStages(ctx.root, ctx.repo, selection)).blocked, true);
       await assert.rejects(advanceNativeStage(ctx.root, ctx.repo, selection, options), /RECONCILE_NATIVE_STAGE_FIRST/);
@@ -309,7 +309,7 @@ test('native stages bind the applied run receipt and reject out-of-order or repe
     }
   }
   assert.equal(runner.mock.callCount(), calls);
-  await writeNativeStageLedger(ctx.root, { ...composed.ledger, compositionId: 'other' });
+  await writeNativeStageLedger(ctx.root, { ...composed.ledger, compositionId: 'other' }, { mode: 'explicit-unfenced', reason: 'unit-test' });
   await assert.rejects(advanceNativeStage(ctx.root, ctx.repo, selection, options), /NATIVE_STAGE_SCOPE_CHANGED/);
   const stale = await callMcp<Record<string, unknown>>(ctx.client, 'resume_issue_run', selection);
   assert.equal(stale.reason, 'reconcile-native-stage');
@@ -700,7 +700,7 @@ test('M7 Defect 5 & 6: three_way_revision applies all edits, verifies live story
   delete legacy.stages.three_way_revision!.pdfProofSha256;
   delete legacy.stages.three_way_revision!.pdfProofPath;
   delete legacy.stages.three_way_revision!.proofPages;
-  await writeNativeStageLedger(ctx.root, legacy);
+  await writeNativeStageLedger(ctx.root, legacy, { mode: 'explicit-unfenced', reason: 'unit-test' });
   const unproven = await callMcp<Record<string, unknown>>(ctx.client, 'resume_issue_run', selection);
   assert.equal(unproven.reason, 'revised-proof-required');
   assert.equal(unproven.next, 'start_issue_run');

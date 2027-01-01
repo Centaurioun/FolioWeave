@@ -112,7 +112,7 @@ async function fixture(t: test.TestContext, cell?: string) {
   const key = { projectId, planId: plan.planId, expectedVersion: plan.version };
   const { runRef } = await saveRecipe(root, repo, Recipe.parse({
     requestKey: randomUUID(), layout, source: { kind: 'existing', ...key }, nativeWordStructures: true,
-  }));
+  }), { mode: 'explicit-unfenced', reason: 'unit-test' });
   async function retouched(change?: [string, string]) {
     const file = await upload('return.idml', await returnedLayout(template, change));
     return { ...key, layoutFileId: file.fileId, layoutSha256: file.sha256 };

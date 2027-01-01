@@ -288,6 +288,9 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   );
 
   if (agentProposalsEnabled) {
+    if (!ctx.writerFenceToken) {
+      throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+    }
     registerProposalRoutes(
       app,
       repository,
@@ -296,6 +299,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       persistCommittedSourceArtifact,
       issueCompositionService,
       (req) => localPairing.authenticate(getCookie(req, 'folio_local_session'))?.actorId,
+      { mode: 'fenced', token: ctx.writerFenceToken },
     );
   }
 

@@ -181,7 +181,7 @@ function registerImportedIssueStart({ server, read, root }: RunTools): void {
           },
           source: { ...draft, kind: 'new' },
         });
-        return bounded(await saveRecipe(root, repo, parsed));
+        return bounded(await saveRecipe(root, repo, parsed, { mode: 'explicit-unfenced', reason: 'external-mcp-caller' }));
       } catch (e) {
         return failure(e);
       }
@@ -200,7 +200,7 @@ function registerRunHistoryAndStart({ server, read, root, submit }: ExecutionToo
     },
     async (input) => {
       try {
-        return bounded(await saveRecipe(root, await read(), input));
+        return bounded(await saveRecipe(root, await read(), input, { mode: 'explicit-unfenced', reason: 'external-mcp-caller' }));
       } catch (e) {
         return failure(e);
       }
@@ -328,7 +328,7 @@ function registerRunAdjustments({ server, read, root }: RunTools): void {
           throw new IssueError('RESTART_ADJUSTMENT_PREVIEW');
         }
         return bounded({
-          ...(await saveRecipe(root, repo, recipe)),
+          ...(await saveRecipe(root, repo, recipe, { mode: 'explicit-unfenced', reason: 'external-mcp-caller' })),
           parentRunRef: input.runRef,
           next: 'resume_issue_run',
         });
