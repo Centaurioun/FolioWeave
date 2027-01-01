@@ -13,7 +13,7 @@ const runnerPath = fileURLToPath(import.meta.url);
 
 function gitPaths(repositoryRoot: string, args: string[]): string[] {
   try {
-    const output = execFileSync('git', args, { cwd: repositoryRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const output = execFileSync('git', args, { cwd: repositoryRoot, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
     return output.split('\0').filter(Boolean);
   } catch {
     throw new Error('Test discovery requires a Git working tree with an available Git executable.');

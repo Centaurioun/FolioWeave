@@ -24,6 +24,8 @@ import {
   isProjectRepositoryBound,
   withProjectWriterOperation,
   type ProjectWriterLease,
+  type WriterFencePolicy,
+  type WriterFenceToken,
 } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import type { NativeJobStore } from './src/server/native-job-store.ts';
@@ -134,6 +136,57 @@ function resolveValidatedLocalApiToken(explicitToken?: string): string {
   return token;
 }
 
+function resolveAuxiliaryFencePolicy(
+  readOnly: boolean,
+  writerFenceToken?: WriterFenceToken,
+): WriterFencePolicy {
+  if (readOnly) return { mode: 'explicit-unfenced', reason: 'read-only-server' };
+  return { mode: 'fenced', token: writerFenceToken! };
+}
+
+async function initializeNativeAuxiliaryServices(params: {
+  options: AppServerOptions;
+  repository: ProjectRepository;
+  dataRoot: string;
+  readOnly: boolean;
+  writerFenceToken?: WriterFenceToken;
+  artifactStore: LocalArtifactStore;
+  jobStore: NativeJobStore;
+}) {
+  const { options, repository, dataRoot, readOnly, writerFenceToken, artifactStore, jobStore } = params;
+  const materializationWorkspace = path.resolve(
+    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
+  );
+  const auxiliaryFencePolicy = resolveAuxiliaryFencePolicy(readOnly, writerFenceToken);
+  const materializer = new NativeDerivativeMaterializer(
+    materializationWorkspace,
+    artifactStore,
+    jobStore,
+    artifactStore,
+    { fencePolicy: auxiliaryFencePolicy },
+  );
+  const nativeChannel = new NativeHostChannelService({
+    artifacts: artifactStore,
+    jobs: jobStore,
+    lookupCurrent: buildWorkspaceSnapshotLookup(options, repository),
+    materializationWorkspace,
+    now: options.now,
+  });
+  const nativeDiscovery = new NativeDiscoverySessionStore(
+    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
+    {
+      now: options.now,
+      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
+      fencePolicy: auxiliaryFencePolicy,
+    },
+  );
+  if (!readOnly) {
+    await nativeDiscovery.load();
+    assertProjectRepositoryWritable(repository);
+  }
+  return { materializer, nativeChannel, nativeDiscovery };
+}
+
 async function initializeServerRuntimeState(options: AppServerOptions, repository: ProjectRepository) {
   const readOnly = options.readOnly === true;
   assertRepositoryAccessMode(readOnly, repository);
@@ -207,40 +260,25 @@ async function initializeServerServices(params: {
   dataRoot: string;
   readOnly: boolean;
   automaticLocal: boolean;
+  writerFenceToken?: WriterFenceToken;
   artifactStore: LocalArtifactStore;
   jobStore: NativeJobStore;
 }) {
-  const { options, repository, dataRoot, readOnly, automaticLocal, artifactStore, jobStore } = params;
+  const { options, repository, dataRoot, readOnly, automaticLocal, writerFenceToken, artifactStore, jobStore } = params;
   const bootSecret = automaticLocal ? generateLocalApiToken() : undefined;
-  const pairingSecret = bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET;
-  const localPairing = new LocalPairing(pairingSecret, { now: options.now });
-  const materializationWorkspace = path.resolve(
-    options.materializationWorkspace ?? path.join(dataRoot, 'native-materializations'),
+  const localPairing = new LocalPairing(
+    bootSecret ?? options.pairingSecret ?? process.env.FOLIOWEAVE_LOCAL_PAIRING_SECRET,
+    { now: options.now },
   );
-  const materializer = new NativeDerivativeMaterializer(
-    materializationWorkspace,
+  const { materializer, nativeChannel, nativeDiscovery } = await initializeNativeAuxiliaryServices({
+    options,
+    repository,
+    dataRoot,
+    readOnly,
+    writerFenceToken,
     artifactStore,
     jobStore,
-    artifactStore,
-  );
-  const nativeChannel = new NativeHostChannelService({
-    artifacts: artifactStore,
-    jobs: jobStore,
-    lookupCurrent: buildWorkspaceSnapshotLookup(options, repository),
-    materializationWorkspace,
-    now: options.now,
   });
-  const nativeDiscovery = new NativeDiscoverySessionStore(
-    path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
-    {
-      now: options.now,
-      enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
-    },
-  );
-  if (!readOnly) {
-    await nativeDiscovery.load();
-    assertProjectRepositoryWritable(repository);
-  }
   const issueCompositionService = createServerCompositionService({
     repository,
     artifactStore,
@@ -376,6 +414,7 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     dataRoot: runtime.dataRoot,
     readOnly: runtime.readOnly,
     automaticLocal: runtime.automaticLocal,
+    writerFenceToken: runtime.writerFenceToken,
     artifactStore: runtime.artifactStore,
     jobStore: runtime.jobStore,
   });
@@ -564,6 +603,7 @@ async function startServer() {
           lockDev: lockIdentity.lockDev,
           lockIno: lockIdentity.lockIno,
           port,
+          fencePolicy: { mode: 'fenced', token: getLeaseWriterFenceToken(lease) },
         })
       : undefined;
     const listener = listenLocalOnly(app, port, () => {

@@ -53,7 +53,7 @@ async function start() {
     if (pilot) {
       const action = {kind: 'create_project' as const, name: 'Synthetic pilot', publicationTitle: 'Test edition'};
       await enqueueProposal(dataRoot, {version: 1, created: Date.now(), requestKey: randomUUID(),
-        before: proposalBaseline(repository, action), action});
+        before: proposalBaseline(repository, action), action}, { mode: 'explicit-unfenced', reason: 'unit-test' });
     } else await withProjectWriterOperation(repository, async () => {
       const project = repository.createProject({
         name: '[G2 SYNTHETIC TEST] Editorial E2E workspace',
