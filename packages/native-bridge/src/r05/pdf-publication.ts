@@ -1,3 +1,4 @@
+import { separateContentsRows } from './pdf-contents.ts';
 import { verifyAndHashRegularFile } from '../appleevent-runner.ts';
 import {
   PDF_EXTRACTION_NORMALIZATION_CONTRACT,
@@ -110,12 +111,13 @@ async function inspectAndEvaluateExportedPdf(
   let coverageResult: PdfTextCoverageResult | undefined;
   let orderedCoveragePassed = false;
   if (request.expectedTextParagraphs !== undefined) {
+    const editorialPages = separateContentsRows(inspected.pagesText, request.reopenedContents);
     const supplementalStreams = [...(request.expectedTextBoxParagraphGroups ?? [])];
     if (request.expectedFootnoteParagraphs?.length) supplementalStreams.push(request.expectedFootnoteParagraphs);
     coverageResult = verifyOrderedPdfTextCoverage({
       pagesText: request.inlineFootnoteAnchors?.length
-        ? normalizeRenderedFootnoteLabels(inspected.pagesText, request.inlineFootnoteAnchors)
-        : inspected.pagesText,
+        ? normalizeRenderedFootnoteLabels(editorialPages, request.inlineFootnoteAnchors)
+        : editorialPages,
       expectedTextParagraphs: request.expectedTextParagraphs,
       rejectUnexpectedText: request.rejectUnexpectedText,
     }, supplementalStreams);

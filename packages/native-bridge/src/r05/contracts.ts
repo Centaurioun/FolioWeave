@@ -91,6 +91,7 @@ export interface NativePdfProofRequest {
   readonly minPageCount?: number;
   readonly expectedTextParagraphs?: readonly string[];
   readonly expectedFootnoteParagraphs?: readonly string[];
+  readonly reopenedContents?: import('./pdf-contents.ts').ReopenedContents;
   readonly expectedTextBoxParagraphGroups?: readonly (readonly string[])[];
   readonly inlineFootnoteAnchors?: readonly {
     readonly text: string;

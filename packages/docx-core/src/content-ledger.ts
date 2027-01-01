@@ -269,6 +269,10 @@ function parseNotes(input: {
     const revisions: ContentLedgerBlockRevision[] = [];
     const unsupportedConstructs: string[] = [];
 
+    if (rawNote.unmappedContent) {
+      const sourcePath = `${partPath}/${kind}[${rawNote.id}]`;
+      markLedgerConstruct(sourcePath, 'unmapped-note-content', 'unsupported', unsupported, unsupportedConstructs);
+    }
     for (const p of rawNote.paragraphs) {
       const sourcePath = `${partPath}/${kind}[${rawNote.id}]/p[${text.length}]`;
       const parsed = parseLedgerParagraph(p, `${kind}-${rawNote.id}-p-${text.length}`, sourcePath, rawNote.rels, unsupported);

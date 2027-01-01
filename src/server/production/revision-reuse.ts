@@ -92,7 +92,12 @@ function collectArticleImageReuse(ctx: {
     const retained = plan.plannedImages?.find((i) => i.frameRef === image.frameRef);
     const validPrior = Boolean(retained) && Boolean(imagePlanState(prior, report, image)) && image.manuscriptSha256 === originalSha256;
     if (!validPrior || !retained) throw new IssueError('MANUAL_IMAGE_REVIEW_REQUIRED');
-    if (retained.articleId === article.articleId && retained.manuscriptSha256 === revisedSha256) continue;
+    if (retained.articleId === article.articleId && retained.manuscriptSha256 === revisedSha256) {
+      const expected = { ...image, articleId: article.articleId, manuscriptSha256: revisedSha256 };
+      if (fingerprint(retained) !== fingerprint(expected)) throw new IssueError('IMAGE_CHOICE_CHANGED');
+      plannedImageSource(repo, plan.projectId, retained.fileId, retained.sourceSha256);
+      continue;
+    }
     if (fingerprint(image) !== fingerprint(retained)) throw new IssueError('IMAGE_CHOICE_CHANGED');
     plannedImageSource(repo, plan.projectId, image.fileId, image.sourceSha256);
     images.push({
@@ -101,6 +106,7 @@ function collectArticleImageReuse(ctx: {
       fileId: image.fileId,
       sourceSha256: image.sourceSha256,
       fit: image.fit,
+      ...(image.editorial && { editorial: image.editorial }),
     });
     pendingImages++;
   }
