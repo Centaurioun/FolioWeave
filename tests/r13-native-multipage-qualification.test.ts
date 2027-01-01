@@ -69,6 +69,10 @@ import {
   type MockExtendScriptFaultInjection,
 } from './helpers/extendscript-vm-harness.ts';
 import { createFakePopplerBinaries } from './helpers/fake-poppler-binaries.ts';
+import {
+  assertSpacerFidelityAndTypography,
+  buildSpacerMultiPageComposedFixture,
+} from './helpers/r13-spacer-projection.ts';
 
 
 // Validation-only cases receive a runner that fails closed if reached.
@@ -2970,5 +2974,49 @@ test('R14-05: verifyOrderedPdfTextCoverage linear-scan scale and semantic equiva
       err.message ===
         'PDF_TEXT_COVERAGE_FAILED: Exported PDF ordered text coverage failed: missing=[], reordered=[], duplicated=[], unexpectedCount=3, ambiguousCount=0.',
   );
+});
+
+test('R13 Regression: composed-IDML pipeline, pre-save/post-reopen text fidelity, and typography verification pass on Turkish multi-page manuscript with leading, interleaved, and trailing empty spacer paragraphs', async (t) => {
+  const fixture = await buildSpacerMultiPageComposedFixture();
+  const h = await setupR13QualificationHarness(t, {
+    docxOverride: fixture.spacerDocxBytes,
+    composedIdmlOverride: fixture.composed.buffer,
+  });
+  const runId = 'r13-spacer-projection-01';
+  const outputScope = path.join(h.workspaceRoot, '.local', 'artifacts', 'publishing', runId);
+  const { job, claimBinding, signingApproval } = await h.admitViaHttp(
+    'op-r13-spacer',
+    'idem-r13-spacer',
+    outputScope,
+  );
+  const stores = await createPipelineStoresHelpers(h);
+
+  const receipt = await executeNativePublishingPipeline({
+    jobId: job.jobId,
+    docxPath: h.docxPath,
+    composedIdmlPath: h.composedIdmlPath,
+    overflowLayout: fixture.spacerOverflowLayout,
+    targetStoryId: h.targetStory.storyId,
+    semanticContext: h.semanticContext,
+    expectedVersion: h.confirmedPlan.version,
+    currentPlanVersion: h.confirmedPlan.version,
+    approvedOperationId: signingApproval.operationId,
+    approval: signingApproval,
+    admissionClaim: claimBinding,
+    options: {
+      workspaceRoot: h.workspaceRoot,
+      runId,
+      runner: h.host.runDispatch,
+      admissionClaimVerifier: verifySyntheticNativeClaim,
+      jobLifecycleHooks: stores.jobLifecycleHooks,
+      composedVerificationMode: 'synthetic-harness',
+      pdfInspector: createCiPopplerEquivalentInspector(),
+      durableLockOptions: { hostIdentity: PILOT_REQUIRED_INDESIGN_HOST_IDENTITY },
+    },
+  });
+
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.placement.placedParagraphCount, fixture.projection.blocks.length);
+  assertSpacerFidelityAndTypography(fixture.expectedBlocks);
 });
 
