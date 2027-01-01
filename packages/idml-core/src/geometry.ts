@@ -74,31 +74,36 @@ export function affineTransform(
   return { a, b, c, d, e, f };
 }
 
+function classifyAffineToken(token: unknown): 'invalid' | 'non-finite' | 'valid' {
+  if (typeof token !== 'number' && typeof token !== 'string') return 'invalid';
+  if (typeof token === 'number') return Number.isFinite(token) ? 'valid' : 'non-finite';
+  const trimmed = token.trim();
+  if (/^(?:NaN|[+-]?Infinity)$/i.test(trimmed)) return 'non-finite';
+  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(trimmed) ? 'valid' : 'invalid';
+}
+
+function validateTransformTokens(tokens: readonly unknown[]): TransformResolution | number[] {
+  if (tokens.length !== 6) return { status: 'unsupported', reason: 'malformed-transform' };
+  for (const token of tokens) {
+    const kind = classifyAffineToken(token);
+    if (kind === 'invalid') return { status: 'unsupported', reason: 'malformed-transform' };
+    if (kind === 'non-finite') return { status: 'unsupported', reason: 'non-finite-transform' };
+  }
+  const values = tokens.map(Number);
+  return values.every(Number.isFinite) ? values : { status: 'unsupported', reason: 'non-finite-transform' };
+}
+
 /** Parse an IDML six-number ItemTransform (a b c d tx ty); omission is not identity. */
 export function parseAffineTransform(raw: unknown): TransformResolution {
   if (raw === undefined || raw === null || raw === '') return { status: 'ambiguous', reason: 'missing-transform' };
   if (typeof raw !== 'string' && !Array.isArray(raw)) return { status: 'unsupported', reason: 'malformed-transform' };
   const tokens = Array.isArray(raw) ? raw : String(raw).trim().split(/\s+/);
-  if (tokens.length !== 6) return { status: 'unsupported', reason: 'malformed-transform' };
-  if (tokens.some((token) => typeof token !== 'number' && typeof token !== 'string')) {
-    return { status: 'unsupported', reason: 'malformed-transform' };
-  }
-  if (tokens.some((token) => typeof token === 'string' && /^(?:NaN|[+-]?Infinity)$/i.test(token.trim()))) {
-    return { status: 'unsupported', reason: 'non-finite-transform' };
-  }
-  if (tokens.some((token) => typeof token === 'string' && !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(token.trim()))) {
-    return { status: 'unsupported', reason: 'malformed-transform' };
-  }
-  const values = tokens.map(Number);
-  if (values.length !== 6) return { status: 'unsupported', reason: 'malformed-transform' };
-  if (!values.every(Number.isFinite)) return { status: 'unsupported', reason: 'non-finite-transform' };
-  const [a, b, c, d, e, f] = values;
-  const determinant = a! * d! - b! * c!;
-  if (!Number.isFinite(determinant)) return { status: 'unsupported', reason: 'non-finite-transform' };
-  if (isSingular(a!, b!, c!, d!)) {
-    return { status: 'unsupported', reason: 'singular-transform' };
-  }
-  return { status: 'resolved', transform: affineTransform(a!, b!, c!, d!, e!, f!) };
+  const validated = validateTransformTokens(tokens);
+  if (!Array.isArray(validated)) return validated;
+  const [a, b, c, d, e, f] = validated as [number, number, number, number, number, number];
+  if (!Number.isFinite(a * d - b * c)) return { status: 'unsupported', reason: 'non-finite-transform' };
+  if (isSingular(a, b, c, d)) return { status: 'unsupported', reason: 'singular-transform' };
+  return { status: 'resolved', transform: affineTransform(a, b, c, d, e, f) };
 }
 
 /** Compose inner-to-outer IDML ItemTransforms, failing closed if any member is absent. */
@@ -287,10 +292,36 @@ function lineIntersection(s: Point2D, e: Point2D, a: Point2D, b: Point2D): Point
   return { x: s.x + t * dx1, y: s.y + t * dy1 };
 }
 
+function clipPolygonAgainstEdge(
+  input: readonly Point2D[],
+  a: Point2D,
+  b: Point2D,
+  orientation: number,
+): Point2D[] {
+  const output: Point2D[] = [];
+  let start = input[input.length - 1]!;
+  for (const end of input) {
+    const crossTolerance = Number.EPSILON * coordinateScale([a, b, start, end]) * Math.hypot(b.x - a.x, b.y - a.y) * 16;
+    const startInside = orientation * cross(a, b, start) >= -crossTolerance;
+    const endInside = orientation * cross(a, b, end) >= -crossTolerance;
+    if (endInside) {
+      if (!startInside) output.push(lineIntersection(start, end, a, b));
+      output.push(end);
+    } else if (startInside) {
+      output.push(lineIntersection(start, end, a, b));
+    }
+    start = end;
+  }
+  return output;
+}
+
+function isValidFinitePolygon(polygon: readonly Point2D[]): boolean {
+  return polygon.length >= 3 && polygon.every(({ x, y }) => finite(x, y));
+}
+
 /** Convex polygon intersection via Sutherland–Hodgman clipping. */
 export function intersectConvexPolygons(subject: Point2D[], clip: Point2D[]): PolygonIntersection {
-  if (subject.length < 3 || clip.length < 3 ||
-    !subject.every(({ x, y }) => finite(x, y)) || !clip.every(({ x, y }) => finite(x, y))) {
+  if (!isValidFinitePolygon(subject) || !isValidFinitePolygon(clip)) {
     return { status: 'resolved', polygon: [], area: 0 };
   }
   if (!isConvexPolygon(subject) || !isConvexPolygon(clip)) {
@@ -299,23 +330,7 @@ export function intersectConvexPolygons(subject: Point2D[], clip: Point2D[]): Po
   let output = subject.map((point) => ({ ...point }));
   const orientation = signedArea(clip) >= 0 ? 1 : -1;
   for (let i = 0; i < clip.length && output.length; i++) {
-    const a = clip[i]!;
-    const b = clip[(i + 1) % clip.length]!;
-    const input = output;
-    output = [];
-    let start = input[input.length - 1]!;
-    for (const end of input) {
-      const crossTolerance = Number.EPSILON * coordinateScale([a, b, start, end]) * Math.hypot(b.x - a.x, b.y - a.y) * 16;
-      const startInside = orientation * cross(a, b, start) >= -crossTolerance;
-      const endInside = orientation * cross(a, b, end) >= -crossTolerance;
-      if (endInside) {
-        if (!startInside) output.push(lineIntersection(start, end, a, b));
-        output.push(end);
-      } else if (startInside) {
-        output.push(lineIntersection(start, end, a, b));
-      }
-      start = end;
-    }
+    output = clipPolygonAgainstEdge(output, clip[i]!, clip[(i + 1) % clip.length]!, orientation);
   }
   return { status: 'resolved', polygon: output, area: polygonArea(output) };
 }
@@ -359,35 +374,46 @@ function areaTolerance(polygon: Point2D[], area: number): number {
   return Math.max(Math.abs(area) * 1e-12, Number.EPSILON * scale * extent * polygon.length * 16);
 }
 
+function hasPositiveAreaPolygon(polygon: Point2D[] | null): polygon is Point2D[] {
+  return Boolean(polygon && isValidFinitePolygon(polygon) && polygonArea(polygon) > 0);
+}
+
+function classifyPolygonPageHits(
+  polygon: Point2D[],
+  itemArea: number,
+  hits: ReadonlyArray<{ pageId: string; area: number }>,
+): PolygonPageAssignment {
+  const candidatePageIds = hits.map(({ pageId }) => pageId);
+  if (!hits.length) return { status: 'ambiguous', reason: 'no-page-intersection', candidatePageIds };
+  if (hits.length > 1) return { status: 'ambiguous', reason: 'crosses-pages', candidatePageIds };
+  const overlapTol = Math.max(itemArea * 1e-9, areaTolerance(polygon, itemArea));
+  if (Math.abs(hits[0]!.area - itemArea) > overlapTol) {
+    return { status: 'ambiguous', reason: 'partial-page-overlap', candidatePageIds };
+  }
+  return { status: 'resolved', pageId: hits[0]!.pageId, candidatePageIds };
+}
+
 /** Attribute only when the full polygon lies within exactly one known page. */
 export function resolvePolygonPage(polygon: Point2D[] | null, pages: PolygonPage[]): PolygonPageAssignment {
   if (!polygon) return { status: 'ambiguous', reason: 'missing-polygon', candidatePageIds: [] };
-  if (polygon.length < 3 || !polygon.every(({ x, y }) => finite(x, y)) || !(polygonArea(polygon) > 0)) {
+  if (!hasPositiveAreaPolygon(polygon) || !isConvexPolygon(polygon)) {
     return { status: 'ambiguous', reason: 'invalid-polygon', candidatePageIds: [] };
   }
-  const validPages = pages.filter(({ polygon: page }) => page && page.length >= 3 && page.every(({ x, y }) => finite(x, y)) && polygonArea(page) > 0);
+  const validPages = pages.filter(({ polygon: page }) => hasPositiveAreaPolygon(page));
   if (validPages.length !== pages.length) {
     return { status: 'ambiguous', reason: 'missing-page-geometry', candidatePageIds: [] };
   }
   const itemArea = polygonArea(polygon);
-  if (!isConvexPolygon(polygon)) return { status: 'ambiguous', reason: 'invalid-polygon', candidatePageIds: [] };
-  const intersections = validPages.map(({ pageId, polygon: page }) => {
-    const result = intersectConvexPolygons(polygon, page!);
-    return { pageId, area: result.area, status: result.status };
-  });
+  const intersections = validPages.map(({ pageId, polygon: page }) => ({
+    pageId,
+    ...intersectConvexPolygons(polygon, page!),
+  }));
   if (intersections.some(({ status }) => status === 'unsupported')) {
     return { status: 'ambiguous', reason: 'invalid-polygon', candidatePageIds: [] };
   }
   const hitTolerance = areaTolerance(polygon, itemArea);
-  const hits = intersections.filter(({ area }) => area > hitTolerance)
-    .sort((a, b) => a.pageId.localeCompare(b.pageId));
-  const candidatePageIds = hits.map(({ pageId }) => pageId);
-  if (!hits.length) return { status: 'ambiguous', reason: 'no-page-intersection', candidatePageIds };
-  if (hits.length > 1) return { status: 'ambiguous', reason: 'crosses-pages', candidatePageIds };
-  if (Math.abs(hits[0]!.area - itemArea) > Math.max(itemArea * 1e-9, areaTolerance(polygon, itemArea))) {
-    return { status: 'ambiguous', reason: 'partial-page-overlap', candidatePageIds };
-  }
-  return { status: 'resolved', pageId: hits[0]!.pageId, candidatePageIds };
+  const hits = intersections.filter(({ area }) => area > hitTolerance).sort((a, b) => a.pageId.localeCompare(b.pageId));
+  return classifyPolygonPageHits(polygon, itemArea, hits);
 }
 
 export function boundsToPolygon(bounds: Bounds2D): Point2D[] {
@@ -423,6 +449,16 @@ export function transformBounds(transform: AffineTransform, bounds: Bounds2D): B
   return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
 }
 
+function isFrameInsidePage(frame: Bounds2D, pageBounds: Bounds2D | null): boolean {
+  if (!pageBounds || !finite(pageBounds.top, pageBounds.left, pageBounds.bottom, pageBounds.right)) return false;
+  return (
+    frame.top >= pageBounds.top &&
+    frame.left >= pageBounds.left &&
+    frame.bottom <= pageBounds.bottom &&
+    frame.right <= pageBounds.right
+  );
+}
+
 /**
  * Assign only when the full frame bounds fit inside exactly one page. Partial
  * overlaps, missing geometry, and overlapping page bounds remain ambiguous.
@@ -431,12 +467,8 @@ export function resolveContainingPage(frame: Bounds2D | null, pages: PageBounds[
   if (!frame || !finite(frame.top, frame.left, frame.bottom, frame.right)) {
     return { status: 'ambiguous', reason: 'missing-bounds', candidatePageIds: [] };
   }
-  const candidates = pages.filter(({ bounds }) => bounds &&
-    finite(bounds.top, bounds.left, bounds.bottom, bounds.right) &&
-    frame.top >= bounds.top && frame.left >= bounds.left &&
-    frame.bottom <= bounds.bottom && frame.right <= bounds.right
-  ).map(({ pageId }) => pageId);
-  if (candidates.length === 1) return { status: 'resolved', pageId: candidates[0] };
+  const candidates = pages.filter(({ bounds }) => isFrameInsidePage(frame, bounds)).map(({ pageId }) => pageId);
+  if (candidates.length === 1) return { status: 'resolved', pageId: candidates[0]! };
   return {
     status: 'ambiguous',
     reason: candidates.length ? 'multiple-containing-pages' : 'no-containing-page',

@@ -240,7 +240,7 @@ test('extractGridStructure selects modal columnCount and averages columnWidthPt 
   assert.equal(grid.columnWidthPt, 180);
 });
 
-test('extractStoryThreading uses usableFrameBounds and returns zero capacity on null or unusable bounds', () => {
+test('extractStoryThreading uses usableFrameBounds and returns null capacity on null or unusable bounds', () => {
   const story = makeStory('s-null', ['p-body'], 100, ['f-null', 'f-ambig']);
   const frames: IdmlTextFrameRecord[] = [
     makeFrame('f-null', 's-null', { bounds: null }),
@@ -251,8 +251,8 @@ test('extractStoryThreading uses usableFrameBounds and returns zero capacity on 
   ];
 
   const [thread] = extractStoryThreading([story], frames);
-  assert.equal(thread.estimatedWordCapacity, 0);
-  assert.equal(thread.estimatedCharacterCapacity, 0);
+  assert.equal(thread.estimatedWordCapacity, null);
+  assert.equal(thread.estimatedCharacterCapacity, null);
 });
 
 test('deriveArchetypeFromSpread emits body-flow and detected role slots and avoids 2-thread interview misclassification', () => {

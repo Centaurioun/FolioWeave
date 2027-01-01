@@ -10,7 +10,6 @@ import {
   StructuredArticleSchema,
   VersionedIssuePlanSchema,
   WholeIssuePlanningResultSchema,
-  type HeuristicOversetRisk,
   type IdmlInspectionReport,
   type IssueSectionConstraint,
   type LockedArticleConstraint,
@@ -22,7 +21,8 @@ import {
   type WholeIssuePlanningResult,
 } from '../../contracts/src/index.ts';
 import { validateAndOptimizeIssueBudget } from '../../issue-planner/src/budget-optimizer.ts';
-import { analyzeStoryFlows } from './graph.ts';
+import { analyzeStoryFlows, type StoryFlowAnalysis } from './graph.ts';
+import { mergeSectionConstraints, scheduleConsistencyIssues } from './planning-consistency.ts';
 
 export type { StoryContinuationAlternative, StoryContinuationDiagnostic, StoryContinuationPlanningResult, StoryFlowFitEvidence } from '../../contracts/src/index.ts';
 export type StoryContinuationDiagnosticCode = StoryContinuationDiagnostic['code'];
@@ -41,229 +41,62 @@ export interface StoryContinuationPlanningInput {
   lockedArticles?: readonly LockedArticleConstraint[];
 }
 
-const unknownMeasurements = [
+const UNKNOWN_MEASUREMENTS = [
   'Font and glyph metrics', 'InDesign composition/reflow', 'Actual overset', 'Native frame capacity',
 ];
 
-function scheduleConsistencyIssues(plan: VersionedIssuePlan, result: WholeIssuePlanningResult): string[] {
-  const issues: string[] = [];
-  const plannedById = new Map<string, VersionedIssuePlan['articles'][number]>();
-  for (const planned of plan.articles) {
-    if (plannedById.has(planned.articleId)) issues.push(`Issue plan repeats article ${planned.articleId}.`);
-    plannedById.set(planned.articleId, planned);
-  }
-
-  const placementById = new Map<string, WholeIssuePlanningResult['placements'][number]>();
-  const groups = new Map<string, WholeIssuePlanningResult['placements']>();
-  for (const placement of result.placements) {
-    const planned = plannedById.get(placement.articleId);
-    if (placementById.has(placement.articleId)) issues.push(`Schedule repeats placement for ${placement.articleId}.`);
-    placementById.set(placement.articleId, placement);
-    if (!planned) {
-      issues.push(`Schedule placement ${placement.articleId} is absent from the current issue plan.`);
-      continue;
-    }
-    if (placement.position !== planned.position) issues.push(`Placement order for ${placement.articleId} differs from the current issue plan.`);
-    if (placement.sectionLabel !== planned.sectionLabel && !(plan.sectionConstraints?.length && planned.sectionId === undefined)) {
-      issues.push(`Section assignment for ${placement.articleId} differs from the current issue plan.`);
-    }
-    if (planned.sectionId !== undefined && placement.sectionId !== planned.sectionId) issues.push(`Stable section identity for ${placement.articleId} differs from the current issue plan.`);
-    if (placement.locked !== planned.locked) issues.push(`Lock state for ${placement.articleId} differs from the current issue plan.`);
-    if (placement.archetypeCandidates.length !== planned.archetypeCandidates.length ||
-        placement.archetypeCandidates.some((candidate, index) => candidate !== planned.archetypeCandidates[index])) {
-      issues.push(`Archetype candidates for ${placement.articleId} differ from the current issue plan.`);
-    }
-    const range = (value: { min: number; max: number; source: string }) => `${value.min}:${value.max}:${value.source}`;
-    if (range(placement.estimatedPages) !== range(planned.estimatedPages)) {
-      issues.push(`Scheduled heuristic page range for ${placement.articleId} differs between plan and placement.`);
-    }
-    // pageFitRecord is the content-fit estimate; the scheduled range can legitimately
-    // be replaced by an explicit fixedPageCount constraint in the existing optimizer.
-    if (placement.endPageMin - placement.startPageMin + 1 !== placement.estimatedPages.min ||
-        placement.endPageMax - placement.startPageMax + 1 !== placement.estimatedPages.max ||
-        placement.startPageMax < placement.startPageMin || placement.endPageMax < placement.endPageMin) {
-      issues.push(`Scheduled page intervals for ${placement.articleId} disagree with its heuristic range.`);
-    }
-    const sectionPlacements = groups.get(placement.sectionId) ?? [];
-    sectionPlacements.push(placement);
-    groups.set(placement.sectionId, sectionPlacements);
-  }
-  for (const planned of plan.articles) {
-    if (!placementById.has(planned.articleId)) issues.push(`Current issue-plan article ${planned.articleId} has no scheduled placement.`);
-  }
-  if (result.placements.length !== plan.articles.length) issues.push('Schedule placement count differs from the current issue plan.');
-  for (let index = 1; index < result.placements.length; index++) {
-    const previous = result.placements[index - 1];
-    const current = result.placements[index];
-    if (current.startPageMin <= previous.endPageMin || current.startPageMax <= previous.endPageMax) {
-      issues.push(`Schedule page intervals overlap or reverse between ${previous.articleId} and ${current.articleId}.`);
-    }
-  }
-
-  const sectionsById = new Map<string, WholeIssuePlanningResult['sections'][number]>();
-  for (const section of result.sections) {
-    if (sectionsById.has(section.sectionId)) issues.push(`Section summary repeats ${section.sectionId}.`);
-    sectionsById.set(section.sectionId, section);
-  }
-  if (sectionsById.size !== groups.size) issues.push('Section summaries do not cover exactly the scheduled section groups.');
-  const sectionOrder = [...groups.keys()];
-  if (result.sections.length !== sectionOrder.length || result.sections.some((section, index) => section.sectionId !== sectionOrder[index])) {
-    issues.push('Section summary order differs from the first-occurrence order in scheduled placements.');
-  }
-  for (const [sectionId, placements] of groups) {
-    const section = sectionsById.get(sectionId);
-    if (!section) {
-      issues.push(`Section ${sectionId} has placements but no summary.`);
-      continue;
-    }
-    const first = placements[0];
-    const last = placements[placements.length - 1];
-    const minPages = placements.reduce((sum, placement) => sum + placement.estimatedPages.min, 0);
-    const maxPages = placements.reduce((sum, placement) => sum + placement.estimatedPages.max, 0);
-    const effectiveMin = Math.max(minPages, section.fixedPageCount ?? 0);
-    const effectiveMax = Math.max(maxPages, section.fixedPageCount ?? 0);
-    const expectedEndMin = first.startPageMin + effectiveMin - 1;
-    const expectedEndMax = Math.max(last.endPageMax, first.startPageMax + effectiveMax - 1);
-    if (section.sectionLabel !== first.sectionLabel || section.sectionRole !== first.sectionRole ||
-        placements.some((placement) => placement.sectionLabel !== section.sectionLabel || placement.sectionRole !== section.sectionRole)) {
-      issues.push(`Section ${sectionId} identity conflicts with its placements.`);
-    }
-    if (section.articleIds.length !== placements.length || section.articleIds.some((articleId, index) => articleId !== placements[index].articleId)) {
-      issues.push(`Section ${sectionId} article membership/order conflicts with its placements.`);
-    }
-    if (section.startPageMin !== first.startPageMin || section.startPageMax !== first.startPageMax ||
-        section.endPageMin !== expectedEndMin || section.endPageMax !== expectedEndMax ||
-        section.estimatedMinPages !== effectiveMin || section.estimatedMaxPages !== effectiveMax ||
-        section.parityPaddingPages !== placements.reduce((sum, placement) => sum + placement.parityPaddingBeforeMin, 0)) {
-      issues.push(`Section ${sectionId} page summary conflicts with its placements.`);
-    }
-    if ((section.minPageBudget !== undefined && section.estimatedMinPages < section.minPageBudget) ||
-        (section.maxPageBudget !== undefined && section.estimatedMaxPages > section.maxPageBudget) ||
-        (section.minPageBudget !== undefined && section.maxPageBudget !== undefined && section.minPageBudget > section.maxPageBudget)) {
-      issues.push(`Section ${sectionId} page range conflicts with its reported page-budget constraints.`);
-    }
-    if ((section.lockedStartPage !== undefined && section.lockedStartPage !== first.startPageMin) ||
-        (section.startPageParity === 'recto' && first.startPageMin % 2 !== 1) ||
-        (section.startPageParity === 'verso' && first.startPageMin % 2 !== 0)) {
-      issues.push(`Section ${sectionId} start-page lock/parity conflicts with its first placement.`);
-    }
-  }
-
-  if (plan.sectionConstraints?.length) {
-    for (const constraint of plan.sectionConstraints) {
-      const summary = sectionsById.get(constraint.sectionId);
-      if (!summary) {
-        issues.push(`Persisted section ${constraint.sectionId} is absent from the recomputed schedule.`);
-        continue;
-      }
-      if (summary.sectionLabel !== constraint.sectionLabel ||
-          (constraint.sectionRole !== undefined && summary.sectionRole !== constraint.sectionRole) ||
-          (constraint.orderIndex !== undefined && summary.orderIndex !== constraint.orderIndex) ||
-          summary.locked !== Boolean(constraint.locked) ||
-          summary.lockedStartPage !== constraint.lockedStartPage ||
-          summary.startPageParity !== (constraint.startPageParity ?? 'any') ||
-          summary.fixedPageCount !== constraint.fixedPageCount ||
-          summary.minPageBudget !== constraint.minPageBudget ||
-          summary.maxPageBudget !== constraint.maxPageBudget) {
-        issues.push(`Recomputed schedule for persisted section ${constraint.sectionId} does not preserve its exact constraints.`);
-      }
-    }
-  }
-
-  const totalMinPages = result.sections.reduce((maximum, section) => Math.max(maximum, section.endPageMin), 0);
-  const totalMaxPages = result.sections.reduce((maximum, section) => Math.max(maximum, section.endPageMax), 0);
-  const totalParityPadding = result.placements.reduce((sum, placement) => sum + placement.parityPaddingBeforeMin, 0);
-  const budget = result.budgetReport;
-  if (budget.targetPageBudget !== plan.targetPageBudget || budget.totalMinPages !== totalMinPages ||
-      budget.totalMaxPages !== totalMaxPages || budget.totalParityPaddingPages !== totalParityPadding ||
-      budget.remainingMinBudgetPages !== plan.targetPageBudget - totalMinPages ||
-      budget.remainingMaxBudgetPages !== plan.targetPageBudget - totalMaxPages) {
-    issues.push('Whole-issue budget totals do not reconcile with the validated placement and section schedule.');
-  }
-  return issues;
-}
-
-function mergeSectionConstraints(
-  existing: IssueSectionConstraint,
-  incoming: IssueSectionConstraint,
-): { merged: IssueSectionConstraint; conflicts: string[] } {
-  const conflicts: string[] = [];
-  if (existing.sectionLabel !== incoming.sectionLabel || (existing.sectionRole && incoming.sectionRole && existing.sectionRole !== incoming.sectionRole) ||
-      (existing.orderIndex !== undefined && incoming.orderIndex !== undefined && existing.orderIndex !== incoming.orderIndex) ||
-      (existing.lockedStartPage !== undefined && incoming.lockedStartPage !== undefined && existing.lockedStartPage !== incoming.lockedStartPage) ||
-      (existing.fixedPageCount !== undefined && incoming.fixedPageCount !== undefined && existing.fixedPageCount !== incoming.fixedPageCount) ||
-      (existing.startPageParity !== undefined && existing.startPageParity !== 'any' && incoming.startPageParity !== undefined && incoming.startPageParity !== 'any' && existing.startPageParity !== incoming.startPageParity)) {
-    conflicts.push('Caller section constraints conflict with the existing whole-issue schedule.');
-  }
-  const minPageBudget = Math.max(existing.minPageBudget ?? 0, incoming.minPageBudget ?? 0) || undefined;
-  const maxPageBudget = Math.min(existing.maxPageBudget ?? Number.POSITIVE_INFINITY, incoming.maxPageBudget ?? Number.POSITIVE_INFINITY);
-  if (minPageBudget !== undefined && maxPageBudget !== Number.POSITIVE_INFINITY && minPageBudget > maxPageBudget) {
-    conflicts.push('Merged section minimum exceeds its maximum page budget.');
-  }
+function toSectionConstraintFromSummary(summary: WholeIssuePlanningResult['sections'][number]): IssueSectionConstraint {
   return {
-    merged: {
-      sectionId: existing.sectionId,
-      sectionLabel: existing.sectionLabel,
-      ...(existing.sectionRole ?? incoming.sectionRole ? { sectionRole: existing.sectionRole ?? incoming.sectionRole } : {}),
-      ...(existing.orderIndex ?? incoming.orderIndex !== undefined ? { orderIndex: existing.orderIndex ?? incoming.orderIndex } : {}),
-      locked: Boolean(existing.locked || incoming.locked),
-      ...(existing.lockedStartPage ?? incoming.lockedStartPage !== undefined ? { lockedStartPage: existing.lockedStartPage ?? incoming.lockedStartPage } : {}),
-      startPageParity: existing.startPageParity === 'any' || existing.startPageParity === undefined
-        ? incoming.startPageParity ?? existing.startPageParity ?? 'any'
-        : existing.startPageParity,
-      ...(existing.fixedPageCount ?? incoming.fixedPageCount !== undefined ? { fixedPageCount: existing.fixedPageCount ?? incoming.fixedPageCount } : {}),
-      ...(minPageBudget !== undefined ? { minPageBudget } : {}),
-      ...(maxPageBudget !== Number.POSITIVE_INFINITY ? { maxPageBudget } : {}),
-    },
-    conflicts,
+    sectionId: summary.sectionId,
+    sectionLabel: summary.sectionLabel,
+    sectionRole: summary.sectionRole,
+    orderIndex: summary.orderIndex,
+    locked: summary.locked,
+    ...(summary.lockedStartPage !== undefined ? { lockedStartPage: summary.lockedStartPage } : {}),
+    startPageParity: summary.startPageParity,
+    ...(summary.fixedPageCount !== undefined ? { fixedPageCount: summary.fixedPageCount } : {}),
+    ...(summary.minPageBudget !== undefined ? { minPageBudget: summary.minPageBudget } : {}),
+    ...(summary.maxPageBudget !== undefined ? { maxPageBudget: summary.maxPageBudget } : {}),
   };
 }
 
-/**
- * Produce at most two read-only alternatives. New frame/page slots are hypothetical labels,
- * never source identities. The function does not create edit operations or mutate the plan.
- */
-export async function planStoryContinuation(input: StoryContinuationPlanningInput): Promise<StoryContinuationPlanningResult> {
-  const report = IdmlInspectionReportSchema.parse(input.report);
-  const article = StructuredArticleSchema.parse(input.article);
-  const plan = VersionedIssuePlanSchema.parse(input.plan);
-  const wholeIssueResult = input.wholeIssueResult ? WholeIssuePlanningResultSchema.parse(input.wholeIssueResult) : undefined;
-  const suppliedSectionConstraints = (input.sectionConstraints ?? []).map((constraint) => IssueSectionConstraintSchema.parse(constraint));
-  const suppliedLockedArticles = (input.lockedArticles ?? []).map((constraint) => LockedArticleConstraintSchema.parse(constraint));
-  const sourcePlanDigest = await digestIssueCompositionProposal(plan);
-  const diagnostics: StoryContinuationDiagnostic[] = [];
-  const item = plan.articles.find((candidate) => candidate.articleId === article.articleId);
-  const fail = (code: StoryContinuationDiagnosticCode, message: string) => diagnostics.push({ code, message });
-  const sectionConstraintMap = new Map<string, IssueSectionConstraint>();
-  for (const summary of wholeIssueResult?.sections ?? []) {
-    sectionConstraintMap.set(summary.sectionId, {
-      sectionId: summary.sectionId,
-      sectionLabel: summary.sectionLabel,
-      sectionRole: summary.sectionRole,
-      orderIndex: summary.orderIndex,
-      locked: summary.locked,
-      ...(summary.lockedStartPage !== undefined ? { lockedStartPage: summary.lockedStartPage } : {}),
-      startPageParity: summary.startPageParity,
-      ...(summary.fixedPageCount !== undefined ? { fixedPageCount: summary.fixedPageCount } : {}),
-      ...(summary.minPageBudget !== undefined ? { minPageBudget: summary.minPageBudget } : {}),
-      ...(summary.maxPageBudget !== undefined ? { maxPageBudget: summary.maxPageBudget } : {}),
-    });
-  }
+function mergeSuppliedSections(
+  sectionMap: Map<string, IssueSectionConstraint>,
+  suppliedSectionConstraints: readonly IssueSectionConstraint[],
+  hasWholeIssue: boolean,
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void,
+): void {
   for (const constraint of suppliedSectionConstraints) {
-    const existing = sectionConstraintMap.get(constraint.sectionId);
+    const existing = sectionMap.get(constraint.sectionId);
     if (!existing) {
-      if (wholeIssueResult) fail('section-constraint-conflict', `Section ${constraint.sectionId} is absent from the supplied whole-issue schedule.`);
-      sectionConstraintMap.set(constraint.sectionId, constraint);
-    } else {
-      const { merged, conflicts } = mergeSectionConstraints(existing, constraint);
-      sectionConstraintMap.set(constraint.sectionId, merged);
-      for (const conflict of conflicts) fail('section-constraint-conflict', conflict);
+      if (hasWholeIssue) fail('section-constraint-conflict', `Section ${constraint.sectionId} is absent from the supplied whole-issue schedule.`);
+      sectionMap.set(constraint.sectionId, constraint);
+      continue;
     }
+    const { merged, conflicts } = mergeSectionConstraints(existing, constraint);
+    sectionMap.set(constraint.sectionId, merged);
+    for (const conflict of conflicts) fail('section-constraint-conflict', conflict);
   }
-  const effectiveSectionConstraints = [...sectionConstraintMap.values()];
-  const lockedArticleMap = new Map<string, LockedArticleConstraint>();
-  for (const placement of wholeIssueResult?.placements.filter((item) => item.locked) ?? []) {
-    lockedArticleMap.set(placement.articleId, {
+}
+
+function resolveEffectiveConstraints(
+  wholeIssueResult: WholeIssuePlanningResult | undefined,
+  suppliedSectionConstraints: readonly IssueSectionConstraint[],
+  suppliedLockedArticles: readonly LockedArticleConstraint[],
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void,
+): {
+  effectiveSectionConstraints: IssueSectionConstraint[];
+  effectiveLockedArticles: LockedArticleConstraint[];
+} {
+  const sectionMap = new Map<string, IssueSectionConstraint>();
+  for (const summary of wholeIssueResult?.sections ?? []) {
+    sectionMap.set(summary.sectionId, toSectionConstraintFromSummary(summary));
+  }
+  mergeSuppliedSections(sectionMap, suppliedSectionConstraints, Boolean(wholeIssueResult), fail);
+
+  const lockedMap = new Map<string, LockedArticleConstraint>();
+  for (const placement of wholeIssueResult?.placements.filter((p) => p.locked) ?? []) {
+    lockedMap.set(placement.articleId, {
       articleId: placement.articleId,
       lockedPosition: placement.position,
       lockedStartPage: placement.startPageMin,
@@ -271,140 +104,282 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
     });
   }
   for (const constraint of suppliedLockedArticles) {
-    lockedArticleMap.set(constraint.articleId, { ...lockedArticleMap.get(constraint.articleId), ...constraint });
+    lockedMap.set(constraint.articleId, { ...lockedMap.get(constraint.articleId), ...constraint });
   }
-  const effectiveLockedArticles = [...lockedArticleMap.values()];
+  return {
+    effectiveSectionConstraints: [...sectionMap.values()],
+    effectiveLockedArticles: [...lockedMap.values()],
+  };
+}
 
-  if (input.expectedPlanVersion !== plan.version) fail('stale-plan-version', `Expected plan v${input.expectedPlanVersion}, received v${plan.version}.`);
-  if (input.expectedPlanDigest !== sourcePlanDigest) fail('plan-digest-mismatch', 'The current issue-plan content differs from the expected proposal source.');
-  if (wholeIssueResult && (wholeIssueResult.plan.planId !== plan.planId || wholeIssueResult.plan.version !== plan.version)) {
+async function validatePlanAndScheduleConsistency(params: {
+  input: StoryContinuationPlanningInput;
+  plan: VersionedIssuePlan;
+  sourcePlanDigest: string;
+  wholeIssueResult: WholeIssuePlanningResult | undefined;
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void;
+}): Promise<void> {
+  const { input, plan, sourcePlanDigest, wholeIssueResult, fail } = params;
+  if (input.expectedPlanVersion !== plan.version) {
+    fail('stale-plan-version', `Expected plan v${input.expectedPlanVersion}, received v${plan.version}.`);
+  }
+  if (input.expectedPlanDigest !== sourcePlanDigest) {
+    fail('plan-digest-mismatch', 'The current issue-plan content differs from the expected proposal source.');
+  }
+  if (!wholeIssueResult) return;
+
+  if (wholeIssueResult.plan.planId !== plan.planId || wholeIssueResult.plan.version !== plan.version) {
     fail('stale-plan-version', 'The whole-issue schedule does not match the supplied issue plan identity/version.');
   }
-  if (wholeIssueResult) {
-    const scheduledPlanDigest = await digestIssueCompositionProposal(wholeIssueResult.plan);
-    if (scheduledPlanDigest !== sourcePlanDigest) {
-      fail('whole-issue-schedule-mismatch', 'The embedded schedule plan content differs from the current issue plan. Recompute the whole-issue schedule.');
-    }
-    for (const issue of scheduleConsistencyIssues(plan, wholeIssueResult)) {
-      fail('whole-issue-schedule-mismatch', `${issue} Recompute the whole-issue schedule.`);
-    }
-    if (!wholeIssueResult.budgetReport.valid || !wholeIssueResult.budgetReport.feasible) {
-      fail('optimizer-infeasible', 'The supplied whole-issue schedule is already invalid or infeasible; resolve its constraints before proposing continuation.');
-    }
+  const scheduledDigest = await digestIssueCompositionProposal(wholeIssueResult.plan);
+  if (scheduledDigest !== sourcePlanDigest) {
+    fail('whole-issue-schedule-mismatch', 'The embedded schedule plan content differs from the current issue plan. Recompute the whole-issue schedule.');
   }
-  if (!/^[a-f0-9]{64}$/i.test(report.sha256) || input.expectedSourceIdmlSha256 !== report.sha256) fail('source-hash-mismatch', 'The current IDML SHA-256 is invalid or differs from the proposal source identity.');
-  if (!/^[a-f0-9]{64}$/i.test(article.sourceSha256) || input.expectedArticleSha256 !== article.sourceSha256) fail('article-hash-mismatch', 'The current article source SHA-256 is invalid or differs from the proposal identity.');
-  if (!item) fail('article-not-in-plan', `Article ${article.articleId} is absent from the issue plan.`);
-  if (item && (item.bindingStatus !== 'confirmed' || item.targetIssueFileId !== report.fileId || !item.targetStoryId)) {
+  for (const issue of scheduleConsistencyIssues(plan, wholeIssueResult)) {
+    fail('whole-issue-schedule-mismatch', `${issue} Recompute the whole-issue schedule.`);
+  }
+  if (!wholeIssueResult.budgetReport.valid || !wholeIssueResult.budgetReport.feasible) {
+    fail('optimizer-infeasible', 'The supplied whole-issue schedule is already invalid or infeasible; resolve its constraints before proposing continuation.');
+  }
+}
+
+function checkArticleBindingTarget(
+  input: StoryContinuationPlanningInput,
+  report: IdmlInspectionReport,
+  article: StructuredArticle,
+  item: VersionedIssuePlan['articles'][number] | undefined,
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void,
+): void {
+  if (!item) {
+    fail('article-not-in-plan', `Article ${article.articleId} is absent from the issue plan.`);
+  } else if (item.bindingStatus !== 'confirmed' || item.targetIssueFileId !== report.fileId || !item.targetStoryId) {
     fail('unconfirmed-story-binding', 'Continuation requires a confirmed article-to-Story binding in this IDML source.');
   }
-  if (item?.targetStoryId !== input.expectedTargetStoryId) fail('story-binding-mismatch', 'The current plan Story binding differs from the expected proposal target.');
-  const unsupportedBlocks = article.lossAccounting.unsupportedBlocks > 0 || article.segments.some((segment) => segment.role === 'unsupported' || segment.preservationStatus === 'unsupported');
-  if (unsupportedBlocks) fail('unsupported-docx-content', 'Unsupported DOCX content prevents a safe continuation proposal.');
-  const flow = item?.targetStoryId ? analyzeStoryFlows(report).find((candidate) => candidate.storyId === item.targetStoryId) : undefined;
-  if (!flow || flow.status !== 'verified-structural-chain') fail('story-flow-not-verified', 'A single active, visible, reciprocal, source-grounded Story chain is required.');
-  const lock = effectiveLockedArticles.find((candidate) => candidate.articleId === article.articleId);
-  if (item?.locked || lock) fail('locked-article', 'The article placement is locked; adding continuation capacity would alter that placement.');
-  const section = item?.sectionId !== undefined
-    ? effectiveSectionConstraints.find((candidate) => candidate.sectionId === item.sectionId)
-    : plan.sectionConstraints?.length
-      ? undefined
-      : effectiveSectionConstraints.find((candidate) => candidate.sectionLabel === item?.sectionLabel || candidate.sectionId === item?.sectionLabel);
-  if (section?.locked || (section?.fixedPageCount !== undefined && section.fixedPageCount > 0)) {
+  if (item?.targetStoryId !== input.expectedTargetStoryId) {
+    fail('story-binding-mismatch', 'The current plan Story binding differs from the expected proposal target.');
+  }
+}
+
+function validateArticleAndStoryBinding(params: {
+  input: StoryContinuationPlanningInput;
+  report: IdmlInspectionReport;
+  article: StructuredArticle;
+  item: VersionedIssuePlan['articles'][number] | undefined;
+  flow: StoryFlowAnalysis | undefined;
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void;
+}): void {
+  const { input, report, article, item, flow, fail } = params;
+  const shaPattern = /^[a-f0-9]{64}$/i;
+  if (!shaPattern.test(report.sha256) || input.expectedSourceIdmlSha256 !== report.sha256) {
+    fail('source-hash-mismatch', 'The current IDML SHA-256 is invalid or differs from the proposal source identity.');
+  }
+  if (!shaPattern.test(article.sourceSha256) || input.expectedArticleSha256 !== article.sourceSha256) {
+    fail('article-hash-mismatch', 'The current article source SHA-256 is invalid or differs from the proposal identity.');
+  }
+  checkArticleBindingTarget(input, report, article, item, fail);
+  const hasUnsupported =
+    article.lossAccounting.unsupportedBlocks > 0 ||
+    article.segments.some((s) => s.role === 'unsupported' || s.preservationStatus === 'unsupported');
+  if (hasUnsupported) {
+    fail('unsupported-docx-content', 'Unsupported DOCX content prevents a safe continuation proposal.');
+  }
+  if (!flow || flow.status !== 'verified-structural-chain') {
+    fail('story-flow-not-verified', 'A single active, visible, reciprocal, source-grounded Story chain is required.');
+  }
+}
+
+function findMatchingSectionConstraint(
+  plan: VersionedIssuePlan,
+  item: VersionedIssuePlan['articles'][number] | undefined,
+  effectiveSectionConstraints: readonly IssueSectionConstraint[],
+): IssueSectionConstraint | undefined {
+  if (item?.sectionId !== undefined) {
+    return effectiveSectionConstraints.find((c) => c.sectionId === item.sectionId);
+  }
+  if (plan.sectionConstraints?.length) return undefined;
+  return effectiveSectionConstraints.find((c) => c.sectionLabel === item?.sectionLabel || c.sectionId === item?.sectionLabel);
+}
+
+function hasRhythmConstraintsPresent(constraints: readonly IssueSectionConstraint[]): boolean {
+  return constraints.some((c) =>
+    Boolean(c.startPageParity && c.startPageParity !== 'any') ||
+    c.lockedStartPage !== undefined ||
+    c.locked ||
+    c.fixedPageCount !== undefined ||
+    c.minPageBudget !== undefined ||
+    c.maxPageBudget !== undefined,
+  );
+}
+
+function isSectionMember(
+  planned: VersionedIssuePlan['articles'][number],
+  section: IssueSectionConstraint,
+): boolean {
+  return planned.sectionId !== undefined
+    ? planned.sectionId === section.sectionId
+    : planned.sectionLabel === section.sectionLabel;
+}
+
+function checkSectionLockAndBudget(
+  plan: VersionedIssuePlan,
+  section: IssueSectionConstraint | undefined,
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void,
+): void {
+  if (!section) return;
+  if (section.locked || (section.fixedPageCount !== undefined && section.fixedPageCount > 0)) {
     fail('locked-section', 'The article section has a hard lock or fixed page count that prevents adding a continuation page.');
   }
-  if (section?.maxPageBudget !== undefined) {
-    const sectionMaximum = plan.articles.filter((planned) => planned.sectionId !== undefined
-      ? planned.sectionId === section.sectionId
-      : planned.sectionLabel === section.sectionLabel)
-      .reduce((sum, planned) => sum + planned.estimatedPages.max, 0);
-    if (sectionMaximum + 1 > section.maxPageBudget) fail('section-budget-exceeded', 'Adding a continuation page exceeds the section maximum page budget.');
+  if (section.maxPageBudget === undefined) return;
+  const sectionMax = plan.articles.filter((p) => isSectionMember(p, section)).reduce((sum, p) => sum + p.estimatedPages.max, 0);
+  if (sectionMax + 1 > section.maxPageBudget) {
+    fail('section-budget-exceeded', 'Adding a continuation page exceeds the section maximum page budget.');
   }
-  const hasRhythmConstraints = effectiveSectionConstraints.some((candidate) =>
-    Boolean(candidate.startPageParity && candidate.startPageParity !== 'any') || candidate.lockedStartPage !== undefined || candidate.locked ||
-    candidate.fixedPageCount !== undefined || candidate.minPageBudget !== undefined || candidate.maxPageBudget !== undefined,
-  );
-  if (hasRhythmConstraints && !wholeIssueResult) fail('whole-issue-schedule-required', 'Section parity and locks require the existing whole-issue schedule to evaluate downstream page rhythm.');
+}
 
-  const baselineTotalMaxPages = wholeIssueResult?.budgetReport.totalMaxPages ??
+function evaluateLocksAndBudgets(params: {
+  plan: VersionedIssuePlan;
+  articleId: string;
+  item: VersionedIssuePlan['articles'][number] | undefined;
+  section: IssueSectionConstraint | undefined;
+  effectiveSectionConstraints: readonly IssueSectionConstraint[];
+  effectiveLockedArticles: readonly LockedArticleConstraint[];
+  wholeIssueResult: WholeIssuePlanningResult | undefined;
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void;
+}): { baselineTotalMaxPages: number; continuationTotalMaxPages: number } {
+  const { plan, articleId, item, section, effectiveSectionConstraints, effectiveLockedArticles, wholeIssueResult, fail } = params;
+  if (item?.locked || effectiveLockedArticles.some((c) => c.articleId === articleId)) {
+    fail('locked-article', 'The article placement is locked; adding continuation capacity would alter that placement.');
+  }
+  checkSectionLockAndBudget(plan, section, fail);
+  if (hasRhythmConstraintsPresent(effectiveSectionConstraints) && !wholeIssueResult) {
+    fail('whole-issue-schedule-required', 'Section parity and locks require the existing whole-issue schedule to evaluate downstream page rhythm.');
+  }
+  const baselineTotalMaxPages =
+    wholeIssueResult?.budgetReport.totalMaxPages ??
     plan.articles.reduce((sum, planned) => sum + planned.estimatedPages.max, 0);
-  let continuationTotalMaxPages = baselineTotalMaxPages + 1;
-  const targetPageBudget = plan.targetPageBudget;
-  if (continuationTotalMaxPages > targetPageBudget) fail('page-budget-exhausted', 'Adding one hypothetical continuation page exceeds the issue page budget at the heuristic maximum.');
-
-  if (wholeIssueResult && flow && item && diagnostics.length === 0) {
-    const placement = wholeIssueResult.placements.find((candidate) => candidate.articleId === article.articleId);
-    if (!placement) {
-      fail('article-not-in-plan', 'The whole-issue placement schedule has no placement for this article.');
-    } else {
-      const updatedRange = {
-        min: placement.estimatedPages.min + 1,
-        max: placement.estimatedPages.max + 1,
-        source: 'heuristic-unmeasured' as const,
-        rationale: 'Hypothetical continuation page added for budget analysis; no fit was measured.',
-      };
-      const budgetReport = validateAndOptimizeIssueBudget({
-        plan,
-        placements: wholeIssueResult.placements.map((candidate) => candidate.articleId === article.articleId
-          ? { ...candidate, estimatedPages: updatedRange, pageFitRecord: { ...candidate.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
-          : candidate),
-        sectionConstraints: effectiveSectionConstraints,
-        sectionConstraintsUseStableIds: Boolean(plan.sectionConstraints?.length),
-        lockedArticles: effectiveLockedArticles,
-        expectedVersion: input.expectedPlanVersion,
-        humanApprovalGranted: plan.status === 'approved',
-      });
-      if (!budgetReport.feasible) fail('optimizer-infeasible', 'Existing whole-issue budget optimization reports a hard constraint conflict for the continuation scenario.');
-      continuationTotalMaxPages = budgetReport.totalMaxPages;
-    }
+  const continuationTotalMaxPages = baselineTotalMaxPages + 1;
+  if (continuationTotalMaxPages > plan.targetPageBudget) {
+    fail('page-budget-exhausted', 'Adding one hypothetical continuation page exceeds the issue page budget at the heuristic maximum.');
   }
+  return { baselineTotalMaxPages, continuationTotalMaxPages };
+}
 
-  const base: Omit<StoryContinuationAlternative, 'proposalId' | 'rank' | 'kind' | 'proposedStructure' | 'budgetImpact' | 'fitEvidence' | 'nativeVerificationRequired' | 'rationale'> = {
+function evaluateContinuationBudgetImpact(params: {
+  wholeIssueResult: WholeIssuePlanningResult;
+  plan: VersionedIssuePlan;
+  articleId: string;
+  expectedPlanVersion: number;
+  effectiveSectionConstraints: readonly IssueSectionConstraint[];
+  effectiveLockedArticles: readonly LockedArticleConstraint[];
+  fallbackTotalMax: number;
+  fail: (code: StoryContinuationDiagnosticCode, message: string) => void;
+}): number {
+  const { wholeIssueResult, plan, articleId, expectedPlanVersion, effectiveSectionConstraints, effectiveLockedArticles, fallbackTotalMax, fail } = params;
+  const placement = wholeIssueResult.placements.find((c) => c.articleId === articleId);
+  if (!placement) {
+    fail('article-not-in-plan', 'The whole-issue placement schedule has no placement for this article.');
+    return fallbackTotalMax;
+  }
+  const updatedRange = {
+    min: placement.estimatedPages.min + 1,
+    max: placement.estimatedPages.max + 1,
+    source: 'heuristic-unmeasured' as const,
+    rationale: 'Hypothetical continuation page added for budget analysis; no fit was measured.',
+  };
+  const budgetReport = validateAndOptimizeIssueBudget({
+    plan,
+    placements: wholeIssueResult.placements.map((c) =>
+      c.articleId === articleId
+        ? { ...c, estimatedPages: updatedRange, pageFitRecord: { ...c.pageFitRecord, estimatedPages: updatedRange, rationale: 'Hypothetical continuation page; native fit remains unmeasured.' } }
+        : c,
+    ),
+    sectionConstraints: effectiveSectionConstraints,
+    sectionConstraintsUseStableIds: Boolean(plan.sectionConstraints?.length),
+    lockedArticles: effectiveLockedArticles,
+    expectedVersion: expectedPlanVersion,
+    humanApprovalGranted: plan.status === 'approved',
+  });
+  if (!budgetReport.feasible) {
+    fail('optimizer-infeasible', 'Existing whole-issue budget optimization reports a hard constraint conflict for the continuation scenario.');
+  }
+  return budgetReport.totalMaxPages;
+}
+
+function buildAlternativeBase(params: {
+  article: StructuredArticle;
+  plan: VersionedIssuePlan;
+  sourcePlanDigest: string;
+  reportSha256: string;
+  item: VersionedIssuePlan['articles'][number];
+  flow: StoryFlowAnalysis;
+  section: IssueSectionConstraint | undefined;
+}): Omit<StoryContinuationAlternative, 'proposalId' | 'rank' | 'kind' | 'proposedStructure' | 'budgetImpact' | 'fitEvidence' | 'nativeVerificationRequired' | 'rationale'> {
+  const { article, plan, sourcePlanDigest, reportSha256, item, flow, section } = params;
+  const oversetRisk =
+    flow.pageIds.length === 0
+      ? 'unknown-unmeasured'
+      : item.estimatedPages.min > flow.pageIds.length
+        ? 'high-heuristic'
+        : item.estimatedPages.max > flow.pageIds.length
+          ? 'moderate-heuristic'
+          : 'low-heuristic';
+
+  return {
     schemaVersion: SCHEMA_VERSION,
     articleId: article.articleId,
     sourceArticleSha256: article.sourceSha256,
     sourcePlanId: plan.planId,
     sourcePlanVersion: plan.version,
     sourcePlanDigest,
-    sourceIdmlSha256: report.sha256,
-    targetStoryId: item?.targetStoryId ?? '',
+    sourceIdmlSha256: reportSha256,
+    targetStoryId: item.targetStoryId ?? '',
     observedStructure: {
-      frameIds: flow?.orderedFrameIds ?? [],
-      pageIds: flow?.pageIds ?? [],
-      spreadIds: flow?.spreadIds ?? [],
-      pageAssignmentStatus: flow?.pageAssignmentStatus ?? 'unavailable',
-      geometryEvidenceStatus: flow?.geometryEvidenceStatus ?? 'unavailable',
+      frameIds: flow.orderedFrameIds,
+      pageIds: flow.pageIds,
+      spreadIds: flow.spreadIds,
+      pageAssignmentStatus: flow.pageAssignmentStatus,
+      geometryEvidenceStatus: flow.geometryEvidenceStatus,
     },
-    oversetRisk: flow && item && flow.pageIds.length > 0
-      ? item.estimatedPages.min > flow.pageIds.length ? 'high-heuristic'
-        : item.estimatedPages.max > flow.pageIds.length ? 'moderate-heuristic' : 'low-heuristic'
-      : 'unknown-unmeasured',
+    oversetRisk,
     constraints: [
-      ...(item?.locked ? ['Article placement lock'] : []),
+      ...(item.locked ? ['Article placement lock'] : []),
       ...(section?.locked ? ['Section lock'] : []),
       ...(section?.startPageParity && section.startPageParity !== 'any' ? [`Section start parity: ${section.startPageParity}`] : []),
       ...(section?.lockedStartPage ? [`Section start page: ${section.lockedStartPage}`] : []),
     ],
-    unknownMeasurements,
+    unknownMeasurements: UNKNOWN_MEASUREMENTS,
     humanReviewRequired: true,
   };
-  if (diagnostics.length > 0 || !flow || !item) {
-    return StoryContinuationPlanningResultSchema.parse({ schemaVersion: SCHEMA_VERSION, status: 'refused', sourcePlanVersion: plan.version, sourceIdmlSha256: report.sha256, alternatives: [], diagnostics, nativeLayoutVerified: false });
-  }
+}
 
+async function buildSignedAlternatives(params: {
+  base: ReturnType<typeof buildAlternativeBase>;
+  item: VersionedIssuePlan['articles'][number];
+  flow: StoryFlowAnalysis;
+  baselineTotalMaxPages: number;
+  continuationTotalMaxPages: number;
+  targetPageBudget: number;
+}): Promise<StoryContinuationAlternative[]> {
+  const { base, item, flow, baselineTotalMaxPages, continuationTotalMaxPages, targetPageBudget } = params;
   const rawAlternatives: Omit<StoryContinuationAlternative, 'proposalId'>[] = [
     {
-      ...base, rank: 1, kind: 'preserve-existing-threading',
+      ...base,
+      rank: 1,
+      kind: 'preserve-existing-threading',
       proposedStructure: { kind: 'preserve-observed', hypotheticalFrameSlots: [], hypotheticalPageSlots: [] },
       budgetImpact: { pageDelta: 0, projectedTotalMaxPages: baselineTotalMaxPages, targetPageBudget, fitsHeuristicMaximum: baselineTotalMaxPages <= targetPageBudget },
-      fitEvidence: flow.pageIds.length > 0 ? 'heuristic-unmeasured' : 'unknown', nativeVerificationRequired: false,
+      fitEvidence: flow.pageIds.length > 0 ? 'heuristic-unmeasured' : 'unknown',
+      nativeVerificationRequired: false,
       rationale: `Retain the observed source thread. The planner’s ${item.estimatedPages.min}–${item.estimatedPages.max} page range against ${flow.pageIds.length || 'unknown'} observed pages yields only a heuristic risk estimate; actual composition and overset remain unknown.`,
     },
     {
-      ...base, rank: 2, kind: 'review-required-continuation-page',
+      ...base,
+      rank: 2,
+      kind: 'review-required-continuation-page',
       proposedStructure: { kind: 'hypothetical-continuation', hypotheticalFrameSlots: ['hypothetical-frame-slot-1'], hypotheticalPageSlots: ['hypothetical-page-slot-1'] },
       budgetImpact: { pageDelta: 1, projectedTotalMaxPages: continuationTotalMaxPages, targetPageBudget, fitsHeuristicMaximum: continuationTotalMaxPages <= targetPageBudget },
-      fitEvidence: 'requires-native-verification', nativeVerificationRequired: true,
+      fitEvidence: 'requires-native-verification',
+      nativeVerificationRequired: true,
       rationale: `One hypothetical page slot against the planner’s ${item.estimatedPages.min}–${item.estimatedPages.max} page estimate may provide additional structure; an editor selects its archetype and InDesign must verify actual reflow.`,
     },
   ];
@@ -414,5 +389,83 @@ export async function planStoryContinuation(input: StoryContinuationPlanningInpu
     const proposalId = await digestIssueCompositionProposal(JSON.parse(canonical));
     alternatives.push(StoryContinuationAlternativeSchema.parse({ ...candidate, proposalId }));
   }
-  return StoryContinuationPlanningResultSchema.parse({ schemaVersion: SCHEMA_VERSION, status: 'proposed', sourcePlanVersion: plan.version, sourceIdmlSha256: report.sha256, alternatives, diagnostics, nativeLayoutVerified: false });
+  return alternatives;
+}
+
+function parseContinuationInputs(input: StoryContinuationPlanningInput) {
+  const report = IdmlInspectionReportSchema.parse(input.report);
+  const article = StructuredArticleSchema.parse(input.article);
+  const plan = VersionedIssuePlanSchema.parse(input.plan);
+  const wholeIssueResult = input.wholeIssueResult ? WholeIssuePlanningResultSchema.parse(input.wholeIssueResult) : undefined;
+  const suppliedSectionConstraints = (input.sectionConstraints ?? []).map((c) => IssueSectionConstraintSchema.parse(c));
+  const suppliedLockedArticles = (input.lockedArticles ?? []).map((c) => LockedArticleConstraintSchema.parse(c));
+  return { report, article, plan, wholeIssueResult, suppliedSectionConstraints, suppliedLockedArticles };
+}
+
+function buildRefusedContinuation(
+  plan: VersionedIssuePlan,
+  reportSha256: string,
+  diagnostics: StoryContinuationDiagnostic[],
+): StoryContinuationPlanningResult {
+  return StoryContinuationPlanningResultSchema.parse({
+    schemaVersion: SCHEMA_VERSION,
+    status: 'refused',
+    sourcePlanVersion: plan.version,
+    sourceIdmlSha256: reportSha256,
+    alternatives: [],
+    diagnostics,
+    nativeLayoutVerified: false,
+  });
+}
+
+/**
+ * Produce at most two read-only alternatives. New frame/page slots are hypothetical labels,
+ * never source identities. The function does not create edit operations or mutate the plan.
+ */
+export async function planStoryContinuation(input: StoryContinuationPlanningInput): Promise<StoryContinuationPlanningResult> {
+  const { report, article, plan, wholeIssueResult, suppliedSectionConstraints, suppliedLockedArticles } =
+    parseContinuationInputs(input);
+  const sourcePlanDigest = await digestIssueCompositionProposal(plan);
+  const diagnostics: StoryContinuationDiagnostic[] = [];
+  const fail = (code: StoryContinuationDiagnosticCode, message: string) => diagnostics.push({ code, message });
+  const item = plan.articles.find((c) => c.articleId === article.articleId);
+  const { effectiveSectionConstraints, effectiveLockedArticles } = resolveEffectiveConstraints(
+    wholeIssueResult, suppliedSectionConstraints, suppliedLockedArticles, fail,
+  );
+
+  await validatePlanAndScheduleConsistency({ input, plan, sourcePlanDigest, wholeIssueResult, fail });
+  const flow = item?.targetStoryId ? analyzeStoryFlows(report).find((c) => c.storyId === item.targetStoryId) : undefined;
+  validateArticleAndStoryBinding({ input, report, article, item, flow, fail });
+
+  const section = findMatchingSectionConstraint(plan, item, effectiveSectionConstraints);
+  const budgets = evaluateLocksAndBudgets({
+    plan, articleId: article.articleId, item, section,
+    effectiveSectionConstraints, effectiveLockedArticles, wholeIssueResult, fail,
+  });
+
+  const canEvaluateOptimizer = wholeIssueResult && flow && item && diagnostics.length === 0;
+  const continuationTotalMaxPages = canEvaluateOptimizer
+    ? evaluateContinuationBudgetImpact({
+        wholeIssueResult, plan, articleId: article.articleId,
+        expectedPlanVersion: input.expectedPlanVersion,
+        effectiveSectionConstraints, effectiveLockedArticles,
+        fallbackTotalMax: budgets.continuationTotalMaxPages, fail,
+      })
+    : budgets.continuationTotalMaxPages;
+
+  if (diagnostics.length > 0 || !flow || !item) {
+    return buildRefusedContinuation(plan, report.sha256, diagnostics);
+  }
+
+  const base = buildAlternativeBase({ article, plan, sourcePlanDigest, reportSha256: report.sha256, item, flow, section });
+  const alternatives = await buildSignedAlternatives({
+    base, item, flow,
+    baselineTotalMaxPages: budgets.baselineTotalMaxPages,
+    continuationTotalMaxPages,
+    targetPageBudget: plan.targetPageBudget,
+  });
+  return StoryContinuationPlanningResultSchema.parse({
+    schemaVersion: SCHEMA_VERSION, status: 'proposed', sourcePlanVersion: plan.version,
+    sourceIdmlSha256: report.sha256, alternatives, diagnostics, nativeLayoutVerified: false,
+  });
 }
