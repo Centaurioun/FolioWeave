@@ -148,7 +148,8 @@ async function tryRecoverGeneration(
   let data: RecoveryReceipt;
   try {
     data = await readPoint(vault, name);
-  } catch {
+  } catch (error) {
+    if (isFatalRecoveryError(error)) throw error;
     skipped.push({ name, reason: 'receipt-or-manifest-unavailable' });
     return null;
   }
@@ -163,6 +164,7 @@ async function tryRecoverGeneration(
       usedOlderGeneration: skipped.length > 0,
       activated: false,
       authorizationResetRequired: true,
+      productionRecovery: restored.productionRecovery,
       ...data,
     };
   } catch (error) {

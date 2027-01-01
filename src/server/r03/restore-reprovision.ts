@@ -87,7 +87,7 @@ function parseRestoreStateMarker(bytes: Buffer): z.infer<typeof RestoreStateMark
   }
 }
 
-async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
+export async function readAndPinRestoreMarker(dataRoot: string): Promise<PinnedRestoreMarker> {
   const markerPath = join(dataRoot, APPLICATION_RESTORE_STATE);
   let bytes: Buffer;
   try {
@@ -137,11 +137,19 @@ async function verifyFreshAuthorityReadOnly(authorityRoot: string): Promise<stri
   if (inspectAuthorityStorage(authorityRoot) !== 'present') {
     return 'execution-authority: fresh execution authority must be established and verified';
   }
+  let hasHistory = false;
   try {
     const store = openExecutionAuthority({ dataRoot: authorityRoot });
-    store.close();
+    try {
+      hasHistory = store.recoveryState().hasHistory;
+    } finally {
+      store.close();
+    }
   } catch {
     return 'execution-authority: execution authority identity or schema verification failed';
+  }
+  if (hasHistory) {
+    return 'execution-authority: RESTORED_AUTHORITY_NOT_FRESH (execution authority contains carried-over history)';
   }
   const dbPath = join(authorityRoot, 'execution-authority-v1.sqlite');
   let db: DatabaseSync | undefined;

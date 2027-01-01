@@ -22,8 +22,9 @@ export async function folderDigest(file: File) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export function IssueFolderImport({ projectId, onImport, disabled }: {
+export function IssueFolderImport({ projectId, onImport, disabled, focusFolder, onReviewImport }: {
   projectId: string; onImport: ImportFolder; disabled: boolean;
+  focusFolder?: boolean; onReviewImport?: () => void;
 }) {
   const [rows, setRows] = useState<Row[]>([]);
   const [message, setMessage] = useState('');
@@ -31,6 +32,9 @@ export function IssueFolderImport({ projectId, onImport, disabled }: {
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => operation.current?.abort(), []);
   const selected = rows.filter(row => row.state === 'ready' && row.selected);
+  const added = rows.filter(row => row.state === 'added' || row.state === 'partial').length;
+  const duplicates = rows.filter(row => row.state === 'duplicate').length;
+  const attention = rows.filter(row => !['ready', 'added', 'duplicate'].includes(row.state)).length;
   async function preview(files: File[]) {
     if (operation.current || !files.length) return;
     setRows([]);
@@ -98,7 +102,7 @@ export function IssueFolderImport({ projectId, onImport, disabled }: {
   return <section className="space-y-3 rounded-md border border-[#D6CEBE] p-4 text-sm text-[#44403C]" aria-label="Sayı klasörü">
     <div className="flex flex-wrap items-center gap-3">
       <label className="font-medium">Sayı klasörü seç
-        <input type="file" multiple disabled={disabled || working} className="ml-3 max-w-full text-xs"
+        <input type="file" multiple autoFocus={focusFolder} disabled={disabled || working} className="block mt-2 max-w-full text-xs"
           ref={node => { node?.setAttribute('webkitdirectory', ''); }}
           onChange={event => {
             const files = Array.from(event.currentTarget.files ?? []);
@@ -111,6 +115,11 @@ export function IssueFolderImport({ projectId, onImport, disabled }: {
     <p className="text-xs">Alt klasörler de taranır. Word, IDML, PDF, JPEG ve PNG dosyaları yerel projeye kopyalanır. Aynı içerik ikinci kez eklenmez. Aktarım görselleri sayfaya yerleştirmez.</p>
     <p role="status">{message}</p>
     {rows.length > 0 && <>
+      {!working && (added + duplicates + attention > 0) && <div className="flex flex-wrap items-center gap-3">
+        <p>{added} eklendi · {duplicates} zaten kayıtlı · {attention} dosya incelenmeli</p>
+        {onReviewImport && <button type="button" className="underline" disabled={disabled}
+          onClick={onReviewImport}>Proje kayıtlarını ve sonraki adımı gör</button>}
+      </div>}
       <div className="flex flex-wrap items-center gap-3">
         <span>{rows.length} dosyadan {selected.length} tanesi seçildi</span>
         {[true, false].map(value => <button type="button" key={String(value)} disabled={working || disabled}
@@ -129,8 +138,9 @@ export function IssueFolderImport({ projectId, onImport, disabled }: {
           </label>
         </li>)}
       </ul>
-      <button type="button" disabled={disabled || working || !selected.length} onClick={() => void apply()}
-        className="rounded bg-[#292524] text-white disabled:opacity-50 px-3 py-2">Seçilenleri projeye aktar</button>
+      {rows.some(row => row.state === 'ready') &&
+        <button type="button" disabled={disabled || working || !selected.length} onClick={() => void apply()}
+          className="rounded bg-[#292524] text-white disabled:opacity-50 px-3 py-2">Seçilenleri projeye aktar</button>}
     </>}
   </section>;
 }
