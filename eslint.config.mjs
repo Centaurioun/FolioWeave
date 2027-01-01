@@ -46,9 +46,15 @@ const SERVER_IMPORT_PATTERN =
   /(?:^|\/)(?:src\/)?server(?:\/|$)|^\.\.?(?:\/\.\.)*\/server(?:\/|$)/;
 const AI_PROVIDER_IMPORT_PATTERN =
   /(?:^|\/)packages\/ai-provider(?:\/|$)/;
+const NODE_BUILTIN_IMPORT_PATTERN = /^node:/;
 const ISOMORPHIC_SERVER_ALLOWLIST = new Set([
   '../server/production/proof-review.ts',
 ]);
+
+function getLiteralSourceValue(node) {
+  if (!node.source || node.source.type !== 'Literal') return null;
+  return typeof node.source.value === 'string' ? node.source.value : null;
+}
 
 function isTypeOnlyImport(node) {
   if (node.importKind === 'type') return true;
@@ -61,6 +67,9 @@ function isTypeOnlyImport(node) {
 
 function getRestrictedImportMessage(source) {
   if (ISOMORPHIC_SERVER_ALLOWLIST.has(source)) return null;
+  if (NODE_BUILTIN_IMPORT_PATTERN.test(source)) {
+    return 'Browser client modules under src/ must not import Node.js built-in modules (node:*).';
+  }
   if (AI_PROVIDER_IMPORT_PATTERN.test(source)) {
     return 'Browser client modules under src/ must not import server-only modules from packages/ai-provider/.';
   }
@@ -76,15 +85,16 @@ const boundaryPlugin = {
       meta: {
         type: 'problem',
         docs: {
-          description: 'Disallow runtime imports of server-only and AI provider modules in browser client code.',
+          description: 'Disallow runtime imports of server-only, AI provider, and node:* built-in modules in browser client code.',
         },
         schema: [],
       },
       create(context) {
         function checkSource(node) {
-          if (!node.source || typeof node.source.value !== 'string') return;
-          if (isTypeOnlyImport(node)) return;
-          const message = getRestrictedImportMessage(node.source.value);
+          const source = getLiteralSourceValue(node);
+          if (source === null) return;
+          if (node.type !== 'ImportExpression' && isTypeOnlyImport(node)) return;
+          const message = getRestrictedImportMessage(source);
           if (message) {
             context.report({ node, message });
           }
@@ -93,6 +103,7 @@ const boundaryPlugin = {
           ImportDeclaration: checkSource,
           ExportNamedDeclaration: checkSource,
           ExportAllDeclaration: checkSource,
+          ImportExpression: checkSource,
         };
       },
     },
@@ -111,6 +122,7 @@ export default [
       '.local/**',
       '**/*.js',
       '**/*.mjs',
+      '!tools/**/*.mjs',
       '**/*.cjs',
       '**/*.jsx',
     ],
@@ -118,11 +130,22 @@ export default [
   {
     files: [
       'packages/**/*.ts',
+      'r01/**/*.ts',
       'server.ts',
       'src/server/**/*.ts',
       'tools/**/*.ts',
     ],
     languageOptions: tsLanguageOptions,
+    rules: {
+      'no-restricted-globals': ['error', ...RESTRICTED_BROWSER_GLOBALS],
+    },
+  },
+  {
+    files: ['tools/**/*.mjs'],
+    languageOptions: {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+    },
     rules: {
       'no-restricted-globals': ['error', ...RESTRICTED_BROWSER_GLOBALS],
     },
