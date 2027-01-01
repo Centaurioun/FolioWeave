@@ -1122,6 +1122,34 @@
     };
   }
 
+  // InDesign may mark a document modified solely by exporting a PDF.
+  // Only a newly generated, clean baseline may be reloaded, synchronously
+  // inside this dispatch. Never close a document on a later retry.
+  function checkRevisionProofScope(doc, params) {
+    if (app.documents.length !== 1 || getModalState() !== false) throw new Error("revision-proof-host");
+    if (doc.saved !== true || doc.modified !== false) throw new Error("revision-proof-dirty");
+    var source = resolveDocumentFilePaths(doc).fullName;
+    if (!source || source !== params.expectedPath) throw new Error("revision-proof-target");
+    var match = /\/derivative-([a-f0-9]{12}-[a-f0-9-]{36})\.indd$/.exec(source);
+    if (!match || source !== params.allowedFolder + match[0]) throw new Error("revision-proof-source");
+    if (params.destinationPath !== params.allowedFolder + "/proof-" + match[1] + ".pdf") {
+      throw new Error("revision-proof-output");
+    }
+  }
+
+  function reloadRevisionProof(doc, params) {
+    if (app.documents.length !== 1 || getModalState() !== false) throw new Error("revision-proof-host-changed");
+    var id = params.expectedNativeDocumentId;
+    if (numericId(doc.id) !== String(id) || doc.saved !== true) throw new Error("revision-proof-identity");
+    var target = { filePath: params.expectedPath, allowedFolder: params.allowedFolder, allowUnsaved: false };
+    validateOpenTargetFile(target);
+    handleCloseTargetDocument(params);
+    if (app.documents.length !== 0) throw new Error("revision-proof-close");
+    var reply = handleOpenTargetDocument(target);
+    if (reply.filePath !== target.filePath || reply.modified) throw new Error("revision-proof-reopen");
+    return reply;
+  }
+
   function handleExportPdfProof(params, heartbeatPath) {
     if (!params || typeof params !== "object") throw new Error("missing-export-pdf-params");
     var expectedOutputDir = params.expectedOutputDir || params.allowedFolder;
@@ -1139,6 +1167,7 @@
     var docs = app && app.documents;
     var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath || null, allowUnsaved);
 
+    if (params.prepareRevision === true) checkRevisionProofScope(doc, params);
     var preset = null;
     try {
       preset = app.pdfExportPresets.itemByName(presetName);
@@ -1218,7 +1247,7 @@
       }
     } catch (_eFnt) {}
 
-    return {
+    var proof = {
       ok: true,
       operation: "export-pdf-proof",
       capturedAt: isoNow(),
@@ -1237,18 +1266,8 @@
         missingFonts: missingFonts
       }
     };
-  }
-
-  function isSupportedImageFileName(name, sha256) {
-    if (typeof name !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) return false;
-    var prefix = "fw-" + sha256 + ".";
-    if (name.indexOf(prefix) !== 0) return false;
-    var ext = name.slice(prefix.length).toLowerCase();
-    return (
-      ext === "png" || ext === "jpg" || ext === "jpeg" ||
-      ext === "pdf" || ext === "ai" || ext === "psd" ||
-      ext === "tif" || ext === "tiff" || ext === "eps"
-    );
+    if (params.prepareRevision === true) proof.continuation = reloadRevisionProof(doc, params);
+    return proof;
   }
 
   function extractEffectivePpiPair(graphic) {
@@ -1262,132 +1281,6 @@
       return [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
     } catch (_ePpi) {}
     return null;
-  }
-
-  function extractLinkXmpString(link, prop) {
-    try {
-      if (link && link.linkXmp && typeof link.linkXmp[prop] === "string") {
-        var val = link.linkXmp[prop].replace(/^\s+|\s+$/g, "");
-        if (val.length > 0) return val.slice(0, 512);
-      }
-    } catch (_eXmp) {}
-    return null;
-  }
-
-  function handleIssueImages(params, heartbeatPath) {
-    var docs = app.documents, apply = params.apply === true;
-    if (docs.length !== 1 || getModalState() !== false || !isArray(params.items) ||
-        !params.items.length || params.items.length > 4997 || (!apply && !params.expectedPath)) {
-      throw new Error("image-scope-invalid");
-    }
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath, apply);
-    if ((apply && doc.saved !== false) || (!apply && (!doc.saved || doc.modified))) throw new Error("image-document-state");
-    var dir = new Folder(params.directory);
-    if (!dir.exists || dir.alias || dir.name !== "Links" || dir.fsName !== params.directory) throw new Error("image-directory-invalid");
-    var units = app.scriptPreferences.measurementUnit;
-    var work = [], frames = [], used = {};
-    function near(a, b) { return isFiniteNum(a) && isFiniteNum(b) && Math.abs(a - b) <= 0.25; }
-    function relativeBounds(frame, page) {
-      var b = roundBounds(frame.geometricBounds), p = roundBounds(page.bounds);
-      if (!b || !p) throw new Error("image-bounds-unavailable");
-      return [b[0]-p[0], b[1]-p[1], b[2]-p[0], b[3]-p[1]];
-    }
-    function aligned(frame, page, row) {
-      var rect = relativeBounds(frame, page);
-      for (var k = 0; k < 4; k++) if (!near(rect[k], row.rect[k])) return false;
-      return true;
-    }
-    try {
-      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
-      var budget = { totalItems: 0 };
-      var pages = readCollection(doc.pages, "image-page", budget);
-      var groups = {};
-      for (var i = 0; i < params.items.length; i++) {
-        var row = params.items[i], page = pages[row.pageIndex];
-        if (!page || !isSupportedImageFileName(row.name, row.sha256) ||
-            (row.fit !== "cover" && row.fit !== "contain")) throw new Error("image-row-invalid");
-        var file = new File(dir.fsName + "/" + row.name);
-        if (!file.exists || file.alias || file.parent.fsName !== dir.fsName) throw new Error("image-file-unavailable");
-        var key = "p" + row.pageIndex;
-        if (!groups[key]) groups[key] = readCollection(page.rectangles, "image-rectangle", budget);
-        var candidates = groups[key], target = null;
-        for (var j = 0; j < candidates.length; j++) {
-          var frame = candidates[j];
-          if (!aligned(frame, page, row)) continue;
-          if (apply && row.emptyGraphicRectangle === true) {
-            if (row.originalName !== "empty-frame" || frame.graphics.length !== 0 ||
-                frame.allPageItems.length !== 0 || frame.contentType !== ContentType.GRAPHIC_TYPE) continue;
-          } else {
-            if (frame.allGraphics.length !== 1) continue;
-            var link = frame.allGraphics.item(0).itemLink;
-            if (!link || !link.isValid || link.name !== (apply ? row.originalName : row.name)) continue;
-          }
-          if (target || frame.locked || !frame.visible || frame.nonprinting || !frame.itemLayer.visible ||
-              frame.itemLayer.locked || frame.itemLayer.printable === false || frame.absoluteRotationAngle !== 0 ||
-              frame.absoluteShearAngle !== 0 || frame.parentPage.id !== page.id) throw new Error("image-frame-unsafe");
-          target = frame;
-        }
-        if (!target || used["f" + target.id]) throw new Error("image-frame-ambiguous");
-        used["f" + target.id] = true;
-        work.push({ frame: target, row: row, page: page, file: file });
-      }
-      for (var n = 0; n < work.length; n++) {
-        var task = work[n], box = task.frame, item = task.row;
-        if (docs.length !== 1 || getModalState() !== false || !doc.isValid ||
-            String(doc.id) !== String(params.expectedNativeDocumentId) || !aligned(box, task.page, item)) {
-          throw new Error("image-target-changed");
-        }
-        if (apply) {
-          writeHeartbeat(heartbeatPath, "placing-image", { index: n });
-          if (item.emptyGraphicRectangle === true) {
-            if (box.allGraphics.length || box.allPageItems.length || box.contentType !== ContentType.GRAPHIC_TYPE)
-              throw new Error("image-frame-occupied");
-            box.place(task.file, false);
-            if (box.allGraphics.length !== 1) throw new Error("image-place-failed");
-          } else box.allGraphics.item(0).itemLink.relink(task.file);
-          if (box.allGraphics.item(0).itemLink.status === LinkStatus.LINK_OUT_OF_DATE) box.allGraphics.item(0).itemLink.update();
-          box.fit(item.fit === "cover" ? FitOptions.FILL_PROPORTIONALLY : FitOptions.PROPORTIONALLY);
-          box.fit(FitOptions.CENTER_CONTENT);
-        }
-        var graphicObj = box.allGraphics.item(0), current = graphicObj.itemLink;
-        if (!current.isValid || current.status !== LinkStatus.NORMAL || new File(current.filePath).fsName !== task.file.fsName ||
-            !aligned(box, task.page, item) || graphicObj.absoluteRotationAngle !== 0 || graphicObj.absoluteShearAngle !== 0 ||
-            graphicObj.absoluteHorizontalScale <= 0 || graphicObj.absoluteVerticalScale <= 0 ||
-            !near(graphicObj.absoluteHorizontalScale, graphicObj.absoluteVerticalScale)) throw new Error("image-placement-changed");
-        var b = relativeBounds(box, task.page), g = relativeBounds(graphicObj, task.page);
-        var dx = g[3] - g[1] - (b[3] - b[1]), dy = g[2] - g[0] - (b[2] - b[0]);
-        if (!near((b[0]+b[2])/2, (g[0]+g[2])/2) || !near((b[1]+b[3])/2, (g[1]+g[3])/2) ||
-            (!near(dx,0) && !near(dy,0)) || (item.fit === "cover" ? dx < -0.25 || dy < -0.25 : dx > 0.25 || dy > 0.25)) {
-          throw new Error("image-fit-mismatch");
-        }
-        var ppiPair = extractEffectivePpiPair(graphicObj);
-        var minPpi = ppiPair ? Math.min(ppiPair[0], ppiPair[1]) : null;
-        var cropBounds = {
-          topPt: Math.round((g[0] - b[0]) * 1000) / 1000,
-          leftPt: Math.round((g[1] - b[1]) * 1000) / 1000,
-          bottomPt: Math.round((b[2] - g[2]) * 1000) / 1000,
-          rightPt: Math.round((b[3] - g[3]) * 1000) / 1000
-        };
-        var captionText = extractLinkXmpString(current, "description");
-        var creditText = extractLinkXmpString(current, "author");
-        var frameResult = {
-          frameRef: item.frameRef,
-          sha256: item.sha256,
-          pageIndex: item.pageIndex,
-          bounds: b,
-          graphic: g,
-          cropBounds: cropBounds
-        };
-        if (minPpi !== null) frameResult.measuredEffectivePpi = minPpi;
-        if (captionText !== null) frameResult.captionText = captionText;
-        if (creditText !== null) frameResult.creditText = creditText;
-        frames.push(frameResult);
-      }
-      if (!apply && doc.modified) throw new Error("image-inspection-mutated-document");
-      return { ok: true, operation: "issue-images", documentId: numericId(doc.id), applied: apply, frames: frames };
-    } finally {
-      app.scriptPreferences.measurementUnit = units;
-    }
   }
 
   function readUniformTracking(story) {
@@ -1566,13 +1459,25 @@
           var targetLink = checkedLinks[ri];
           if (targetLink.status === LinkStatus.LINK_EMBEDDED) continue;
           if (!targetLink.filePath) { roots.unresolved++; continue; }
-          var targetFile = new File(targetLink.filePath);
+          var targetFile = localLinkFile(targetLink);
           if (!targetFile.exists || targetFile.alias || targetFile.parent.alias || expectedLinks.alias) roots.unresolved++;
           else if (targetFile.parent.fsName !== expectedLinks.fsName) roots.outside++;
           else roots.inside++;
         } catch (_rootUnavailable) { roots.unresolved++; }
       }
       return roots;
+  }
+
+  // InDesign can abbreviate macOS /private/tmp and /private/var in filePath.
+  // Require the resource URI to corroborate the exact expanded path.
+  function localLinkFile(link) {
+    var file = new File(link.filePath);
+    if (!/^\/(tmp|var)\//.test(file.fsName)) return file;
+    var uri = String(link.linkResourceURI || "");
+    if (!/^file:(\/\/)?\/private\/(tmp|var)\//.test(uri)) return file;
+    var expanded = new File(uri.replace(/^file:(\/\/)?\//, "/"));
+    if (expanded.fsName !== "/private" + file.fsName || !expanded.exists || expanded.alias) return file;
+    return expanded;
   }
 
   // Preserve the document warning. A range is evidence of use, never a substitution grant.
@@ -1690,6 +1595,68 @@
     return out;
   }
 
+  var COMPOSED_INVENTORY_KEYS = ["spreads", "pages", "textFrames", "stories", "fonts", "fontReconciliation", "graphicMeasurements"];
+
+  function pageComposedInspection(result, offset) {
+    var limit = 8, totals = {}, largest = 0, page = {};
+    var key;
+    for (key in result) {
+      if (Object.prototype.hasOwnProperty.call(result, key)) page[key] = result[key];
+    }
+    for (var i = 0; i < COMPOSED_INVENTORY_KEYS.length; i++) {
+      key = COMPOSED_INVENTORY_KEYS[i];
+      var rows = result[key] || [];
+      totals[key] = rows.length;
+      largest = Math.max(largest, rows.length);
+      if (result[key]) page[key] = rows.slice(offset, offset + limit);
+    }
+    if (offset > 0 && offset >= largest) throw new Error("composed-inspection-offset-out-of-range");
+    page.inventoryPage = { offset: offset, nextOffset: offset + limit < largest ? offset + limit : null, totals: totals };
+    return page;
+  }
+
+  function publishComposedInventory(result, capture) {
+    if (typeof capture !== "string" || !/^[a-f0-9]{32}$/.test(capture)) {
+      throw new Error("invalid-composed-inventory-capture");
+    }
+    var first = pageComposedInspection(result, 0);
+    for (var offset = first.inventoryPage.nextOffset; offset !== null;) {
+      var page = pageComposedInspection(result, offset);
+      var serialized = jsonStringify(page);
+      if (serialized.length > MAX_OUTPUT_CHARS) throw new Error("composed-inspection-page-exceeds-size-limit");
+      var pagePath = __FW_RESULT_PATH + ".inventory-" + capture + "-" + offset + ".json";
+      if (new File(pagePath).exists) throw new Error("composed-inventory-page-already-exists");
+      writeUtf8File(pagePath, serialized);
+      offset = page.inventoryPage.nextOffset;
+    }
+    first.inventoryCapture = capture;
+    return first;
+  }
+
+  function getComposedInventoryOffset(params) {
+    var offset = params.inventoryOffset;
+    if (typeof offset === "undefined") return offset;
+    if (!isSafeInt(offset)) throw new Error("invalid-composed-inspection-offset");
+    if (offset < 0) throw new Error("invalid-composed-inspection-offset");
+    if (offset % 8 !== 0) throw new Error("invalid-composed-inspection-offset");
+    return offset;
+  }
+
+  function selectComposedInventoryPage(result, offset, capture) {
+    if (typeof offset === "number") return pageComposedInspection(result, offset);
+    if (jsonStringify(result).length <= MAX_OUTPUT_CHARS) return result;
+    if (typeof capture === "string") return publishComposedInventory(result, capture);
+    return pageComposedInspection(result, 0);
+  }
+
+  function finalizeComposedInventory(result, offset, capture) {
+    var selected = selectComposedInventoryPage(result, offset, capture);
+    if (jsonStringify(selected).length > MAX_OUTPUT_CHARS) {
+      throw new Error("composed-inspection-page-exceeds-size-limit");
+    }
+    return selected;
+  }
+
   function handleInspectComposedDocument(params) {
     if (!params || typeof params !== "object") throw new Error("missing-inspect-composed-params");
     if (getModalState() !== false) throw new Error("host-in-modal-state");
@@ -1732,6 +1699,7 @@
       recomposed = true;
     }
     var includeStoryContents = params.includeStoryContents !== false;
+    var offset = getComposedInventoryOffset(params);
     var paths = resolveDocumentFilePaths(doc);
     var budget = { totalItems: 0 };
     var spreads = readCollection(doc.spreads, "spread", budget);
@@ -1756,7 +1724,7 @@
       pageRecords.push({ id: pgId, index: pgi, name: boundedText(pg.name), spreadId: pgSpreadId, bounds: roundBounds(pg.bounds) });
     }
     var frameData = collectComposedTextFrames(doc, spreadIdByPageId, budget);
-    var storyData = collectComposedStories(doc, frameData.frameByStory, includeStoryContents, budget);
+    var storyData = collectComposedStories(doc, frameData.frameByStory, includeStoryContents, budget, offset);
     var frames = frameData.frames;
     var stories = storyData.stories;
     var frameRecords = frameData.frameRecords;
@@ -1875,12 +1843,7 @@
       }
     };
 
-    var serialized = jsonStringify(result);
-    if (serialized.length > MAX_OUTPUT_CHARS) {
-      throw new Error("composed-inspection-report-exceeds-size-limit");
-    }
-
-    return result;
+    return finalizeComposedInventory(result, offset, params.inventoryCapture);
   }
 
   function collectComposedTextFrames(doc, spreadIdByPageId, budget) {
@@ -1919,9 +1882,16 @@
     return { frames: frames, frameByStory: frameByStory, oversetFrameIds: oversetFrameIds, frameRecords: frameRecords };
   }
 
-  function collectComposedStories(doc, frameByStory, includeStoryContents, budget) {
+  function isStoryInInventoryRange(index, offset) {
+    if (typeof offset !== "number") return true;
+    if (index < offset) return false;
+    return index < offset + 8;
+  }
+
+  function collectComposedStories(doc, frameByStory, includeStoryContents, budget, offset) {
     var stories = readCollection(doc.stories, "story", budget);
     var storyRecords = [], oversetStoryIds = [], totalStoryChars = 0;
+    var textLimit = typeof offset === "number" ? MAX_STORY_CHARS : MAX_STORY_CHARS * 32;
     for (var si = 0; si < stories.length; si++) {
       var story = stories[si], sId = numericId(story && story.id);
       if (sId === null) throw new Error("story-id-unavailable");
@@ -1932,6 +1902,10 @@
       }
       var sOverset = typeof story.overflows === "boolean" ? story.overflows : null;
       if (sOverset === true) oversetStoryIds.push(sId);
+      if (!isStoryInInventoryRange(si, offset)) {
+        storyRecords.push(null);
+        continue;
+      }
       var paragraphs = readCollection(story.paragraphs, "paragraph", budget), paragraphRecords = [];
       for (var pi = 0; pi < paragraphs.length; pi++) {
         var para = paragraphs[pi], pStyle = null, pStyleName = null, pFont = null, pFontName = null, pPt = null, pLead = null, pCnt = null;
@@ -1955,7 +1929,8 @@
         var rawStoryText = "";
         try { rawStoryText = isNothing(story.contents) ? "" : String(story.contents); } catch (_eSct) { throw new Error("story-content-unreadable"); }
         totalStoryChars += rawStoryText.length;
-        if (totalStoryChars > MAX_STORY_CHARS) throw new Error("story-contents-exceeds-size-limit");
+        if (rawStoryText.length > MAX_STORY_CHARS) throw new Error("story-contents-exceeds-size-limit");
+        if (totalStoryChars > textLimit) throw new Error("story-contents-exceeds-size-limit");
         storyContentsOut = rawStoryText;
       }
       storyRecords.push({
@@ -2026,14 +2001,13 @@
     return { ok: true, operation: "close-target-document", capturedAt: isoNow(), closedDocumentId: id, remainingDocumentCount: app.documents.length };
   }
 
-  function dispatchR14Operation(op, params, heartbeatPath) {
-    if (typeof __FW_R14_PATH !== "string") {
-      throw new Error("unsupported-operation:" + op);
-    }
-    var r14File = new File(__FW_R14_PATH);
-    if (!r14File.exists) {
-      throw new Error("unsupported-operation:" + op);
-    }
+  function dispatchHostOperation(op, params, heartbeatPath) {
+    var images = op === "issue-images";
+    var path = images ? (typeof __FW_IMAGES_PATH === "string" && __FW_IMAGES_PATH)
+                      : (typeof __FW_R14_PATH === "string" && __FW_R14_PATH);
+    if (!path) throw new Error("unsupported-operation:" + op);
+    var moduleFile = new File(path);
+    if (!moduleFile.exists) throw new Error("unsupported-operation:" + op);
     $.global.__fwRuntime = {
       isSafeInt: isSafeInt,
       isFiniteNum: isFiniteNum,
@@ -2048,6 +2022,8 @@
       getModalState: getModalState,
       findExactTargetDocument: findExactTargetDocument,
       resolveDocumentFilePaths: resolveDocumentFilePaths,
+      localLinkFile: localLinkFile,
+      extractEffectivePpiPair: extractEffectivePpiPair,
       fsPathOf: fsPathOf,
       isWithinFolder: isWithinFolder,
       readCollection: readCollection,
@@ -2055,7 +2031,8 @@
       safeNum: safeNum,
       withLiteralText: withLiteralText
     };
-    $.evalFile(r14File);
+    $.evalFile(moduleFile);
+    if (images) return $.global.__fwRuntime.handleIssueImages(params, heartbeatPath);
     var res = $.global.__fwRuntime.dispatchR14(op, params, heartbeatPath);
     if (res === null) {
       throw new Error("unsupported-operation:" + op);
@@ -2082,7 +2059,6 @@
         if (getModalState() !== false) throw new Error("host-in-modal-state-or-unknown");
         if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
         if (op === "inspect-target-document") return handleInspectTargetDocument(params);
-        if (op === "issue-images") return handleIssueImages(params, heartbeatPath);
         if (op === "paragraph-flow") return handleParagraphFlow(params);
         if (op === "fit-overset-tracking") return handleBoundedTracking(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);
@@ -2092,7 +2068,7 @@
         if (op === "export-pdf-proof") return handleExportPdfProof(params, heartbeatPath);
         if (op === "open-target-document") return handleOpenTargetDocument(params);
         if (op === "close-target-document") return handleCloseTargetDocument(params);
-        return dispatchR14Operation(op, params, heartbeatPath);
+        return dispatchHostOperation(op, params, heartbeatPath);
       });
 
       writeUtf8File(__FW_RESULT_PATH, jsonStringify(result));

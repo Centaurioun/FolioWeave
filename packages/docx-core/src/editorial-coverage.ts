@@ -1,3 +1,6 @@
+import { inventoryWordTextBoxes } from './text-box-inventory.ts';
+import { findEmptyMarginParts, omitEmptyMarginReferences } from './empty-margin-parts.ts';
+import { parseDocxDocumentBody } from './document-body.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../idml-core/src/index.ts';
 import { parseSafeDocxXml } from './safe-xml-parser.ts';
@@ -6,6 +9,7 @@ import {
   getAttr,
   getChildren,
   getTagName,
+  hasUnmappedNoteContent,
   type OrderedXmlNode,
 } from './ooxml-traversal.ts';
 import type { DocxFidelityBlock } from './compiler/ir-types.ts';
@@ -89,15 +93,16 @@ const NON_TEXT_CONTAINER_TAGS = new Set([
   'w:txbxContent',
   'mc:AlternateContent',
 ]);
-const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
-  'w:tab': '\t',
-  'w:br': '\n',
-  'w:cr': '\n',
-};
 const INLINE_LITERAL_CHARS: Record<string, string> = {
   'w:tab': '\t',
   'w:noBreakHyphen': '\u2011',
   'w:softHyphen': '\u00ad',
+};
+const FRAGMENT_CONTROL_CHARS: Record<string, string> = {
+  ...INLINE_LITERAL_CHARS,
+  'w:ptab': '\t',
+  'w:br': '\n',
+  'w:cr': '\n',
 };
 const DEFAULT_TRUE_VALUES = new Set(['1', 'true', 'on']);
 const STYLE_TYPES = new Set(['paragraph', 'character']);
@@ -145,6 +150,7 @@ interface CoverageState {
   captured: number;
   omittedFragments: number;
   visited: number;
+  ignoredMarginParts: Set<string>;
   usedStyles: Map<string, number>;
   styles: Map<string, { base: string | null; features: string[] }>;
 }
@@ -337,13 +343,12 @@ function resolveDocumentBodyNode(
   state: CoverageState,
   xml: ReadonlyMap<string, string>
 ): OrderedXmlNode {
-  const document = xml.get(MAIN_DOCUMENT_PATH);
-  if (!document) throw new Error('WORD_DOCUMENT_MISSING');
-  const roots = parseSafeDocxXml<OrderedXmlNode[]>(document, MAIN_DOCUMENT_PATH).filter(
+  const roots = parseDocxDocumentBody(xml).filter(
     (n) => getTagName(n) === 'w:document'
   );
   if (roots.length !== 1) throw new Error('WORD_DOCUMENT_AMBIGUOUS');
   if (roots[0][':@']?.['@_xmlns:w'] !== WORD_NAMESPACE) flagFinding(state, 'namespace', 'body');
+  for (const path of omitEmptyMarginReferences(roots[0]!, findEmptyMarginParts(xml))) state.ignoredMarginParts.add(path);
   const bodies = getChildren(roots[0]).filter((n) => getTagName(n) === 'w:body');
   if (bodies.length !== 1) throw new Error('WORD_BODY_AMBIGUOUS');
   return bodies[0];
@@ -429,6 +434,13 @@ function scanDocumentBody(
   return position;
 }
 
+function startsWithAutomaticMarker(note: OrderedXmlNode, part: 'footnotes' | 'endnotes') {
+  const paragraph = getChildren(note).find(n => getTagName(n) === 'w:p');
+  const run = paragraph && getChildren(paragraph).find(n => getTagName(n) === 'w:r');
+  const first = run && getChildren(run).find(n => getTagName(n) && getTagName(n) !== 'w:rPr');
+  return first && getTagName(first) === (part === 'footnotes' ? 'w:footnoteRef' : 'w:endnoteRef');
+}
+
 function scanAuxiliaryNoteRoot(
   state: CoverageState,
   root: OrderedXmlNode,
@@ -440,6 +452,12 @@ function scanAuxiliaryNoteRoot(
     const type = getAttr(note, 'w:type');
     if (type === 'separator' || type === 'continuationSeparator') continue;
     flagFinding(state, 'note_definition', part);
+    if (!startsWithAutomaticMarker(note, part)) flagFinding(state, 'note_marker_position', part);
+    if (hasUnmappedNoteContent(note)) {
+      const kind = 'unmapped_note_content';
+      flagFinding(state, kind, part);
+      captureReviewFragment(state, note, { kind, part, position: 0 });
+    }
     walkXmlNode(state, note, { part, position: 0 });
   }
 }
@@ -463,6 +481,7 @@ function scanAuxiliaryPartRoot(
 
 function scanAuxiliaryParts(state: CoverageState, xml: ReadonlyMap<string, string>): void {
   for (const [path, content] of xml) {
+    if (state.ignoredMarginParts.has(path)) continue;
     const match = /^word\/(header|footer|comments|footnotes|endnotes)\d*\.xml$/i.exec(path);
     if (!match) continue;
     const part = match[1].toLowerCase();
@@ -591,6 +610,7 @@ export async function editorialCoverage(bytes: Buffer, blocks: readonly DocxFide
     captured: 0,
     omittedFragments: 0,
     visited: 0,
+    ignoredMarginParts: new Set(),
     usedStyles: new Map(),
     styles: new Map(),
   };
@@ -605,6 +625,7 @@ export async function editorialCoverage(bytes: Buffer, blocks: readonly DocxFide
     bodyBlocks,
     paragraphs: state.paragraphs,
     reviewFragments: state.reviewFragments,
+    textBoxes: inventoryWordTextBoxes(xml),
     omittedFragments: state.omittedFragments,
     findings: [...state.findings.values()],
     requiresReview: state.findings.size > 0,
