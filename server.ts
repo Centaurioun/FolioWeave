@@ -68,6 +68,7 @@ import {
   createApiErrorHandler,
   createLoopbackOriginGuards,
   createReadOnlyApiGate,
+  isApiRequestPath,
   installWriterRouteWrapper,
 } from './r01/server-security-middleware.ts';
 
@@ -346,7 +347,7 @@ export async function attachSpaFrontend(
     app.use(vite.middlewares);
     const indexPath = path.resolve(options.indexHtmlPath ?? path.join(process.cwd(), 'index.html'));
     app.get('*', async (req, res, next) => {
-      if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+      if (isApiRequestPath(req)) return next();
       try {
         const rawHtml = await readFile(indexPath, 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
@@ -362,7 +363,7 @@ export async function attachSpaFrontend(
   const indexPath = path.join(distPath, 'index.html');
   app.use(express.static(distPath, { index: false }));
   app.get('*', async (req, res, next) => {
-    if (req.path === '/api' || req.path.startsWith('/api/')) return next();
+    if (isApiRequestPath(req)) return next();
     try {
       const rawHtml = await readFile(indexPath, 'utf8');
       return sendInjectedHtml(req, res, rawHtml);
