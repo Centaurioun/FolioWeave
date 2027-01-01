@@ -15,7 +15,7 @@ const USAGE =
   'restore-application <backup-dir> <new-data-root> | recovery-point <offline-data-root> <private-vault> | ' +
   'recover-latest <private-vault> <separate-private-parent> [nextCursor] | ' +
   'quarantine-orphans <data-root> <new-quarantine-dir> | ' +
-  'reprovision-restored <restored-data-root> [--init-missing]';
+  'reprovision-restored <restored-data-root> [--init-missing] [--authority-root <dir>] [--approval-store <file>]';
 
 function extractExcludeOrphanFlag(operation: string, args: string[]): {
   excludeOrphanArtifacts: boolean;
@@ -58,6 +58,55 @@ async function runVaultOperation(
   return false;
 }
 
+interface ReprovisionCliOptions {
+  initializeIfMissing: boolean;
+  authorityRoot?: string;
+  approvalStorePath?: string;
+}
+
+const REPROVISION_VALUE_FLAGS: Record<string, 'authorityRoot' | 'approvalStorePath'> = {
+  '--authority-root': 'authorityRoot',
+  '--approval-store': 'approvalStorePath',
+};
+
+function applyReprovisionValueFlag(
+  parsed: ReprovisionCliOptions,
+  flag: string,
+  value: string | undefined,
+): boolean {
+  const optionKey = REPROVISION_VALUE_FLAGS[flag];
+  if (!optionKey || !value) return false;
+  if (parsed[optionKey] !== undefined) return false;
+  parsed[optionKey] = value;
+  return true;
+}
+
+function applyReprovisionFlag(
+  parsed: ReprovisionCliOptions,
+  args: readonly string[],
+  index: number,
+): number | null {
+  const arg = args[index];
+  if (!arg) return null;
+  if (arg === '--init-missing' && !parsed.initializeIfMissing) {
+    parsed.initializeIfMissing = true;
+    return index + 1;
+  }
+  if (!applyReprovisionValueFlag(parsed, arg, args[index + 1])) return null;
+  return index + 2;
+}
+
+function parseReprovisionCliArgs(args: readonly string[]): ReprovisionCliOptions | null {
+  const parsed: ReprovisionCliOptions = { initializeIfMissing: false };
+  let index = 0;
+  while (index < args.length) {
+    const nextIndex = applyReprovisionFlag(parsed, args, index);
+    if (nextIndex === null) return null;
+    index = nextIndex;
+  }
+  return parsed;
+}
+
 async function runMaintenanceOperation(
   operation: string,
   source: string,
@@ -69,10 +118,11 @@ async function runMaintenanceOperation(
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }
-  if (operation === 'reprovision-restored' && (!destination || destination === '--init-missing') && extra.length === 0) {
-    const result = await completeRestoreReprovision(source, {
-      initializeIfMissing: destination === '--init-missing',
-    });
+  if (operation === 'reprovision-restored') {
+    const reprovisionArgs = destination === undefined ? extra : [destination, ...extra];
+    const parsed = parseReprovisionCliArgs(reprovisionArgs);
+    if (!parsed) return false;
+    const result = await completeRestoreReprovision(source, parsed);
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return true;
   }

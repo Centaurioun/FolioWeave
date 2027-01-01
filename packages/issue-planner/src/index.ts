@@ -546,6 +546,7 @@ export {
 } from './page-fit.ts';
 export {
   type BudgetOptimizationInput,
+  type ExistingArticleBinding,
   computeParityPadding,
   computePlacementSchedule,
   validateAndOptimizeIssueBudget,

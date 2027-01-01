@@ -145,8 +145,11 @@ export async function claimDurableNativeInvocation(
   operationId: string,
   requestDigest: string,
   coordinated = false,
+  lockFilePath?: string,
 ): Promise<void> {
-  const lockDirectoryPath = path.dirname(coordinated ? COORDINATED_HOST_LOCK_PATH : resolveMachineWideLockFilePath());
+  const lockDirectoryPath = path.dirname(
+    coordinated ? COORDINATED_HOST_LOCK_PATH : (lockFilePath ?? resolveMachineWideLockFilePath()),
+  );
   await assertNoSymlinkAncestors(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');
   await mkdir(lockDirectoryPath, { recursive: true, mode: 0o700 });
   await assertPrivateNonSymlinkDirectory(lockDirectoryPath, 'NATIVE_JOB_CLAIM_STORE_UNSAFE');

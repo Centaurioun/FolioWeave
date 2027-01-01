@@ -142,7 +142,7 @@ test('proposal reconciliation binds the exact attribution for each repeated plac
   const action = { kind: 'plan_images' as const, ...batch.draft!, digest: batch.digest! };
   const { requestId } = await enqueueProposal(root, {
     version: 1, requestKey: randomUUID(), created: Date.now(), before: proposalBaseline(repo, action), action,
-  });
+  }, { mode: 'explicit-unfenced', reason: 'unit-test' });
   const { plan } = prepareImagePlan(repo, batch.draft!);
   repo.saveIssuePlan(plan);
   const matched = await observeProposal(repo, root, requestId);

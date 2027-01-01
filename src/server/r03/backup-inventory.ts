@@ -1,6 +1,10 @@
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { BackupPayloadFileEntry } from '../backup-verifier.ts';
+import {
+  streamHashPrivateFileWithIdentity,
+  type BackupPayloadFileEntry,
+  type VerifiedFileIdentity,
+} from '../backup-verifier.ts';
 import {
   classifySourceBlobEntries,
   type ClassifiedSourceBlobEntries,
@@ -12,11 +16,14 @@ import {
   ApplicationManifestSchema,
   BACKUP_MANIFEST,
   BackupManifestSchema,
+  legacyApplicationDispositionsV1,
   MAX_MANIFEST_BYTES,
   SOURCES,
   WORKSPACE,
   type ApplicationManifest,
+  type ApplicationTransferState,
   type BackupManifest,
+  type LocalBackupOptions,
 } from './backup-contracts.ts';
 import {
   digest,
@@ -208,7 +215,11 @@ function assertValidApplicationManifest(request: {
   if (!hasMatchingManifestCounts({ manifest, maxBytes, maxFiles })) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
-  if (JSON.stringify(manifest.stores) !== JSON.stringify(applicationDispositions(manifest.productionRecovery))) {
+  const serializedStores = JSON.stringify(manifest.stores);
+  if (
+    serializedStores !== JSON.stringify(applicationDispositions(manifest.productionRecovery)) &&
+    serializedStores !== JSON.stringify(legacyApplicationDispositionsV1(manifest.productionRecovery))
+  ) {
     throw new Error('Application backup manifest is inconsistent or exceeds configured limits');
   }
 }
@@ -255,6 +266,35 @@ export async function validateApplicationBackupInventory(
   return { manifest, manifestPath, payload, totalBytes };
 }
 
+export async function rehashApplicationNormalizationDeltas(
+  payloadRoot: string,
+  state: ApplicationTransferState,
+  modifiedPaths: readonly string[],
+  addedPaths: readonly string[],
+  maxBytes: number,
+  maxFiles: number,
+  onFileHashed?: LocalBackupOptions['onFileHashed'],
+): Promise<void> {
+  // Delta re-hash only files modified or newly created during normalization.
+  const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
+  for (const relPath of deltaPaths) {
+    validateApplicationFilePath(relPath);
+    const previous = state.fileMap.get(relPath);
+    const remainingBytes = maxBytes - (state.totalBytes - (previous?.sizeBytes ?? 0));
+    if (!previous && state.fileMap.size + 1 > maxFiles) {
+      throw new Error('Application backup exceeds configured file or byte limit');
+    }
+    const updated = await streamHashPrivateFileWithIdentity(join(payloadRoot, ...relPath.split('/')), remainingBytes, relPath);
+    onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
+    state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
+    state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
+    state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
+    if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
+      throw new Error('Application backup exceeds configured file or byte limit');
+    }
+  }
+}
+
 async function visitApplicationPayloadEntry(request: {
   current: string;
   relativePath: string;
@@ -284,9 +324,14 @@ async function visitApplicationPayloadEntry(request: {
   }
 }
 
-export async function scanApplicationPayloadPaths(payload: string, maxFiles: number): Promise<Set<string>> {
+export async function scanApplicationPayloadPaths(
+  payload: string,
+  maxFiles: number,
+  ignoredRootFiles?: ReadonlySet<string>,
+): Promise<Set<string>> {
   const paths = new Set<string>();
   for (const name of (await readdir(payload)).sort()) {
+    if (ignoredRootFiles?.has(name)) continue;
     await visitApplicationPayloadEntry({ current: join(payload, name), relativePath: name, paths, maxFiles });
   }
   return paths;
@@ -299,15 +344,26 @@ export async function verifyPersistedApplicationPayloadForPublication(
   expectedTotalBytes: number,
   maxFiles: number,
   maxBytes: number,
+  label = 'Application backup',
+  extraRootFiles?: ReadonlyMap<string, VerifiedFileIdentity>,
 ): Promise<void> {
-  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles);
+  const rootEntries = (await readdir(payload)).sort();
+  const expectedRootEntries = [
+    ...applicationStoreRoots(expectedFiles),
+    ...(extraRootFiles ? extraRootFiles.keys() : []),
+  ].sort();
+  if (rootEntries.join('\0') !== expectedRootEntries.join('\0')) {
+    throw new Error(`${label} payload changed unexpectedly before publication`);
+  }
+  const ignoredRootFiles = extraRootFiles ? new Set(extraRootFiles.keys()) : undefined;
+  const onDiskPaths = await scanApplicationPayloadPaths(payload, maxFiles, ignoredRootFiles);
   if (onDiskPaths.size !== expectedFiles.length) {
-    throw new Error('Application backup payload changed unexpectedly before publication');
+    throw new Error(`${label} payload changed unexpectedly before publication`);
   }
   const expectedByPath = new Set(expectedFiles.map((entry) => entry.path));
   for (const relPath of onDiskPaths) {
     if (!expectedByPath.has(relPath)) {
-      throw new Error(`Application backup payload contains an untracked file before publication: ${relPath}`);
+      throw new Error(`${label} payload contains an untracked file before publication: ${relPath}`);
     }
   }
   await verifyPersistedPayloadEntries({
@@ -315,9 +371,28 @@ export async function verifyPersistedApplicationPayloadForPublication(
     expectedIdentities,
     expectedTotalBytes,
     maxBytes,
-    errorPrefix: 'Application backup',
+    errorPrefix: label,
     resolveFilePath: (relPath) => join(payload, ...relPath.split('/')),
   });
+  if (extraRootFiles) await verifyExtraRootFiles(payload, extraRootFiles, maxBytes, label);
+}
+
+async function verifyExtraRootFiles(
+  payload: string,
+  extraRootFiles: ReadonlyMap<string, VerifiedFileIdentity>,
+  maxBytes: number,
+  label: string,
+) {
+  for (const [name, expected] of extraRootFiles) {
+    await verifyPersistedPayloadEntries({
+      expectedFiles: [{ path: name, sizeBytes: expected.sizeBytes, sha256: expected.sha256 }],
+      expectedIdentities: new Map([[name, { dev: expected.dev, ino: expected.ino }]]),
+      expectedTotalBytes: expected.sizeBytes,
+      maxBytes,
+      errorPrefix: label,
+      resolveFilePath: () => join(payload, name),
+    });
+  }
 }
 
 export async function verifyPersistedLocalPayloadForPublication(
@@ -326,9 +401,10 @@ export async function verifyPersistedLocalPayloadForPublication(
   expectedIdentities: ReadonlyMap<string, { dev: number; ino: number }>,
   expectedTotalBytes: number,
   maxBytes: number,
+  label = 'Local backup',
 ): Promise<void> {
   if (!hasExactSortedEntries(await readdir(target), [SOURCES, WORKSPACE])) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected root entries');
+    throw new Error(`${label} final pre-publication integrity check failed: unexpected root entries`);
   }
   const sourceDir = join(target, SOURCES);
   await requirePrivateDirectory(sourceDir, 'backup source bytes directory');
@@ -339,14 +415,14 @@ export async function verifyPersistedLocalPayloadForPublication(
   );
   const actualSourceNames = await readdir(sourceDir);
   if (actualSourceNames.length !== expectedSourceNames.size || actualSourceNames.some((name) => !expectedSourceNames.has(name))) {
-    throw new Error('Local backup final pre-publication integrity check failed: unexpected source entries');
+    throw new Error(`${label} final pre-publication integrity check failed: unexpected source entries`);
   }
   await verifyPersistedPayloadEntries({
     expectedFiles,
     expectedIdentities,
     expectedTotalBytes,
     maxBytes,
-    errorPrefix: 'Local backup',
+    errorPrefix: label,
     resolveFilePath: (relPath) =>
       relPath === WORKSPACE ? join(target, WORKSPACE) : join(sourceDir, relPath.slice(SOURCES.length + 1)),
   });

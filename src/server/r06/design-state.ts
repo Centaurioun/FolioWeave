@@ -167,7 +167,7 @@ export function getProjectDesignProfileForEraView(
 
 /** Strictly read-only: builds and validates a DesignDnaConstraintBundle without mutating state. */
 export function buildProjectDesignDnaBundleView(
-  view: Pick<DesignStateReadView, 'projects' | 'designDnaStates'>,
+  view: Pick<DesignStateReadView, 'projects' | 'files' | 'idmlReports' | 'designDnaStates'>,
   projectId: string,
   eraId?: string,
 ): DesignDnaConstraintBundle | null {
@@ -175,11 +175,20 @@ export function buildProjectDesignDnaBundleView(
   if (!project || project.isSampleData) return null;
   const state = view.designDnaStates.get(projectId);
   if (!state) return null;
+  const fileIds = new Set(
+    Array.from(view.files.values())
+      .filter((file) => file.projectId === projectId && file.kind === 'idml')
+      .map((file) => file.fileId),
+  );
+  const idmlReports = Array.from(view.idmlReports.values()).filter((report) =>
+    fileIds.has(report.fileId),
+  );
   return buildProjectDesignDnaConstraintBundle({
     projectId,
     publicationName: project.publicationTitle,
     state,
     eraId,
+    idmlReports,
   });
 }
 

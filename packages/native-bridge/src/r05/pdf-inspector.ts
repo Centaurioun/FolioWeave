@@ -22,6 +22,9 @@ const POPPLER_SEARCH_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin'] 
 const TRUSTED_POPPLER_PREFIXES = ['/opt/homebrew/', '/usr/local/', '/usr/', '/bin/'] as const;
 const POPPLER_TIMEOUT_MS = 10_000;
 const POPPLER_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+const POPPLER_MAX_PAGE_COUNT = 2_000;
+const POPPLER_PAGE_CONCURRENCY = 4;
+const POPPLER_TOTAL_TIMEOUT_MS = 60_000;
 const AUTHENTICATED_POPPLER_BRAND: unique symbol = Symbol('folioweave.authenticatedPopplerExtraction');
 
 const PNG_MAGIC_HEX = '89504e470d0a1a0a';
@@ -83,15 +86,129 @@ function parsePopplerPageCount(infoStdout: string, pdfPath: string): number {
   return pageCount;
 }
 
-function splitPopplerPages(textStdout: string, pageCount: number): string[] {
-  const rawPages = textStdout.split('\f');
-  if (rawPages.length > pageCount && rawPages[rawPages.length - 1] === '') {
-    rawPages.pop();
+interface PopplerExtractionLimits {
+  readonly maxPageCount: number;
+  readonly totalTimeoutMs: number;
+  readonly pageConcurrency: number;
+}
+
+function resolvePopplerLimits(
+  pdfPath: string,
+  options?: InspectExportedPdfOptions,
+): PopplerExtractionLimits {
+  const maxPageCount = options?.maxPageCount ?? POPPLER_MAX_PAGE_COUNT;
+  const totalTimeoutMs = options?.totalTimeoutMs ?? POPPLER_TOTAL_TIMEOUT_MS;
+  const pageConcurrency = options?.pageConcurrency ?? POPPLER_PAGE_CONCURRENCY;
+
+  if (!Number.isSafeInteger(maxPageCount) || maxPageCount < 0) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTION_FAILED',
+      `Invalid maxPageCount (${String(maxPageCount)}) for "${pdfPath}".`,
+    );
   }
-  const pagesText = rawPages.slice(0, pageCount);
-  while (pagesText.length < pageCount) {
-    pagesText.push('');
+  if (!Number.isFinite(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTION_FAILED',
+      `Invalid totalTimeoutMs (${String(totalTimeoutMs)}) for "${pdfPath}".`,
+    );
   }
+
+  return { maxPageCount, totalTimeoutMs, pageConcurrency };
+}
+
+async function handlePopplerExecutionError(
+  error: unknown,
+  pdfPath: string,
+  allowDiagnosticFallback: boolean,
+  failureContext: string,
+): Promise<PdfInspectionRawResult> {
+  if (error instanceof PdfProofExportError) {
+    throw error;
+  }
+  const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (errCode === 'ENOENT') {
+    return readDiagnosticNodeFallback(
+      pdfPath,
+      allowDiagnosticFallback,
+      `Poppler binaries (pdfinfo/pdftotext) failed with ENOENT for "${pdfPath}" and allowDiagnosticFallback is false.`,
+    );
+  }
+  throw new PdfProofExportError(
+    'PDF_INSPECTION_FAILED',
+    `${failureContext} for "${pdfPath}": ${error instanceof Error ? error.message : String(error)}`,
+  );
+}
+
+async function extractSinglePopplerPage(input: {
+  readonly pdftotextBin: string;
+  readonly pdfPath: string;
+  readonly pageNumber: number;
+  readonly pageCount: number;
+  readonly deadlineMs: number;
+  readonly totalTimeoutMs: number;
+  readonly childEnv: NodeJS.ProcessEnv;
+}): Promise<string> {
+  const remainingMs = input.deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTION_FAILED',
+      `Poppler per-page PDF extraction exceeded total timeout budget (${input.totalTimeoutMs}ms) at page ${input.pageNumber}/${input.pageCount} for "${input.pdfPath}".`,
+    );
+  }
+  const pageRes = await execFileAsync(
+    input.pdftotextBin,
+    ['-enc', 'UTF-8', '-f', String(input.pageNumber), '-l', String(input.pageNumber), input.pdfPath, '-'],
+    {
+      shell: false,
+      timeout: Math.min(POPPLER_TIMEOUT_MS, remainingMs),
+      maxBuffer: POPPLER_MAX_BUFFER_BYTES,
+      env: input.childEnv,
+    },
+  );
+  const rawPageText = String(pageRes.stdout ?? '');
+  return rawPageText.endsWith('\f') ? rawPageText.slice(0, -1) : rawPageText;
+}
+
+async function extractPopplerPagesIndividually(input: {
+  readonly pdftotextBin: string;
+  readonly pdfPath: string;
+  readonly pageCount: number;
+  readonly limits: PopplerExtractionLimits;
+  readonly childEnv: NodeJS.ProcessEnv;
+}): Promise<string[]> {
+  const pagesText = new Array<string>(input.pageCount);
+  if (input.pageCount === 0) {
+    return pagesText;
+  }
+
+  const deadlineMs = Date.now() + input.limits.totalTimeoutMs;
+  const workerCount = Math.max(1, Math.min(input.pageCount, Math.trunc(input.limits.pageConcurrency)));
+  let nextPage = 1;
+  let aborted = false;
+
+  const worker = async (): Promise<void> => {
+    while (!aborted) {
+      const pageNumber = nextPage;
+      if (pageNumber > input.pageCount) return;
+      nextPage += 1;
+      try {
+        pagesText[pageNumber - 1] = await extractSinglePopplerPage({
+          pdftotextBin: input.pdftotextBin,
+          pdfPath: input.pdfPath,
+          pageNumber,
+          pageCount: input.pageCount,
+          deadlineMs,
+          totalTimeoutMs: input.limits.totalTimeoutMs,
+          childEnv: input.childEnv,
+        });
+      } catch (error) {
+        aborted = true;
+        throw error;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return pagesText;
 }
 
@@ -112,25 +229,6 @@ function isValidPngProofBuffer(data: Buffer, maxDimension: number): boolean {
 export async function nativeProofDependencies() {
   const [info, text] = await Promise.all([resolvePopplerBinary('pdfinfo'), resolvePopplerBinary('pdftotext')]);
   return { pdfinfo: Boolean(info), pdftotext: Boolean(text) };
-}
-
-async function readPdfWithPoppler(
-  pdfinfoBin: string,
-  pdftotextBin: string,
-  pdfPath: string,
-): Promise<{ infoStdout: string; textStdout: string }> {
-  const execOpts = {
-    shell: false as const,
-    timeout: POPPLER_TIMEOUT_MS,
-    maxBuffer: POPPLER_MAX_BUFFER_BYTES,
-    env: buildScrubbedChildEnv(),
-  };
-  const infoRes = await execFileAsync(pdfinfoBin, [pdfPath], execOpts);
-  const textRes = await execFileAsync(pdftotextBin, ['-enc', 'UTF-8', pdfPath, '-'], execOpts);
-  return {
-    infoStdout: String(infoRes.stdout ?? ''),
-    textStdout: String(textRes.stdout ?? ''),
-  };
 }
 
 function brandPopplerResult(result: PdfInspectionRawResult, usingDefaultTrustedSearchDirs: boolean): PdfInspectionRawResult {
@@ -164,6 +262,7 @@ export async function inspectExportedPdfFile(
   const usingDefaultTrustedSearchDirs = options?.searchDirs === undefined;
   const searchDirs = options?.searchDirs ?? POPPLER_SEARCH_DIRS;
   const allowDiagnosticFallback = options?.allowDiagnosticFallback ?? false;
+  const limits = resolvePopplerLimits(pdfPath, options);
   const pdfinfoBin = await resolvePopplerBinary('pdfinfo', searchDirs, usingDefaultTrustedSearchDirs);
   const pdftotextBin = await resolvePopplerBinary('pdftotext', searchDirs, usingDefaultTrustedSearchDirs);
 
@@ -175,27 +274,46 @@ export async function inspectExportedPdfFile(
     );
   }
 
-  let infoStdout: string;
-  let textStdout: string;
+  const childEnv = buildScrubbedChildEnv();
+  let infoStdout = '';
   try {
-    ({ infoStdout, textStdout } = await readPdfWithPoppler(pdfinfoBin, pdftotextBin, pdfPath));
+    const infoRes = await execFileAsync(pdfinfoBin, [pdfPath], {
+      shell: false,
+      timeout: POPPLER_TIMEOUT_MS,
+      maxBuffer: POPPLER_MAX_BUFFER_BYTES,
+      env: childEnv,
+    });
+    infoStdout = String(infoRes.stdout ?? '');
   } catch (error) {
-    const errCode = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (errCode === 'ENOENT') {
-      return readDiagnosticNodeFallback(
-        pdfPath,
-        allowDiagnosticFallback,
-        `Poppler binaries (pdfinfo/pdftotext) failed with ENOENT for "${pdfPath}" and allowDiagnosticFallback is false.`,
-      );
-    }
-    throw new PdfProofExportError(
-      'PDF_INSPECTION_FAILED',
-      `Poppler PDF inspection failed for "${pdfPath}": ${error instanceof Error ? error.message : String(error)}`,
-    );
+    return handlePopplerExecutionError(error, pdfPath, allowDiagnosticFallback, 'Poppler PDF inspection failed');
   }
 
   const pageCount = parsePopplerPageCount(infoStdout, pdfPath);
-  const pagesText = splitPopplerPages(textStdout, pageCount);
+  if (pageCount > limits.maxPageCount) {
+    throw new PdfProofExportError(
+      'PDF_INSPECTION_FAILED',
+      `pdfinfo reported ${pageCount} pages, exceeding maximum allowed page count (${limits.maxPageCount}) for "${pdfPath}".`,
+    );
+  }
+
+  let pagesText: string[];
+  try {
+    pagesText = await extractPopplerPagesIndividually({
+      pdftotextBin,
+      pdfPath,
+      pageCount,
+      limits,
+      childEnv,
+    });
+  } catch (error) {
+    return handlePopplerExecutionError(
+      error,
+      pdfPath,
+      allowDiagnosticFallback,
+      'Poppler PDF per-page extraction failed',
+    );
+  }
+
   return brandPopplerResult(
     { pageCount, pagesText, extractionMethod: 'poppler-pdfinfo-pdftotext' },
     usingDefaultTrustedSearchDirs,

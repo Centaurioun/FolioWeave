@@ -6,6 +6,7 @@ import type {
 import { recommendArchetypes } from '../../../packages/issue-planner/src/index.ts';
 import type { ProjectDesignDnaSummaryDto } from '../../lib/api.ts';
 import { validateNewDesignEraInput } from '../../hooks/useFolioWeaveWorkbench.ts';
+import { filterRecommendableActiveEraArchetypes } from '../DesignDnaNewEraForm.tsx';
 import { DesignReviewHeaderAndAlerts } from './DesignReviewHeaderAndAlerts.tsx';
 import { DesignReviewLists, type DesignReviewPayload } from './DesignReviewLists.tsx';
 import { DesignOverrideAndRecommendationsPanel } from './DesignOverrideAndRecommendationsPanel.tsx';
@@ -21,7 +22,7 @@ export interface DesignDnaViewProps {
   isEraSynced?: boolean;
   eraError?: string | null;
   actionError?: string | null;
-  onSelectEra?: (eraId: string) => void;
+  onSelectEra?: (payload: { eraId: string; expectedStateVersion: number }) => Promise<void> | void;
   onRetryEraLoad?: () => void;
   onDismissActionError?: () => void;
   onExtractDesignDna?: (options?: { eraId?: string; eraLabel?: string }) => Promise<boolean | void> | void;
@@ -60,6 +61,7 @@ export const DesignDnaView: React.FC<DesignDnaViewProps> = ({
 }) => {
   const activeEraId = designDna?.activeEraId ?? 'era-2026-default';
   const [uncontrolledSelectedEraId, setUncontrolledSelectedEraId] = useState<string>(activeEraId);
+  const [isSwitchingEra, setIsSwitchingEra] = useState<boolean>(false);
   const selectedEraId = controlledSelectedEraId?.trim() || uncontrolledSelectedEraId;
   const [showNewEraForm, setShowNewEraForm] = useState<boolean>(false);
   const [newEraId, setNewEraId] = useState<string>('');
@@ -109,7 +111,7 @@ export const DesignDnaView: React.FC<DesignDnaViewProps> = ({
 
   const recommendationCandidateArchetypes = designProfile.isSampleData
     ? designProfile.archetypes
-    : designProfile.archetypes.filter((arch) => approvedSameEraArchetypeIds.has(arch.archetypeId));
+    : filterRecommendableActiveEraArchetypes(designProfile, designDna);
 
   const recommendations = articles.map((article) => ({
     article,
@@ -134,14 +136,23 @@ export const DesignDnaView: React.FC<DesignDnaViewProps> = ({
     label: eraLabelById.get(id) ?? id,
   }));
 
-  const canMutateProject = !designProfile.isSampleData && !isBusy && !isLoadingEra;
+  const canMutateProject = !designProfile.isSampleData && !isBusy && !isLoadingEra && !isSwitchingEra;
   const canMutateSelectedEra = canMutateProject && isEraSynced && !eraError;
 
-  const handleEraChange = (nextEraId: string) => {
+  const handleEraChange = async (nextEraId: string) => {
     setOverrideFeedback(null);
     setOverrideError(null);
     if (onSelectEra) {
-      onSelectEra(nextEraId);
+      if (!designDna || nextEraId === activeEraId) return;
+      setIsSwitchingEra(true);
+      try {
+        await onSelectEra({
+          eraId: nextEraId,
+          expectedStateVersion: designDna.stateVersion,
+        });
+      } finally {
+        setIsSwitchingEra(false);
+      }
     } else {
       setUncontrolledSelectedEraId(nextEraId);
     }
@@ -210,7 +221,7 @@ export const DesignDnaView: React.FC<DesignDnaViewProps> = ({
         designProfile={designProfile}
         designDna={designDna}
         idmlCount={idmlCount}
-        isBusy={isBusy}
+        isBusy={isBusy || isSwitchingEra}
         selectedEraId={selectedEraId}
         selectableEraOptions={selectableEraOptions}
         isLoadingEra={isLoadingEra}

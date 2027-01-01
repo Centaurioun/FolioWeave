@@ -31,6 +31,8 @@ interface BunLockFile {
  */
 export const CLI_AND_TOOLING_ALLOWLIST: ReadonlySet<string> = new Set([
   'esbuild',
+  'eslint',
+  '@babel/core',
   'tsx',
   'typescript',
   '@playwright/test',

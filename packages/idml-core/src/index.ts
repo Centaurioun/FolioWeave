@@ -29,6 +29,8 @@ import { createFindingRecorder } from './r08/shared.ts';
 
 export * from './geometry.ts';
 export * from './geometry/comparison.ts';
+export { UNSUPPORTED_STORY_LOCAL_TAGS } from './story-ast.ts';
+export { decodeXmlEntities } from './xml-entities.ts';
 export {
   inspectRawZipCentralDirectory,
   isUnsafeArchivePath,
@@ -52,6 +54,7 @@ export {
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
   decodeAndValidateXmlDocument,
+  decodeXmlBuffer,
   detectAndDecodeXmlBuffer,
   getXmlSecurityGateMetrics,
   isValidatedXmlDocument,
@@ -79,8 +82,14 @@ export {
 } from './spread-order.ts';
 export type { IdmlParseOptions, ValidatedArchiveSession } from './r08/session-cache.ts';
 export { withIdmlArchiveSessionScope } from './r08/session-cache.ts';
-export { buildIdmlSpreadPreview } from './structural-preview.ts';
-export type { IdmlStructuralPreviewItem, IdmlStructuralSpreadPreview } from './structural-preview.ts';
+export { buildIdmlSpreadPreview, computeSpreadCoordinateEnvelope } from './structural-preview.ts';
+export type {
+  IdmlCoordinateBounds,
+  IdmlSpreadCoordinateEnvelope,
+  IdmlStructuralPreviewItem,
+  IdmlStructuralSpreadPreview,
+  SpreadCoordinateEnvelopeInput,
+} from './structural-preview.ts';
 export { STORY_METADATA_LOCAL_TAGS } from './composer/index.ts';
 
 function computeDocumentFingerprint(

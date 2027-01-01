@@ -1,15 +1,16 @@
-import {assertBackupReady} from './backup-readiness.ts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { assertBackupReady } from './backup-readiness.ts';
 import {
   streamCopyAndHashPrivateFileWithIdentity,
-  streamHashPrivateFileWithIdentity,
   verifyAndNormalizeApplicationPayload,
   verifyProjectStore,
   type BackupPayloadFileEntry,
   type VerifiedFileDigest,
 } from '../backup-verifier.ts';
+import { inspectAuthorityStorage } from '../execution-authority-files.ts';
+import { inspectExecutionAuthority } from '../execution-authority-store.ts';
 import {
   prepareArtifactOrphanExclusion,
   sortExcludedOrphanArtifacts,
@@ -17,6 +18,7 @@ import {
   verifyArtifactManifestUnchanged,
   type ArtifactOrphanExclusionContext,
 } from '../local-backup-artifact-orphans.ts';
+import { loadNativeApprovalKey } from '../native-approval-key.ts';
 import { projectSourceBlobFileName } from '../project-store-contract.ts';
 import {
   applicationDispositions,
@@ -35,6 +37,7 @@ import {
   SOURCES,
   WORKSPACE,
   type ApplicationTransferState,
+  type AuthorizationBoundary,
   type LocalBackupOptions,
   type LocalBackupResult,
 } from './backup-contracts.ts';
@@ -48,15 +51,16 @@ import {
   requirePrivateDirectory,
   syncDirectory,
   syncTreeDirectories,
-  validateApplicationFilePath,
   validateApplicationPath,
   writePrivateFile,
 } from './backup-fs.ts';
 import {
   prepareLocalBackupSourceInventory,
+  rehashApplicationNormalizationDeltas,
   verifyPersistedApplicationPayloadForPublication,
   verifyPersistedLocalPayloadForPublication,
 } from './backup-inventory.ts';
+import { assertApplicationBackupQuiescent } from './backup-quiescence.ts';
 import { acquireLocalDataLease } from './local-data-lease.ts';
 
 interface ArchiveEndpointLabels {
@@ -180,36 +184,6 @@ async function collectApplicationPayload(ctx: {
     await captureProductionHistory({ source, payload, state, maxBytes, maxFiles, onFileHashed: options.onFileHashed });
   }
 }
-
-async function rehashNormalizedApplicationDelta(
-  payload: string,
-  state: ApplicationTransferState,
-  modifiedPaths: readonly string[],
-  addedPaths: readonly string[],
-  maxBytes: number,
-  maxFiles: number,
-  onFileHashed?: LocalBackupOptions['onFileHashed'],
-): Promise<void> {
-  // Delta re-hash only files modified or newly created during normalization.
-  const deltaPaths = [...new Set([...modifiedPaths, ...addedPaths])].sort();
-  for (const relPath of deltaPaths) {
-    validateApplicationFilePath(relPath);
-    const previous = state.fileMap.get(relPath);
-    const remainingBytes = maxBytes - (state.totalBytes - (previous?.sizeBytes ?? 0));
-    if (!previous && state.fileMap.size + 1 > maxFiles) {
-      throw new Error('Application backup exceeds configured file or byte limit');
-    }
-    const updated = await streamHashPrivateFileWithIdentity(join(payload, ...relPath.split('/')), remainingBytes, relPath);
-    onFileHashed?.({ path: relPath, phase: 'delta-rehash' });
-    state.totalBytes = state.totalBytes - (previous?.sizeBytes ?? 0) + updated.sizeBytes;
-    state.fileMap.set(relPath, { path: relPath, sizeBytes: updated.sizeBytes, sha256: updated.sha256 });
-    state.identityMap.set(relPath, { dev: updated.dev, ino: updated.ino });
-    if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
-      throw new Error('Application backup exceeds configured file or byte limit');
-    }
-  }
-}
-
 async function transferLocalBackupPayload(
   source: string,
   sourceDir: string,
@@ -381,6 +355,34 @@ export async function createLocalBackup(
   }
 }
 
+async function capturePriorApprovalKeyDigest(source: string): Promise<string | undefined> {
+  const keyPath = join(source, 'native-approval-hmac.key');
+  if (!(await exists(keyPath))) return undefined;
+  const loadedKey = await loadNativeApprovalKey({
+    envKey: '',
+    dataRoot: source,
+    keyFile: keyPath,
+  });
+  if (!loadedKey) return undefined;
+  return createHash('sha256').update(loadedKey, 'utf8').digest('hex');
+}
+
+function capturePriorAuthorityGeneration(source: string): string | undefined {
+  const authorityRoot = join(source, 'execution-authority-v1');
+  if (inspectAuthorityStorage(authorityRoot) !== 'present') return undefined;
+  return inspectExecutionAuthority(authorityRoot).generation;
+}
+
+async function collectAuthorizationBoundary(source: string): Promise<AuthorizationBoundary | undefined> {
+  const priorApprovalKeySha256 = await capturePriorApprovalKeyDigest(source);
+  const priorAuthorityGeneration = capturePriorAuthorityGeneration(source);
+  if (!priorApprovalKeySha256 && !priorAuthorityGeneration) return undefined;
+  return {
+    ...(priorApprovalKeySha256 ? { priorApprovalKeySha256 } : {}),
+    ...(priorAuthorityGeneration ? { priorAuthorityGeneration } : {}),
+  };
+}
+
 /**
  * Snapshots the three authoritative stores and any production history in a separate inert store.
  *
@@ -411,6 +413,7 @@ export async function createApplicationBackup(
   });
   const lease = await acquireLocalDataLease(source);
   try {
+    await assertApplicationBackupQuiescent(source);
     await assertBackupReady(source);
     const orphanExclusion = options.excludeOrphanArtifacts
       ? await prepareArtifactOrphanExclusion(join(source, 'artifacts-v1'))
@@ -435,7 +438,7 @@ export async function createApplicationBackup(
       onRepositoryDryRun: options.onRepositoryDryRun,
     });
 
-    await rehashNormalizedApplicationDelta(payload, state, modifiedPaths, addedPaths, maxBytes, maxFiles, options.onFileHashed);
+    await rehashApplicationNormalizationDeltas(payload, state, modifiedPaths, addedPaths, maxBytes, maxFiles, options.onFileHashed);
 
     const normalizedFiles = [...state.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     await syncTreeDirectories(payload);
@@ -453,6 +456,7 @@ export async function createApplicationBackup(
       maxBytes,
     );
 
+    const authorizationBoundary = await collectAuthorizationBoundary(source);
     const manifest = ApplicationManifestSchema.parse({
       schemaVersion: 1,
       format: APPLICATION_FORMAT,
@@ -463,8 +467,10 @@ export async function createApplicationBackup(
       stores: applicationDispositions(productionRecovery),
       productionRecovery,
       files: normalizedFiles,
+      ...(authorizationBoundary ? { authorizationBoundary } : {}),
     });
     checkTransferCancellation(options);
+    await assertApplicationBackupQuiescent(source);
     await assertBackupReady(source);
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);
