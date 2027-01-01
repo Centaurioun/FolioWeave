@@ -29,6 +29,7 @@ import {
   AutoDesignDnaExtractionStatus,
   PersistedProjectDesignDnaState,
   ProjectDesignDnaSummary,
+  assertDesignDnaStateVersion,
   buildProjectDesignDnaSummary,
 } from './design-dna-state.ts';
 import { type PersistedWorkspace } from './project-store-contract.ts';
@@ -390,14 +391,9 @@ export class ProjectRepository {
 
   private runWritableMutation<T>(mutate: () => T): T {
     this.assertWritable();
-    try {
-      const result = mutate();
-      this.persist();
-      return result;
-    } catch (error) {
-      this.restoreCommittedWorkspace();
-      throw error;
-    }
+    const result = this.withWorkspaceRollback(mutate);
+    this.persist();
+    return result;
   }
 
   listProjects(): ProjectRecord[] {
@@ -864,11 +860,20 @@ export class ProjectRepository {
     return buildProjectDesignDnaBundleView(this.getDesignStateReadView(), projectId, eraId);
   }
 
+  private getDesignStateForMutation(projectId: string, expectedStateVersion?: number): DesignStateReadView {
+    // Stale reviews must still report the version conflict after a read-only reopen.
+    const state = this.designDnaStates.get(projectId);
+    if (state && expectedStateVersion !== undefined) assertDesignDnaStateVersion(state, expectedStateVersion);
+    this.assertWritable();
+    if (this.persistenceUncertain) throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
+    return this.getDesignStateReadView();
+  }
+
   extractDesignDna(
     projectId: string,
     options?: DesignDnaExtractionOptions,
   ): { designProfile: DesignProfile; designDna: ProjectDesignDnaSummary } {
-    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateReadView(), projectId, options);
+    const { state, designProfile } = prepareDesignDnaExtraction(this.getDesignStateForMutation(projectId), projectId, options);
     return this.runWritableMutation(() => {
       this.designDnaStates.set(projectId, state);
       this.designProfiles.set(projectId, designProfile);
@@ -885,7 +890,7 @@ export class ProjectRepository {
     input: DesignDnaReviewInput,
   ) {
     const { updatedRule, nextState, nextProfile } = prepareDesignDnaRuleReview(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       ruleId,
       input,
@@ -907,7 +912,7 @@ export class ProjectRepository {
     input: DesignDnaReviewInput,
   ) {
     const { updatedArchetype, nextState, nextProfile } = prepareDesignDnaArchetypeReview(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       archetypeId,
       input,
@@ -932,7 +937,7 @@ export class ProjectRepository {
     designDna: ProjectDesignDnaSummary;
   } {
     const { nextState, trace, chainVerification } = prepareDesignDnaOverride(
-      this.getDesignStateReadView(),
+      this.getDesignStateForMutation(projectId, input.expectedStateVersion),
       projectId,
       input,
     );
@@ -961,9 +966,9 @@ export class ProjectRepository {
     };
   }
 
-  private assertWritableOrRestore(): void {
+  private withWorkspaceRollback<T>(operation: () => T): T {
     try {
-      this.assertWritable();
+      return operation();
     } catch (error) {
       this.restoreCommittedWorkspace();
       throw error;
@@ -971,16 +976,18 @@ export class ProjectRepository {
   }
 
   private persist(): void {
-    this.assertWritableOrRestore();
+    this.withWorkspaceRollback(() => this.publishWorkspace());
+  }
+
+  private publishWorkspace(): void {
+    this.assertWritable();
     if (!this.initialized) return;
     if (this.persistenceUncertain) {
-      this.restoreCommittedWorkspace();
       throw new Error('PERSISTENCE_STATE_UNCERTAIN_RESTART_REQUIRED');
     }
     const workspace = this.buildWorkspaceManifest();
     const serializedManifest = Buffer.from(JSON.stringify(workspace), 'utf8');
     if (serializedManifest.byteLength > this.maxManifestBytes) {
-      this.restoreCommittedWorkspace();
       throw new Error(
         `CALISMA_ALANI_MANIFEST_LIMITI_ASILDI: Çalışma alanı manifest boyutu (${serializedManifest.byteLength} bayt) desteklenen sınırı (${this.maxManifestBytes} bayt) aşıyor.`,
       );
@@ -1007,7 +1014,6 @@ export class ProjectRepository {
     } catch (error) {
       try { if (existsSync(temporary)) unlinkSync(temporary); } catch { /* best effort temp cleanup */ }
       if (renamed) this.persistenceUncertain = true;
-      this.restoreCommittedWorkspace();
       throw error;
     }
   }
