@@ -115,6 +115,7 @@ export class NativeJobStore {
       assertWriterFenceToken(this.options.fenceToken);
       await this.ensurePrivateRoot();
       await this.withWriterLock(async () => {
+        assertWriterFenceToken(this.options.fenceToken);
         const staging = new NativeJobStore(this.root, this.options);
         try {
           await staging.loadUnlocked();
@@ -415,6 +416,7 @@ export class NativeJobStore {
     await this.withWriterLock(async () => {
       // Readers use the same cross-process lock as append so they cannot replay
       // a complete journal line before its writer has synced it.
+      assertWriterFenceToken(this.options.fenceToken);
       const staging = new NativeJobStore(this.root, this.options);
       try {
         await staging.loadUnlocked();
@@ -477,6 +479,7 @@ export class NativeJobStore {
   private async append(eventType: DiskEvent['eventType'], job: NativeJobRecord): Promise<void> {
     const event = this.buildDiskEvent(eventType, job);
     const line = `${JSON.stringify(event)}\n`;
+    assertWriterFenceToken(this.options.fenceToken);
     await this.withWriterLock(async () => {
       await this.assertJournalHeadMatchesMemory();
       const journalPath = path.join(this.root, 'jobs.journal');
@@ -905,3 +908,5 @@ export function assertNativeJobStoreWriterFenceBinding(store: NativeJobStore, to
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');
   store[BIND_SERVER_WRITER_FENCE](token, false);
 }
+
+export {reloadNativeJobStore,type NativeJobStoreReloadPolicy,type NativeJobStoreReloadResult} from './native-job-reload.ts';
