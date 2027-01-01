@@ -196,8 +196,9 @@ function validateHeadTraversal(
   headCount: number,
   linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
   diagnostics: string[]
-): void {
+): string[] {
   const visited = new Set<string>();
+  const chain: string[] = [];
   let current: string | null = head.frameId;
   let hitUnknownFrame = false;
   while (current !== null) {
@@ -211,6 +212,7 @@ function validateHeadTraversal(
       break;
     }
     visited.add(current);
+    chain.push(current);
     current = node.nextFrameId;
   }
   const isDisconnected = !hitUnknownFrame && headCount === 1 && visited.size !== linkById.size;
@@ -219,6 +221,49 @@ function validateHeadTraversal(
       `Disconnected or cyclic thread: reached ${visited.size} of ${linkById.size} linked frames.`
     );
   }
+  return chain;
+}
+
+function collectMissingLinkDiagnostics(
+  frameIds: ReadonlySet<string>,
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): void {
+  for (const frameId of frameIds) {
+    if (!linkById.has(frameId)) {
+      diagnostics.push(
+        `Initial frame "${frameId}" is missing a thread link entry in existingLinks.`
+      );
+    }
+  }
+}
+
+function collectReciprocityDiagnostics(
+  frameIds: ReadonlySet<string>,
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): void {
+  for (const link of linkById.values()) {
+    const prevError = validateNeighborReciprocity(link, 'prev', frameIds, linkById);
+    if (prevError) diagnostics.push(prevError);
+    const nextError = validateNeighborReciprocity(link, 'next', frameIds, linkById);
+    if (nextError) diagnostics.push(nextError);
+  }
+}
+
+function traverseValidatedHeads(
+  heads: readonly ExistingFrameThreadLink[],
+  linkById: ReadonlyMap<string, ExistingFrameThreadLink>,
+  diagnostics: string[]
+): string[] {
+  let orderedFrameIds: string[] = [];
+  for (const head of heads) {
+    const chain = validateHeadTraversal(head, heads.length, linkById, diagnostics);
+    if (heads.length === 1) {
+      orderedFrameIds = chain;
+    }
+  }
+  return orderedFrameIds;
 }
 
 /**
@@ -228,17 +273,13 @@ function validateHeadTraversal(
 export function validateExistingLinks(
   initialFrames: readonly LayoutFrameGeometry[],
   existingLinks: readonly ExistingFrameThreadLink[]
-): { valid: boolean; diagnostics: string[] } {
+): { valid: boolean; orderedFrameIds: string[]; diagnostics: string[] } {
   const diagnostics: string[] = [];
   const frameIds = new Set(initialFrames.map((f) => f.frameId));
   const linkById = indexValidLinks(frameIds, existingLinks, diagnostics);
 
-  for (const link of linkById.values()) {
-    const prevError = validateNeighborReciprocity(link, 'prev', frameIds, linkById);
-    if (prevError) diagnostics.push(prevError);
-    const nextError = validateNeighborReciprocity(link, 'next', frameIds, linkById);
-    if (nextError) diagnostics.push(nextError);
-  }
+  collectMissingLinkDiagnostics(frameIds, linkById, diagnostics);
+  collectReciprocityDiagnostics(frameIds, linkById, diagnostics);
 
   const heads = [...linkById.values()].filter((l) => l.previousFrameId === null);
   if (linkById.size > 0 && heads.length === 0) {
@@ -249,11 +290,9 @@ export function validateExistingLinks(
     );
   }
 
-  for (const head of heads) {
-    validateHeadTraversal(head, heads.length, linkById, diagnostics);
-  }
-
-  return { valid: diagnostics.length === 0, diagnostics };
+  const orderedFrameIds = traverseValidatedHeads(heads, linkById, diagnostics);
+  const valid = diagnostics.length === 0;
+  return { valid, orderedFrameIds: valid ? orderedFrameIds : [], diagnostics };
 }
 
 function collectPlacedSegments(frameAssignments: readonly FrameFlowAssignment[]): {
@@ -435,21 +474,27 @@ function validateTypographyConstraints(
 
 function validateThreadLinksConstraint(
   input: SolveOverflowLayoutInput
-): SolverInputValidationResult | null {
-  if (!input.existingLinks || input.existingLinks.length === 0) return null;
+): { error: SolverInputValidationResult } | { canonicalFrameOrder: string[] | null } {
+  if (!input.existingLinks || input.existingLinks.length === 0) {
+    return { canonicalFrameOrder: null };
+  }
   const linkCheck = validateExistingLinks(input.initialFrames, input.existingLinks);
-  if (linkCheck.valid) return null;
+  if (linkCheck.valid) {
+    return { canonicalFrameOrder: linkCheck.orderedFrameIds };
+  }
   return {
-    ok: false,
-    threadInvalidDiagnostics: linkCheck.diagnostics,
-    diagnostic: {
-      code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
-      severity: 'error',
-      message: `Existing frame thread is invalid: ${linkCheck.diagnostics.join(' | ')}`,
-      storyId: input.storyId,
-      suggestedAction:
-        'Repair reciprocal PreviousTextFrame / NextTextFrame links and remove cycles or multiple heads before running layout.',
-      blockedByConstraint: 'story-thread-integrity',
+    error: {
+      ok: false,
+      threadInvalidDiagnostics: linkCheck.diagnostics,
+      diagnostic: {
+        code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
+        severity: 'error',
+        message: `Existing frame thread is invalid: ${linkCheck.diagnostics.join(' | ')}`,
+        storyId: input.storyId,
+        suggestedAction:
+          'Repair reciprocal PreviousTextFrame / NextTextFrame links and remove cycles or multiple heads before running layout.',
+        blockedByConstraint: 'story-thread-integrity',
+      },
     },
   };
 }
@@ -495,9 +540,40 @@ function validateInputBlocks(
   return null;
 }
 
+function indexUniqueInitialFrames(
+  storyId: string,
+  initialFrames: readonly LayoutFrameGeometry[]
+):
+  | { ok: true; framesById: Map<string, LayoutFrameGeometry> }
+  | { ok: false; error: SolverInputValidationResult } {
+  const framesById = new Map<string, LayoutFrameGeometry>();
+  for (const frameGeom of initialFrames) {
+    if (framesById.has(frameGeom.frameId)) {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          diagnostic: {
+            code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
+            severity: 'error',
+            message: `Duplicate frameId "${frameGeom.frameId}" in initialFrames.`,
+            storyId,
+            frameId: frameGeom.frameId,
+            suggestedAction: 'Ensure every frame has a unique frameId.',
+            blockedByConstraint: 'unique-frame-ids',
+          },
+        },
+      };
+    }
+    framesById.set(frameGeom.frameId, frameGeom);
+  }
+  return { ok: true, framesById };
+}
+
 function validateInitialFrameList(
   input: SolveOverflowLayoutInput,
-  snapshot: TypographyLockSpec
+  snapshot: TypographyLockSpec,
+  canonicalFrameOrder: readonly string[] | null
 ): SolverInputValidationResult {
   if (input.initialFrames.length === 0) {
     return {
@@ -513,25 +589,15 @@ function validateInitialFrameList(
     };
   }
 
-  const seenFrameIds = new Set<string>();
-  const validatedFrames: ValidatedInitialFrame[] = [];
-  for (const frameGeom of input.initialFrames) {
-    if (seenFrameIds.has(frameGeom.frameId)) {
-      return {
-        ok: false,
-        diagnostic: {
-          code: 'CYCLIC_OR_AMBIGUOUS_THREAD',
-          severity: 'error',
-          message: `Duplicate frameId "${frameGeom.frameId}" in initialFrames.`,
-          storyId: input.storyId,
-          frameId: frameGeom.frameId,
-          suggestedAction: 'Ensure every frame has a unique frameId.',
-          blockedByConstraint: 'unique-frame-ids',
-        },
-      };
-    }
-    seenFrameIds.add(frameGeom.frameId);
+  const indexedFrames = indexUniqueInitialFrames(input.storyId, input.initialFrames);
+  if (!indexedFrames.ok) return indexedFrames.error;
 
+  const orderedInitialFrames: LayoutFrameGeometry[] = canonicalFrameOrder
+    ? canonicalFrameOrder.map((frameId) => indexedFrames.framesById.get(frameId)!)
+    : [...input.initialFrames];
+
+  const validatedFrames: ValidatedInitialFrame[] = [];
+  for (const frameGeom of orderedInitialFrames) {
     const cap = estimateFrameCapacity(frameGeom, snapshot);
     if (!cap.ok) {
       return {
@@ -557,10 +623,14 @@ export function validateSolverInputs(
   snapshot: TypographyLockSpec,
   orderedBlocks: readonly EditorialFlowBlock[]
 ): SolverInputValidationResult {
-  return (
-    validateTypographyConstraints(input, snapshot) ??
-    validateThreadLinksConstraint(input) ??
-    validateInputBlocks(input, orderedBlocks) ??
-    validateInitialFrameList(input, snapshot)
-  );
+  const typographyError = validateTypographyConstraints(input, snapshot);
+  if (typographyError) return typographyError;
+
+  const threadResult = validateThreadLinksConstraint(input);
+  if ('error' in threadResult) return threadResult.error;
+
+  const blocksError = validateInputBlocks(input, orderedBlocks);
+  if (blocksError) return blocksError;
+
+  return validateInitialFrameList(input, snapshot, threadResult.canonicalFrameOrder);
 }

@@ -18,6 +18,7 @@ import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository }
 
 const sha = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 const absent = async (path: string) => assert.rejects(lstat(path), { code: 'ENOENT' });
+const TEST_FENCE_POLICY = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
 
 async function production(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'fw-production-recovery-')));
@@ -35,7 +36,7 @@ async function production(t: TestContext) {
     source: { kind: 'existing', projectId, planId: plan.planId, expectedVersion: plan.version },
     layout: { layoutFileId: file.fileId, layoutSha256: file.sha256 },
   });
-  const { runRef } = await saveRecipe(data, repo, recipe);
+  const { runRef } = await saveRecipe(data, repo, recipe, TEST_FENCE_POLICY);
   await releaseLeasedTestProjectRepository(repo);
   await new LocalArtifactStore(join(data, 'artifacts-v1')).load();
   await new NativeJobStore(join(data, 'native-jobs-v1')).load();
@@ -65,7 +66,7 @@ async function production(t: TestContext) {
     pageCount: 1, proofPages: [{ pageNumber: 1, pageLabel: null, pngArtifactId: 'page-001',
       pngSha256: sha(contents.get(png)!), widthPx: 1, heightPx: 1, dpi: 150 }],
   });
-  await writeNativeStageLedger(data, ledger);
+  await writeNativeStageLedger(data, ledger, TEST_FENCE_POLICY);
   return { data, root, vault, recovered, runRef, recipe, ledger, pdf, png, contents, session };
 }
 
@@ -129,10 +130,10 @@ test('unsafe draft paths, missing proof bytes and orphaned ledgers never publish
   const proof = f.ledger.stages.native_proof_render!;
   proof.pdfProofPath = join(f.root, 'foreign.pdf');
   await writeFile(proof.pdfProofPath, f.contents.get(f.pdf)!);
-  await writeNativeStageLedger(f.data, f.ledger);
+  await writeNativeStageLedger(f.data, f.ledger, TEST_FENCE_POLICY);
   await reject('foreign');
   proof.pdfProofPath = f.pdf;
-  await writeNativeStageLedger(f.data, f.ledger);
+  await writeNativeStageLedger(f.data, f.ledger, TEST_FENCE_POLICY);
   await rm(f.png);
   await reject('missing');
   await symlink(f.pdf, f.png);
@@ -145,7 +146,7 @@ test('interrupted runs are review-only, with no completion marker after a write 
   const f = await production(t);
   const stage = f.ledger.stages.native_compose!;
   f.ledger.stages = { native_compose: { ...stage, status: 'running' } };
-  await writeNativeStageLedger(f.data, f.ledger);
+  await writeNativeStageLedger(f.data, f.ledger, TEST_FENCE_POLICY);
   const target = join(f.root, 'interrupted');
   await assert.rejects(createApplicationBackup(f.data, target, { onFileHashed({ path }) {
     if (path.startsWith(PRODUCTION_RECOVERY)) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
@@ -187,10 +188,10 @@ test('production history rejects a future plan version and independently checks 
   const f = await production(t);
   const old = f.ledger.planVersion;
   f.ledger.planVersion += 1;
-  await writeNativeStageLedger(f.data, f.ledger);
+  await writeNativeStageLedger(f.data, f.ledger, TEST_FENCE_POLICY);
   await assert.rejects(createApplicationBackup(f.data, join(f.root, 'future')), /PRODUCTION_RECOVERY_PLAN_CHANGED/);
   f.ledger.planVersion = old;
-  await writeNativeStageLedger(f.data, f.ledger);
+  await writeNativeStageLedger(f.data, f.ledger, TEST_FENCE_POLICY);
   const backup = join(f.root, 'snapshot');
   const { manifestPath } = await createApplicationBackup(f.data, backup);
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));

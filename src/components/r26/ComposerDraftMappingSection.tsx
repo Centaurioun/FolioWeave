@@ -6,7 +6,8 @@ import {
   type IdmlStyleRecord,
   type StructuredArticle,
 } from '../../../packages/contracts/src/index.ts';
-import { ComposerEmphasisPaletteSection } from '../ComposerEmphasisControls.tsx';
+import type { SharedEmphasisAction } from './draftStateHelpers.ts';
+import { ComposerEmphasisPaletteSection, ComposerStyleOptions } from '../ComposerEmphasisControls.tsx';
 import {
   type ArticleComposerMappingState,
   type ArticleEmphasisRequirements,
@@ -27,6 +28,7 @@ import {
 
 export interface ComposerDraftMappingSectionProps {
   hasIssueEmphasisRequirements: boolean;
+  emphasisAction: SharedEmphasisAction;
   issueEmphasisRequirements: IssueEmphasisRequirements;
   issueEmphasisPalette: IssueEmphasisPaletteState;
   paragraphStyles: IdmlStyleRecord[];
@@ -179,11 +181,7 @@ function StyleGroupMappingCard(props: StyleGroupMappingCardProps) {
           }
         >
           <option value="">Stil seçilmedi</option>
-          {paragraphStyles.map((style) => (
-            <option key={style.styleId} value={style.styleId}>
-              {style.name}
-            </option>
-          ))}
+          <ComposerStyleOptions styles={paragraphStyles} />
         </select>
       </div>
 
@@ -215,11 +213,7 @@ function StyleGroupMappingCard(props: StyleGroupMappingCardProps) {
               }
             >
               <option value="">Stil seçilmedi</option>
-              {characterStyles.map((style) => (
-                <option key={style.styleId} value={style.styleId}>
-                  {style.name}
-                </option>
-              ))}
+              <ComposerStyleOptions styles={characterStyles} />
             </select>
           </div>
         )}
@@ -296,6 +290,7 @@ export function ComposerDraftMappingSection(props: ComposerDraftMappingSectionPr
       {hasIssueEmphasisRequirements && (
         <ComposerEmphasisPaletteSection
           issueEmphasisRequirements={issueEmphasisRequirements}
+          emphasisAction={props.emphasisAction}
           issueEmphasisPalette={issueEmphasisPalette}
           characterStyles={characterStyles}
           stylesById={stylesById}

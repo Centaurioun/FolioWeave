@@ -2,6 +2,7 @@ export {
   APP_DISPOSITIONS,
   ApplicationManifestSchema,
   BackupManifestSchema,
+  LEGACY_APP_DISPOSITIONS_V1,
   LOCAL_DATA_LEASE_BOUNDARY,
   LocalDataLeaseConflictError,
   RestorePostPublishSyncError,

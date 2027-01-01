@@ -352,7 +352,7 @@ test('native-issue-delivery supports >100 images, >8 fitChanges, all non-font ex
     },
   } as unknown as NativePublishingEngineReceipt;
 
-  await recordNativeDelivery(root, key, fakeReceipt);
+  await recordNativeDelivery(root, key, fakeReceipt, { mode: 'explicit-unfenced', reason: 'unit-test' });
   const packed = await readNativeDelivery(root, key, runId, jobId, composed, 'package');
   assert.ok('verifiedEntries' in packed && packed.verifiedEntries === 118); // 115 links + indd + pdf + manifest
   assert.equal(packed.receipt.images.length, 115);

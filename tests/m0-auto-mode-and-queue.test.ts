@@ -173,17 +173,18 @@ test('startLocalDraftQueue applies legitimate pre-startup pending proposals and 
     };
   };
 
+  const unitFence = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
   // Enqueue one legitimate proposal BEFORE queue startup (created 10s ago)
   const preStartupKey = randomUUID();
   const preStartup = makeCreateProject('PreStartupAutoProject', Date.now() - 10_000, preStartupKey);
-  const preReceipt = await enqueueProposal(root, preStartup);
+  const preReceipt = await enqueueProposal(root, preStartup, unitFence);
   assert.equal(preReceipt.state, 'pending');
 
   // Enqueue one proposal and mark it declined so it must never be re-applied
   const declined = makeCreateProject('DeclinedAutoProject', Date.now() - 5_000);
-  const declinedEnqueued = await enqueueProposal(root, declined);
-  await claimProposal(root, declinedEnqueued.requestId, 'editor-1', 'decline');
-  await finishProposal(root, { requestId: declinedEnqueued.requestId, state: 'declined' });
+  const declinedEnqueued = await enqueueProposal(root, declined, unitFence);
+  await claimProposal(root, declinedEnqueued.requestId, 'editor-1', 'decline', unitFence);
+  await finishProposal(root, { requestId: declinedEnqueued.requestId, state: 'declined' }, unitFence);
 
   const ctx = createProposalRouteContext({
     repo: repository,
@@ -192,6 +193,7 @@ test('startLocalDraftQueue applies legitimate pre-startup pending proposals and 
     archive: async () => ({ artifactStorage: { status: 'stored' } }),
     composition,
     actor: () => 'local-automation',
+    fencePolicy: unitFence,
   });
 
   const stop = startLocalDraftQueue(ctx, { pollIntervalMs: 50 });
@@ -216,7 +218,7 @@ test('startLocalDraftQueue applies legitimate pre-startup pending proposals and 
 
   // Explicit prior-session cutoff marks pending proposals before cutoff as stale
   const cutoffTarget = makeCreateProject('PriorSessionRetired', Date.now() - 2_000);
-  const cutoffEnqueued = await enqueueProposal(root, cutoffTarget);
+  const cutoffEnqueued = await enqueueProposal(root, cutoffTarget, unitFence);
   const retiredDrain = await drainLocalDraftQueue(ctx, { retirePendingBeforeMs: Date.now() });
   assert.equal(retiredDrain.stale, 1);
   assert.equal((await proposalStatus(root, cutoffEnqueued.requestId)).state, 'stale');
@@ -230,6 +232,7 @@ test('startLocalDraftQueue applies legitimate pre-startup pending proposals and 
     archive: async () => ({ artifactStorage: { status: 'stored' } }),
     composition,
     requestId: preReceipt.requestId,
+    fencePolicy: unitFence,
   });
   assert.equal(repeat.state, 'applied');
 });
@@ -250,6 +253,7 @@ test('writer lock identity, draft writer announcement, and non-blocking lease ac
     lockDev: lockInfo.lockDev,
     lockIno: lockInfo.lockIno,
     port: 31234,
+    fencePolicy: { mode: 'explicit-unfenced', reason: 'unit-test' },
   });
 
   assert.equal(await localDraftWriterRunning(root), true);

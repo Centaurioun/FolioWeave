@@ -106,6 +106,7 @@ test('a known pre-dispatch refusal closes the running lifecycle without claiming
   const transitions: unknown[] = [];
   const store = {
     async reload() {},
+    async reloadAndReconcile() { return { clearedPoisoned: false, diagnostics: [] }; },
     async get() { return { state: 'running' }; },
     async transition(...args: unknown[]) { transitions.push(args); },
   };

@@ -148,6 +148,9 @@ export interface NativePdfProofReceipt {
 export interface InspectExportedPdfOptions {
   readonly searchDirs?: readonly string[];
   readonly allowDiagnosticFallback?: boolean;
+  readonly maxPageCount?: number;
+  readonly totalTimeoutMs?: number;
+  readonly pageConcurrency?: number;
 }
 
 export class PdfProofExportError extends Error {
