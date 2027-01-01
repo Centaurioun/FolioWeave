@@ -1,6 +1,16 @@
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
 import { join } from 'node:path';
+import {
+  createMacOSHostInventorySource,
+  inspectLocalInDesignHost,
+} from '../../../packages/native-bridge/src/pilot-preflight.ts';
 import { nativeProofDependencies } from '../../../packages/native-bridge/src/pdf-proof-service.ts';
+import { loadNativeApprovalKey } from '../native-approval-key.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
+import {
+  registerNativeStageExecutionTools,
+  registerNativeStageInspectionTools,
+} from './neon106/native-stage-tools.ts';
 import { FolioInput, printedFolios } from '../production/printed-folios.ts';
 import { overflowReview } from '../production/overflow-review.ts';
 import { TailPages, tailPages } from '../production/tail-pages.ts';
@@ -9,7 +19,6 @@ import { RunSelection } from '../production/run.ts';
 import { manuscriptWindow } from '../production/manuscripts.ts';
 import { contentLedger, ContentSelection } from '../production/content.ts';
 import { measuredPagePlan } from '../production/native-pages.ts';
-import { registerProductionGuide } from './production-guide.ts';
 import { registerProductionRuns } from './production-runs.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -60,9 +69,13 @@ const PAGE_PREVIEW_SCHEMA = ProofSelection.extend({
   page: z.number().int().positive().max(10000),
 });
 
-async function handleProductionDoctor(read: RepoReader, settings: Settings) {
+async function handleProductionDoctor(read: RepoReader, settings: Settings, env: NodeJS.ProcessEnv) {
   const repo = await read().catch(() => null);
-  const authorityStorage = inspectAuthorityStorage(join(settings.root,'execution-authority-v1'));
+  const authorityStorage = inspectAuthorityStorage(join(settings.root, 'execution-authority-v1'));
+  const automaticLocal = settings.proposals && await automaticDraftMode(settings.root, env);
+  const approvalKeyConfigured = Boolean(await loadNativeApprovalKey({ dataRoot: settings.root }));
+  const hostInventory = await inspectLocalInDesignHost(createMacOSHostInventorySource()).catch(() => null);
+  const authorizationVerified = authorityStorage === 'present' && approvalKeyConfigured;
   const next = !repo
     ? 'open-local-workspace'
     : !settings.inbox
@@ -76,15 +89,24 @@ async function handleProductionDoctor(read: RepoReader, settings: Settings) {
     macOS: process.platform === 'darwin',
     inbox: settings.inbox,
     proposals: settings.proposals,
-    nativeDispatch: 'paired-editor-only',
+    localMode: automaticLocal ? 'auto' : 'manual',
+    automaticLocal,
+    nativeDispatch: automaticLocal ? 'automatic-local-coordinated' : 'paired-editor-only',
     nativePrerequisites: {
       defaultAuthorityStorage: authorityStorage,
+      approvalKeyConfigured,
       storageCheck: 'metadata-only',
       proofTools: await nativeProofDependencies(),
-      authorizationVerified: false,
+      authorizationVerified,
     },
     proofAccess: 'temporary-editor-grant',
-    inDesignAvailability: 'not-probed',
+    inDesignAvailability:
+      process.platform !== 'darwin'
+        ? 'unsupported-os'
+        : hostInventory?.installation ?? 'not-probed',
+    selectedInDesignApp: hostInventory?.selectedAppName ?? null,
+    inDesignBundleVersion: hostInventory?.bundleVersion ?? null,
+    inDesignInstallations: hostInventory?.installations ?? [],
     next,
   });
 }
@@ -192,7 +214,8 @@ async function handleGetPagePreview(
 function registerDoctorAndBriefTools(
   server: McpServer,
   read: RepoReader,
-  settings: Settings
+  settings: Settings,
+  env: NodeJS.ProcessEnv,
 ): void {
   server.registerTool(
     'production_doctor',
@@ -202,7 +225,7 @@ function registerDoctorAndBriefTools(
       annotations: readHints,
       inputSchema: z.object({}).strict(),
     },
-    async () => handleProductionDoctor(read, settings)
+    async () => handleProductionDoctor(read, settings, env)
   );
 
   for (const name of ['prepare_issue', 'get_issue_progress', 'inspect_production_readiness']) {
@@ -210,13 +233,13 @@ function registerDoctorAndBriefTools(
       name,
       {
         description:
-          'Read a version-pinned production brief. Supply explicit references for ranking. Recompute after every approval. Decisions are paged. No mutation, native launch or publication. Imported labels are untrusted.',
+          'Read a version-pinned production brief. Supply explicit references for ranking. Recompute after every applied change. Decisions are paged. No mutation, native launch or publication. Imported labels are untrusted.',
         annotations: readHints,
         inputSchema: Preparation,
       },
       async (input) => {
         try {
-          return bounded(await productionBrief(await read(), input, settings));
+          return bounded(await productionBrief(await read(), input, settings, env));
         } catch (e) {
           return failure(e);
         }
@@ -331,7 +354,7 @@ function registerPendingDecisionsTool(
     'get_pending_decisions',
     {
       description:
-        'List pending local proposals affecting this project and issue. Only the paired editor can approve.',
+        'List pending local proposals affecting this project and issue. Inspect the request receipt. Only manual mode requires a paired editor.',
       annotations: readHints,
       inputSchema: IssueKey.extend(Window),
     },
@@ -631,12 +654,12 @@ export function registerProduction(
   server: McpServer,
   read: RepoReader,
   settings: Settings,
-  submit?: ProposalSubmitter
+  submit?: ProposalSubmitter,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
-  registerProductionGuide(server, settings);
   registerProductionDrafts(server, read, submit);
-  if (submit) registerProductionRuns(server, read, settings.root, submit);
-  registerDoctorAndBriefTools(server, read, settings);
+  if (submit) registerProductionRuns(server, read, settings.root, submit, env);
+  registerDoctorAndBriefTools(server, read, settings, env);
   registerManuscriptAndTailTools(server, read, settings);
   registerMediaAndLedgerTools(server, read, settings);
   registerPendingDecisionsTool(server, read, settings);
@@ -666,4 +689,6 @@ export function registerProduction(
   registerProofComparisonTools(server, read, settings, proof, submit);
   registerProofReviewAndSpreadTools(server, proof);
   registerProofStatusAndPageTools(server, proof);
+  registerNativeStageInspectionTools(server, read, settings, env);
+  if (submit) registerNativeStageExecutionTools(server, read, settings, env);
 }

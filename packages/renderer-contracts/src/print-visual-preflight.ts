@@ -289,13 +289,26 @@ function evaluateBleedPreflightCheck(input: ParsedPrintVisualPreflightInput): Pr
   );
 }
 
-function evaluateColorCmykIccPreflightCheck(input: ParsedPrintVisualPreflightInput): PreflightCheckResult {
-  const noColorMetadataObserved =
+function hasUnverifiedColorMetadata(input: ParsedPrintVisualPreflightInput): boolean {
+  return (
     !input.nativePdfBinaryAvailable &&
     input.colorSpace === undefined &&
     input.iccProfileVerified == null &&
-    !input.outputIntentProfile;
-  if (noColorMetadataObserved) {
+    !input.outputIntentProfile
+  );
+}
+
+function canSkipUnmeasuredColorCheck(input: ParsedPrintVisualPreflightInput): boolean {
+  return (
+    !input.assertedPrintReady &&
+    !input.nativePdfBinaryAvailable &&
+    input.colorSpace !== 'RGB' &&
+    input.iccProfileVerified !== false
+  );
+}
+
+function evaluateColorCmykIccPreflightCheck(input: ParsedPrintVisualPreflightInput): PreflightCheckResult {
+  if (hasUnverifiedColorMetadata(input)) {
     return buildUnmeasuredPreflightCheck(
       'color-cmyk-icc',
       input.assertedPrintReady,
@@ -303,7 +316,6 @@ function evaluateColorCmykIccPreflightCheck(input: ParsedPrintVisualPreflightInp
       'Native PDF binary unavailable; CMYK/ICC profile inspection was not performed.',
     );
   }
-
   const hasCmyk = input.colorSpace === 'CMYK';
   const hasVerifiedIcc = input.iccProfileVerified === true && Boolean(input.outputIntentProfile);
   if (hasCmyk && hasVerifiedIcc && input.nativePdfBinaryAvailable) {
@@ -312,28 +324,16 @@ function evaluateColorCmykIccPreflightCheck(input: ParsedPrintVisualPreflightInp
       status: 'PASS',
       blocking: false,
       reason: `Verified CMYK color space with ICC profile "${input.outputIntentProfile}".`,
-      measured: {
-        colorSpace: input.colorSpace,
-        outputIntentProfile: input.outputIntentProfile,
-        iccProfileVerified: true,
-      },
+      measured: { colorSpace: input.colorSpace, outputIntentProfile: input.outputIntentProfile, iccProfileVerified: true },
     };
   }
-  if (
-    !input.assertedPrintReady &&
-    !input.nativePdfBinaryAvailable &&
-    input.colorSpace !== 'RGB' &&
-    input.iccProfileVerified !== false
-  ) {
+  if (canSkipUnmeasuredColorCheck(input)) {
     return {
       checkId: 'color-cmyk-icc',
       status: 'NOT_TESTED',
       blocking: false,
       reason: 'Native PDF binary unavailable; CMYK/ICC profile cannot be verified.',
-      measured: {
-        colorSpace: input.colorSpace ?? 'unknown',
-        iccProfileVerified: input.iccProfileVerified ?? null,
-      },
+      measured: { colorSpace: input.colorSpace ?? 'unknown', iccProfileVerified: input.iccProfileVerified ?? null },
     };
   }
   return {
@@ -407,24 +407,26 @@ function evaluatePdfUaAltTextPreflightCheck(input: ParsedPrintVisualPreflightInp
   );
 }
 
+function collectFontFailureReasons(font: FontEmbeddingAuditInput): { failures: string[]; unmeasured: boolean } {
+  const failures: string[] = [];
+  if (font.embedded === false) failures.push(`${font.fontName}: not embedded`);
+  if (typeof font.fsType === 'number' && (font.fsType & OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT) !== 0) {
+    failures.push(`${font.fontName}: restricted fsType license bit (0x${font.fsType.toString(16)})`);
+  }
+  if (font.eulaVerified === false) failures.push(`${font.fontName}: EULA not verified for distribution/print`);
+  const unmeasured = font.embedded == null || font.fsType == null || font.eulaVerified == null;
+  return { failures, unmeasured };
+}
+
 function evaluateFontEmbeddingPreflightCheck(input: ParsedPrintVisualPreflightInput): PreflightCheckResult {
   const fonts = input.fonts ?? [];
   const fontFailures: string[] = [];
   let fontUnmeasured = false;
 
   for (const font of fonts) {
-    if (font.embedded === false) {
-      fontFailures.push(`${font.fontName}: not embedded`);
-    }
-    if (typeof font.fsType === 'number' && (font.fsType & OPENTYPE_FSTYPE_RESTRICTED_LICENSE_BIT) !== 0) {
-      fontFailures.push(`${font.fontName}: restricted fsType license bit (0x${font.fsType.toString(16)})`);
-    }
-    if (font.eulaVerified === false) {
-      fontFailures.push(`${font.fontName}: EULA not verified for distribution/print`);
-    }
-    if (font.embedded == null || font.fsType == null || font.eulaVerified == null) {
-      fontUnmeasured = true;
-    }
+    const res = collectFontFailureReasons(font);
+    fontFailures.push(...res.failures);
+    if (res.unmeasured) fontUnmeasured = true;
   }
 
   if (fontFailures.length > 0) {

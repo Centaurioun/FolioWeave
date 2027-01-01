@@ -393,6 +393,29 @@ export interface OfflineProofBundleTrustContext {
   ) => boolean;
 }
 
+function verifySingleManifestEntry(
+  entry: OfflineArtifactManifestEntry,
+  actual: Buffer | undefined,
+  blockers: string[],
+): string | undefined {
+  if (!actual) {
+    blockers.push(`Missing declared artifact: ${entry.path}`);
+    return undefined;
+  }
+  if (actual.byteLength !== entry.sizeBytes) {
+    blockers.push(
+      `Artifact size mismatch for ${entry.path}: expected ${entry.sizeBytes}, got ${actual.byteLength}.`,
+    );
+  }
+  const actualSha = sha256Hex(actual);
+  if (actualSha !== entry.sha256) {
+    blockers.push(
+      `Artifact SHA-256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}.`,
+    );
+  }
+  return actualSha;
+}
+
 function collectArtifactManifestBlockers(
   declaredArtifacts: readonly OfflineArtifactManifestEntry[],
   artifactMap: ReadonlyMap<string, Buffer>,
@@ -402,22 +425,9 @@ function collectArtifactManifestBlockers(
   const actualShaByPath = new Map<string, string>();
   for (const entry of declaredArtifacts) {
     declaredPaths.add(entry.path);
-    const actual = artifactMap.get(entry.path);
-    if (!actual) {
-      blockers.push(`Missing declared artifact: ${entry.path}`);
-      continue;
-    }
-    if (actual.byteLength !== entry.sizeBytes) {
-      blockers.push(
-        `Artifact size mismatch for ${entry.path}: expected ${entry.sizeBytes}, got ${actual.byteLength}.`,
-      );
-    }
-    const actualSha = sha256Hex(actual);
-    actualShaByPath.set(entry.path, actualSha);
-    if (actualSha !== entry.sha256) {
-      blockers.push(
-        `Artifact SHA-256 mismatch for ${entry.path}: expected ${entry.sha256}, got ${actualSha}.`,
-      );
+    const actualSha = verifySingleManifestEntry(entry, artifactMap.get(entry.path), blockers);
+    if (actualSha !== undefined) {
+      actualShaByPath.set(entry.path, actualSha);
     }
   }
 
