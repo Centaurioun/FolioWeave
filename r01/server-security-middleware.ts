@@ -247,6 +247,40 @@ function createSingleWriterWrapper(
   };
 }
 
+const READ_ONLY_MUTATING_METHODS = ['post', 'put', 'patch', 'delete'] as const;
+const WRITER_ROUTE_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
+
+const rejectReadOnlyRoute: express.RequestHandler = (_req, res) => {
+  res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+};
+
+function rejectMutatingRouteRegistrationMethod(
+  app: express.Express,
+  method: (typeof READ_ONLY_MUTATING_METHODS)[number],
+): void {
+  const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
+  (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
+    if (args.length < 2) return original(...args);
+    return original(args[0], rejectReadOnlyRoute);
+  };
+}
+
+function installReadOnlyMutatingRouteRejectors(app: express.Express): void {
+  for (const method of READ_ONLY_MUTATING_METHODS) {
+    rejectMutatingRouteRegistrationMethod(app, method);
+  }
+}
+
+function installWriterRouteRegistrationWrappers(
+  app: express.Express,
+  wrappedWriterHandlers: WeakSet<express.RequestHandler>,
+  wrapWriterRoute: (handler: express.RequestHandler) => express.RequestHandler,
+): void {
+  for (const method of WRITER_ROUTE_METHODS) {
+    wrapRouteRegistrationMethod(app, method, wrappedWriterHandlers, wrapWriterRoute);
+  }
+}
+
 export function installWriterRouteWrapper(
   app: express.Express,
   repository: ProjectRepository,
@@ -255,22 +289,9 @@ export function installWriterRouteWrapper(
   const wrappedWriterHandlers = new WeakSet<express.RequestHandler>();
   const wrapWriterRoute = createSingleWriterWrapper(repository, readOnly, wrappedWriterHandlers);
   if (readOnly) {
-    const mutatingMethods = ['post', 'put', 'patch', 'delete'] as const;
-    const rejectReadOnlyRoute: express.RequestHandler = (_req, res) => {
-      res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
-    };
-    for (const method of mutatingMethods) {
-      const original = app[method].bind(app) as (...args: unknown[]) => express.Express;
-      (app as unknown as Record<string, unknown>)[method] = (...args: unknown[]) => {
-        if (args.length < 2) return original(...args);
-        return original(args[0], rejectReadOnlyRoute);
-      };
-    }
+    installReadOnlyMutatingRouteRejectors(app);
   } else {
-    const routeMethods = ['get', 'post', 'put', 'patch', 'delete', 'options', 'all'] as const;
-    for (const method of routeMethods) {
-      wrapRouteRegistrationMethod(app, method, wrappedWriterHandlers, wrapWriterRoute);
-    }
+    installWriterRouteRegistrationWrappers(app, wrappedWriterHandlers, wrapWriterRoute);
   }
   return wrapWriterRoute;
 }
