@@ -2732,3 +2732,25 @@ test('sequential multi-story overflow composition and derivative re-composition 
   );
 });
 
+test('continuation Self IDs remain distinct across frame, page and spread types after IDML composition', async () => {
+  const zip = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('minimal-valid'));
+  const path = 'Spreads/Spread_u101.xml';
+  const xml = await zip.file(path)!.async('string');
+  const renamed = xml
+    .replace('Self="p12"', 'Self="cont-u201-frame-1"')
+    .replace('Self="p13"', 'Self="cont-u201-spread-1"')
+    .replace('Self="tf_headline_12"', 'Self="cont-u201-page-1"');
+  zip.file(path, renamed, { date: FIXED_ZIP_DATE, createFolders: false });
+  const { composed } = await composeOverflowStoryIntoArchive({
+    archiveBuf: await zip.generateAsync({ type: 'nodebuffer' }),
+    storyId: 'u201', blocks: makeTurkishFeatureBlocks(), planRevision: 1, maxContinuationPages: 6,
+  });
+  const report = await inspectIdmlBuffer(composed.buffer, {
+    fileId: 'distinct-ids', fileName: 'distinct-ids.idml',
+  });
+  const ids = [
+    ...report.textFrames.map((frame) => frame.frameId),
+    ...report.spreads.flatMap((spread) => [spread.spreadId, ...spread.pages.map((page) => page.pageId)]),
+  ];
+  assert.equal(new Set(ids).size, ids.length);
+});

@@ -214,15 +214,11 @@ export interface LayoutWorkspaceState {
   readonly obstaclesByPage: Map<number, BoundsPt[]>;
   readonly occupiedPageIndices: Set<number>;
   readonly sanitizedStoryPrefix: string;
-  readonly usedFrameIds: Set<string>;
-  readonly usedPageIds: Set<string>;
-  readonly usedSpreadIds: Set<string>;
+  readonly usedSelfIds: Set<string>;
   frameCursor: number;
   nextPageIndex: number;
   totalPagesAvailable: number;
-  generatedFrameCounter: number;
-  generatedPageCounter: number;
-  generatedSpreadCounter: number;
+  readonly idCounters: Record<'frame' | 'page' | 'spread', number>;
 }
 
 function recordObstacleOnPage(
@@ -335,6 +331,20 @@ function buildInitialObstacleRegistry(params: {
   return { obstaclesByPage, occupiedPageIndices };
 }
 
+function collectUsedSelfIds(input: SolveOverflowLayoutInput): Set<string> {
+  // A generated Self must not reuse a source ID of another element type.
+  const usedSelfIds = new Set<string>(input.reservedFrameIds ?? []);
+  for (const id of input.reservedPageIds ?? []) usedSelfIds.add(id);
+  for (const id of input.reservedSpreadIds ?? []) usedSelfIds.add(id);
+  for (const geometry of input.initialFrames) {
+    usedSelfIds.add(geometry.frameId);
+    usedSelfIds.add(geometry.pageId);
+    usedSelfIds.add(geometry.spreadId);
+  }
+  for (const occ of input.occupiedFrames ?? []) usedSelfIds.add(occ.frameId);
+  return usedSelfIds;
+}
+
 /**
  * Initialize solver workspace: validated initial frames, template probe
  * capacity, locked frame/page sets, per-page bounds, obstacle registry, and
@@ -397,18 +407,6 @@ export function createLayoutWorkspace(
     initialMaxPageIndex + 1
   );
 
-  const usedFrameIds = new Set<string>(input.reservedFrameIds ?? []);
-  const usedPageIds = new Set<string>(input.reservedPageIds ?? []);
-  const usedSpreadIds = new Set<string>(input.reservedSpreadIds ?? []);
-  for (const f of frames) {
-    usedFrameIds.add(f.geometry.frameId);
-    usedPageIds.add(f.geometry.pageId);
-    usedSpreadIds.add(f.geometry.spreadId);
-  }
-  for (const occ of input.occupiedFrames ?? []) {
-    usedFrameIds.add(occ.frameId);
-  }
-
   return {
     input,
     snapshot,
@@ -429,49 +427,26 @@ export function createLayoutWorkspace(
     obstaclesByPage,
     occupiedPageIndices,
     sanitizedStoryPrefix: sanitizeStoryIdForIdmlSelf(input.storyId),
-    usedFrameIds,
-    usedPageIds,
-    usedSpreadIds,
+    usedSelfIds: collectUsedSelfIds(input),
     frameCursor: 0,
     nextPageIndex: Math.max(initialMaxPageIndex + 1, input.existingTotalPageCount ?? 0),
     totalPagesAvailable: baseTotalPages,
-    generatedFrameCounter: 0,
-    generatedPageCounter: 0,
-    generatedSpreadCounter: 0,
+    idCounters: { frame: 0, page: 0, spread: 0 },
   };
 }
 
-function allocateContinuationFrameId(workspace: LayoutWorkspaceState): string {
-  while (true) {
-    workspace.generatedFrameCounter += 1;
-    const candidate = `cont-${workspace.sanitizedStoryPrefix}-frame-${workspace.generatedFrameCounter}`;
-    if (!workspace.usedFrameIds.has(candidate)) {
-      workspace.usedFrameIds.add(candidate);
-      return candidate;
-    }
-  }
-}
-
-function allocateContinuationPageId(workspace: LayoutWorkspaceState): string {
-  while (true) {
-    workspace.generatedPageCounter += 1;
-    const candidate = `cont-${workspace.sanitizedStoryPrefix}-page-${workspace.generatedPageCounter}`;
-    if (!workspace.usedPageIds.has(candidate)) {
-      workspace.usedPageIds.add(candidate);
-      return candidate;
-    }
-  }
-}
-
-function allocateContinuationSpreadId(workspace: LayoutWorkspaceState): string {
-  while (true) {
-    workspace.generatedSpreadCounter += 1;
-    const candidate = `cont-${workspace.sanitizedStoryPrefix}-spread-${workspace.generatedSpreadCounter}`;
-    if (!workspace.usedSpreadIds.has(candidate)) {
-      workspace.usedSpreadIds.add(candidate);
-      return candidate;
-    }
-  }
+function allocateContinuationId(
+  workspace: LayoutWorkspaceState,
+  kind: keyof LayoutWorkspaceState['idCounters']
+): string {
+  const { sanitizedStoryPrefix, idCounters, usedSelfIds } = workspace;
+  let candidate: string;
+  do {
+    idCounters[kind] += 1;
+    candidate = `cont-${sanitizedStoryPrefix}-${kind}-${idCounters[kind]}`;
+  } while (usedSelfIds.has(candidate));
+  usedSelfIds.add(candidate);
+  return candidate;
 }
 
 export function finalizeFrameAssignments(workspace: LayoutWorkspaceState): FrameFlowAssignment[] {
@@ -596,7 +571,7 @@ export function tryExpandFrameOnPage(
     return { expanded: false, exhaustedOnPage: true };
   }
 
-  const frameId = allocateContinuationFrameId(workspace);
+  const frameId = allocateContinuationId(workspace, 'frame');
   const registered = registerGeneratedFrame(workspace, {
     frameId,
     pageIndex,
@@ -655,9 +630,9 @@ export function tryExpandPage(workspace: LayoutWorkspaceState): boolean {
 
   const pageIndex = candidatePageIndex;
   workspace.totalPagesAvailable += 1;
-  const pageId = allocateContinuationPageId(workspace);
-  const spreadId = allocateContinuationSpreadId(workspace);
-  const frameId = allocateContinuationFrameId(workspace);
+  const pageId = allocateContinuationId(workspace, 'page');
+  const spreadId = allocateContinuationId(workspace, 'spread');
+  const frameId = allocateContinuationId(workspace, 'frame');
 
   return registerGeneratedFrame(workspace, {
     frameId,

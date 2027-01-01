@@ -260,11 +260,11 @@ export function validateExistingLinks(
     );
   }
 
-  const orderedFrameIds: string[] = [];
+  let orderedFrameIds: string[] = [];
   for (const head of heads) {
     const chain = validateHeadTraversal(head, heads.length, linkById, diagnostics);
     if (heads.length === 1) {
-      orderedFrameIds.push(...chain);
+      orderedFrameIds = chain;
     }
   }
 
