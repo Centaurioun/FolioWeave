@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -301,8 +301,9 @@ test('copyOrphanBlobToStaging unlinks partial destination file on EXDEV integrit
       maxBytes: 1024,
       fault: async (event) => {
         if (event.point === 'after-copy-before-verify') {
-          await rm(sourcePath);
-          await writeFile(sourcePath, bytes, { mode: 0o600 });
+          const replacementPath = path.join(root, `${artifactId}.replacement`);
+          await writeFile(replacementPath, bytes, { mode: 0o600 });
+          await rename(replacementPath, sourcePath);
         }
       },
     }),
