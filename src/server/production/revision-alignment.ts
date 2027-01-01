@@ -789,7 +789,9 @@ export function computeThreeWayEditorialMerge(input: ThreeWayMergeInput): ThreeW
 
   const counts = summarizeThreeWayCounts(blocks);
   const heldConflicts = blocks.filter((b) => b.classification === 'dual-edited-conflict' && b.requiresHumanResolution);
-  const structuralChanges = blocks.filter((b) => b.classification === 'inserted' || b.classification === 'deleted');
+  // A Word deletion can also be a dual edit when the layout was retouched.
+  // Resolving its text conflict does not authorize a structural operation.
+  const structuralChanges = blocks.filter((b) => b.originalIndex === null || b.revisedIndex === null);
   const hasConflictBlock = conflictPolicy === 'hold-all-on-conflict' && heldConflicts.length > 0;
   const hasStructuralBlock = structuralPolicy === 'hold-all-on-structural' && structuralChanges.length > 0;
   const hasComplexWordEdit = blocks.some((b) => b.classification === 'word-only-edit' && b.requiresHumanResolution);
