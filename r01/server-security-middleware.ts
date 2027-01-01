@@ -189,6 +189,7 @@ function authorizeApiTokenOrHealth(
     res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
     return false;
   }
+  res.locals.validLocalApiToken = validHeaderToken;
   if (validHeaderToken && !attachAutoPairedSession(req, res, deps.bootSecret, deps.localPairing)) {
     res.status(503).json({ error: 'LOCAL_SESSION_UNAVAILABLE' });
     return false;
