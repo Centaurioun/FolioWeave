@@ -2,27 +2,32 @@ import {buildDocxContentLedger} from '../../../packages/docx-core/src/index.ts';
 import type { ComposeMultiArticleBlockInput, NativeWordEmphasis } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import { IssueError } from './issue.ts';
-import { inspectNativeWordProjection } from './native-word-structures.ts';
+import { allWordTables, inspectNativeWordProjection } from './native-word-structures.ts';
 
 type Location =
   | { container: 'body' }
-  | { container: 'footnote' | 'text-box'; ordinal: number }
-  | { container: 'table-cell'; row: number; column: number };
+  | { container: 'footnote' | 'endnote' | 'text-box'; ordinal: number }
+  | { container: 'table-cell'; tablePath?: number[]; row: number; column: number };
 
 function emphasisRows(block: ComposeMultiArticleBlockInput, index: number) {
   const rows: Array<NativeWordEmphasis & Location & { kind: 'emphasis'; blockPosition: number }> = [];
   function add(location: Location, spans: readonly NativeWordEmphasis[] = []) {
-    for (const { startUtf16, endUtf16, bold, italic, underline, position } of spans) {
+    for (const { startUtf16, endUtf16, bold, italic, underline, position, hyperlink, style } of spans) {
       rows.push({ kind: 'emphasis', blockPosition: index + 1, ...location, startUtf16, endUtf16,
-        bold, italic, underline, position });
+        bold, italic, underline, position, ...(hyperlink && {webLink:true}), ...(style && {namedStyle:true}) });
     }
   }
   add({ container: 'body' }, block.emphasis);
-  block.footnotes?.forEach((note, i) => add({ container: 'footnote', ordinal: i + 1 }, note.emphasis));
+  block.footnotes?.forEach((note, i) => add({ container: note.kind ?? 'footnote', ordinal: i + 1 }, note.emphasis));
   block.textBoxes?.forEach((box, i) => add({ container: 'text-box', ordinal: i + 1 }, box.emphasis));
-  for (const cell of block.cellEmphasis ?? []) {
-    add({ container: 'table-cell', row: cell.row + 1, column: cell.column + 1 }, cell.emphasis);
+  function visitTable(table: ComposeMultiArticleBlockInput, path: number[]) {
+    for (const cell of table.cellEmphasis ?? []) {
+      add({ container: 'table-cell', ...(path.length && { tablePath: path }),
+        row: cell.row + 1, column: cell.column + 1 }, cell.emphasis);
+    }
+    table.nested?.forEach((child, i) => visitTable(child.table, [...path, i + 1]));
   }
+  visitTable(block, []);
   return rows;
 }
 
@@ -54,8 +59,13 @@ export async function reviewNativeTransfer(bytes: Buffer, artifact: CompiledArti
     const reason = error.message.startsWith('NATIVE_WORD_TEXT_BOX_')
       ? 'NATIVE_WORD_TEXT_BOX_REQUIRES_REVIEW' : 'NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW';
     const ledger=await buildDocxContentLedger(bytes);
-    const cells=ledger.blocks.flatMap(block=>block.table?.rows.flatMap(row=>row.cells)??[]);
+    const cells=allWordTables(ledger).flatMap(table => table.rows.flatMap(row => row.cells));
     const review={
+      noteMedia:ledger.notes.reduce((n,note)=>n+note.media.length,0),
+      noteFields:ledger.notes.reduce((n,note)=>n+(note.fieldReferences?.length ?? 0),0),
+      objectsForInspection:artifact.coverage.findings
+        .filter(row=>['equation','equation_paragraph','embedded_object','field','field_boundary','drawing'].includes(row.kind))
+        .map(({part,kind,count})=>({part,kind,count})).slice(0,24),
       representationSha256:ledger.fingerprints.representationSha256,
       endnotes:ledger.notes.filter(note=>note.kind==='endnote').length,
       nestedTables:cells.reduce((total,cell)=>total+cell.nestedTables.length,0),

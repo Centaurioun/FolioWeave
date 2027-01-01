@@ -81,6 +81,11 @@ export const BackupManifestSchema = z.object({
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
 }).strict();
 
+export const AuthorizationBoundarySchema = z.object({
+  priorApprovalKeySha256: z.string().regex(HASH).optional(),
+  priorAuthorityGeneration: z.string().uuid().optional(),
+}).strict();
+
 export const ApplicationManifestSchema = z.object({
   schemaVersion: z.literal(1),
   format: z.literal(APPLICATION_FORMAT),
@@ -92,9 +97,11 @@ export const ApplicationManifestSchema = z.object({
   stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict())
     .min(APP_DISPOSITIONS.length).max(APP_DISPOSITIONS.length + 1),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
+  authorizationBoundary: AuthorizationBoundarySchema.optional(),
 }).strict().refine(manifest => manifest.stores.length === applicationDispositions(manifest.productionRecovery).length);
 
 export type BackupManifest = z.infer<typeof BackupManifestSchema>;
+export type AuthorizationBoundary = z.infer<typeof AuthorizationBoundarySchema>;
 export type ApplicationManifest = z.infer<typeof ApplicationManifestSchema>;
 
 export type RestoreFaultPoint =
@@ -192,10 +199,19 @@ export class RestorePostPublishSyncError extends Error {
   readonly target: string;
   readonly parent: string;
 
-  constructor(target: string, parent: string, cause: unknown) {
+  constructor(
+    target: string,
+    parent: string,
+    cause: unknown,
+    stage: 'parent-sync' | 'post-rename-verification' = 'parent-sync',
+  ) {
     const detail = cause instanceof Error ? cause.message : String(cause);
+    const reason =
+      stage === 'post-rename-verification'
+        ? `post-rename verification failed (${detail})`
+        : `syncing parent directory ${parent} failed (${detail})`;
     super(
-      `Restore published at ${target}, but syncing parent directory ${parent} failed (${detail}); ` +
+      `Restore published at ${target}, but ${reason}; ` +
       'the restored destination is already in place and was not rolled back',
       { cause },
     );

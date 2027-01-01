@@ -1,5 +1,6 @@
 import {
   type ArchetypeSlot,
+  classifyEditorialSlotRole,
   type DesignEra,
   DesignEraSchema,
   type DesignProfile,
@@ -13,24 +14,6 @@ import {
 } from '../../contracts/src/index.ts';
 import { ArchetypeLibraryStore } from './archetypes/library.ts';
 import { type ExtractedPublicationFeatures } from './extractor/types.ts';
-
-const PARAGRAPH_STYLE_SLOT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/headline|title|başlık|baslik/, 'headline'],
-  [/subtitle|dek|spot|altbaşlık|altbaslik/, 'subtitle'],
-  [/byline|author|yazar|imza/, 'byline'],
-  [/quote|alıntı|alinti/, 'pullQuote'],
-  [/caption|altyazı|altyazi|resimalt/, 'caption'],
-  [/heading|arabaşlık|arabaslik/, 'heading'],
-  [/body|text|metin|gövde|govde/, 'body'],
-];
-
-function inferSlotFromStyle(styleName: string): string | null {
-  const normalized = styleName.toLocaleLowerCase('tr-TR').replace(/[\s_-]+/g, '');
-  for (const [pattern, slot] of PARAGRAPH_STYLE_SLOT_PATTERNS) {
-    if (pattern.test(normalized)) return slot;
-  }
-  return null;
-}
 
 export function uniqueSortedStrings(values: Iterable<string>): string[] {
   return [...new Set(Array.from(values).map((v) => v.trim()).filter(Boolean))].sort((a, b) =>
@@ -121,7 +104,7 @@ function deriveExpectedSlotsForRichArchetype(arch: ProvenanceRichLayoutArchetype
     slotSet.add(DESIGN_DNA_SLOT_TO_EXPECTED_SLOT[slot.role]);
   }
   for (const styleName of arch.typography.appliedParagraphStyles) {
-    const inferredSlot = inferSlotFromStyle(styleName);
+    const inferredSlot = classifyEditorialSlotRole(styleName);
     if (inferredSlot) slotSet.add(inferredSlot);
   }
   const hasTextSlot = Array.from(slotSet).some((slot) => slot !== 'image');
@@ -276,13 +259,11 @@ function deriveBaselineTokensFromEra(
       columnGrid: existingProfile.globalTokens.columnGrid,
     };
   }
-  const refreshFonts = targetEraId !== activeEraId || existingProfile.globalTokens.fontFamilies.length === 0;
-  const fontFamilies = refreshFonts
-    ? uniqueSortedStrings([
-        targetEra.baselineTypography.primaryBodyFontFamily,
-        targetEra.baselineTypography.primaryHeadlineFontFamily,
-      ])
-    : existingProfile.globalTokens.fontFamilies;
+  const eraFonts = uniqueSortedStrings([
+    targetEra.baselineTypography.primaryBodyFontFamily,
+    targetEra.baselineTypography.primaryHeadlineFontFamily,
+  ]);
+  const fontFamilies = eraFonts.length > 0 ? eraFonts : existingProfile.globalTokens.fontFamilies;
   return {
     issueLineageCount: targetEra.issueCount,
     pageDimensionsMm: {

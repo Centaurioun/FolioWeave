@@ -91,6 +91,7 @@ export interface NativePdfProofRequest {
   readonly timeoutMs?: number;
   readonly minPageCount?: number;
   readonly expectedTextParagraphs?: readonly string[];
+  readonly expectedEndnoteParagraphs?: readonly string[];
   readonly expectedFootnoteParagraphs?: readonly string[];
   readonly reopenedContents?: import('./pdf-contents.ts').ReopenedContents;
   readonly expectedTextBoxParagraphGroups?: readonly (readonly string[])[];
@@ -147,6 +148,9 @@ export interface NativePdfProofReceipt {
 export interface InspectExportedPdfOptions {
   readonly searchDirs?: readonly string[];
   readonly allowDiagnosticFallback?: boolean;
+  readonly maxPageCount?: number;
+  readonly totalTimeoutMs?: number;
+  readonly pageConcurrency?: number;
 }
 
 export class PdfProofExportError extends Error {

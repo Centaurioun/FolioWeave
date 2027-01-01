@@ -14,6 +14,7 @@ import { buildIssueDraft } from '../agent-proposal-actions.ts';
 import { loadLayout, sourceForPlan } from '../agent-layout.ts';
 import { TemplateComparison } from '../issue-template-ranking.ts';
 import type { ProjectRepository } from '../repository.ts';
+import type { WriterFencePolicy } from '../writer-authority.ts';
 import { IssueError, IssueKey } from './issue.ts';
 import { ImageBatch, AutomaticStyles } from './drafts.ts';
 import { plannedImageSource } from '../issue-image-plan.ts';
@@ -182,7 +183,12 @@ function verifyPlannedRecipeImages(ctx: {
 }
 
 // The immutable recipe is a cursor, never an approval. Live plan versions and proposal receipts determine progress.
-export async function saveRecipe(root: string, repo: ProjectRepository, recipe: RecipeData) {
+export async function saveRecipe(
+  root: string,
+  repo: ProjectRepository,
+  recipe: RecipeData,
+  fencePolicy: WriterFencePolicy,
+) {
   const projectId = assertSaveRecipePreconditions({ repo, recipe });
   if (recipe.policy?.fixedPageAssets?.length) resolveFixedPageAssets(repo, projectId, recipe.policy);
   const runRef = fingerprint(recipe);
@@ -194,7 +200,7 @@ export async function saveRecipe(root: string, repo: ProjectRepository, recipe: 
   validateRecipeSource({ repo, projectId, recipe });
   verifyPlannedRecipeImages({ repo, projectId, images: recipe.images });
   const bytes = Buffer.from(JSON.stringify({ format: 1, recipe, created: Date.now() }));
-  await writeRecipeAtomically(folder, name, bytes);
+  await writeRecipeAtomically(folder, name, bytes, fencePolicy);
   await savedRecipe(root, { projectId, runRef });
   return { projectId, runRef, existing: false };
 }

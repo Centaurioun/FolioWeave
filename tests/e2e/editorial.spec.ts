@@ -68,7 +68,7 @@ async function getLocalApiHeaders(page: Page): Promise<Record<string, string>> {
   return { 'X-FolioWeave-Local-Token': token };
 }
 
-async function createComposerContext(page: Page, contextId: string) {
+async function createComposerContext(page: Page, contextId: string, primaryIdml?: Buffer) {
   const headers = await getLocalApiHeaders(page);
   const createResponse = await page.request.post('/api/projects', {
     headers,
@@ -83,7 +83,7 @@ async function createComposerContext(page: Page, contextId: string) {
     });
     expect(response.status(), await response.text()).toBe(201);
   };
-  await upload('context-primary.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
+  await upload('context-primary.idml', primaryIdml ?? await buildSyntheticIdmlBuffer('three-active-stories'));
   await upload('context-alternate.idml', await buildSyntheticIdmlBuffer('three-active-stories'));
   await upload('context-article-a.docx', await buildSyntheticDocxBuffer('simple-article'));
   await upload('context-article-b.docx', await buildSyntheticDocxBuffer('simple-article'));
@@ -276,7 +276,9 @@ test('clears saved optional numeric section constraints without losing other sec
   expect((await clearSave).status()).toBe(200);
   const removedResponse = await page.request.get(`/api/issue-plans/${plan.planId}`, { headers: apiHeaders });
   const removedPlan = (await removedResponse.json()).plan;
-  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, { headers: apiHeaders });
+  const exportResponse = await page.request.get(`/api/issue-plans/${plan.planId}/export`, {
+    headers: { ...apiHeaders, 'Sec-Fetch-Site': 'same-origin' },
+  });
   const exportedPlan = (await exportResponse.json()).issuePlan;
   expect(removedPlan.version).toBe(persistedVersion + 1);
   expect(removedPlan.sectionConstraints[0]).toEqual({ sectionId, sectionLabel: 'Yeni bölüm', orderIndex: 0, locked: false, startPageParity: 'any' });
@@ -607,8 +609,9 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
   test.setTimeout(60_000);
   const checkA11y = async (contextLabel: string) => {
+    await expect(page.locator('#main-content')).toBeVisible();
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(150);
+    await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
     const results = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
       .analyze();
@@ -634,6 +637,7 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
   await page.getByRole('button', { name: 'Kapat' }).click();
+  await expect(page.getByRole('button', { name: 'Kapat' })).toBeHidden();
 
   for (const section of allSections) {
     await openSection(page, section.pattern);
@@ -648,8 +652,13 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await openSyntheticProject(page);
   for (const section of allSections) {
     await openSection(page, section.pattern);
+    if (section.label === '05 Sayı Planlayıcı') {
+      await expect(page.getByRole('group', { name: 'Sayı Planlayıcı', exact: true }).getByText('05. Sayı Planlayıcı', { exact: true })).toBeVisible();
+    }
     if (section.label === '06 Mizanpaj Çalışma Alanı') {
       await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+      await expect(page.locator('[aria-label="Kaynak PDF provası"]')).toBeVisible();
+      await expect(page.locator('[aria-label="Yaklaşık yapısal IDML önizlemesi"]')).toBeVisible();
     }
     await checkA11y(`populated project :: ${section.label}`);
   }
@@ -1730,6 +1739,74 @@ test('composes a populated multi-article 120+ block issue with article Story see
     .include('[aria-label="Düzenlenebilir sayı oluşturucu"]')
     .analyze();
   expect(axeAudit.violations).toEqual([]);
+});
+
+test('mounted Composer applies shared suggestions only on click and requires renewed confirmation', async ({ page }) => {
+  const idml = await JSZip.loadAsync(await buildSyntheticIdmlBuffer('three-active-stories'));
+  const styles = await idml.file('Resources/Styles.xml')!.async('string');
+  idml.file('Resources/Styles.xml', styles.replace('</RootCharacterStyleGroup>', `
+    <CharacterStyle Self="CharacterStyle/Bold" Name="Başvuru"/>
+    <CharacterStyle Self="CharacterStyle/Italic" Name="İtalik"/>
+  </RootCharacterStyleGroup>`));
+  const context = await createComposerContext(page, 'suggestions', await idml.generateAsync({ type: 'nodebuffer' }));
+  await page.addInitScript((input) => { window.__fwComposerHarnessInput = input; }, { contexts: [context] });
+  await page.goto('/tests/e2e/composer-context-harness.html');
+  const composer = page.getByRole('region', { name: 'Tek kaynak IDML içinde çoklu makale eşlemesi' });
+  const apply = composer.getByRole('button', { name: 'Önerileri ortak palete uygula' });
+  const bold = composer.locator('#issue-emphasis-direct-bold');
+  const italic = composer.locator('#issue-emphasis-direct-italic');
+  const current = composer.locator('#composer-current-article');
+  const [first, second] = context.articles;
+  await expect(apply).toBeEnabled();
+  await expect(bold).toHaveValue('');
+  await expect(italic).toHaveValue('');
+
+  await italic.selectOption('CharacterStyle/Vurgu_Italik');
+  await bold.selectOption('CharacterStyle/Konusmaci_Kalin');
+  await expect(apply).toBeDisabled();
+  await current.selectOption(first.articleId);
+  await composer.getByLabel('Bu makale için geçersiz kıl').first().check();
+  const override = composer.locator(`#override-direct-${first.articleId}-bold`);
+  await override.selectOption('CharacterStyle/Vurgu_Italik');
+  for (const article of [first, second]) {
+    await current.selectOption(article.articleId);
+    for (const select of await composer.locator(`select[id^="style-${article.articleId}-"]`).all()) {
+      await select.selectOption('ParagraphStyle/Govde_Metin');
+    }
+  }
+  const confirm = composer.getByRole('checkbox', { name: /Yukarıdaki tüm kaynakları/ });
+  const compose = composer.getByRole('button', { name: 'Tek sayı çıktısı oluştur' });
+  await confirm.check();
+  await expect(compose).toBeEnabled();
+  const digest = composer.getByText('Onaylanan teklif SHA-256:').locator('code');
+  const original = await digest.innerText();
+
+  // Clearing a required mapping revokes the signed proposal. A suggestion cannot restore that consent.
+  await bold.selectOption('');
+  await expect(page.getByTestId('harness-confirmed')).toHaveText('false');
+  await expect(compose).toBeDisabled();
+  await expect(digest).toHaveCount(0);
+  await expect(composer.getByText('Kalın (bold) → CharacterStyle/Bold (tam stil kimliği son eki)')).toBeVisible();
+  await expect(bold).toHaveValue('');
+  await apply.click();
+  await expect(bold).toHaveValue('CharacterStyle/Bold');
+  await expect(italic).toHaveValue('CharacterStyle/Vurgu_Italik');
+  await expect(composer.getByText(/Ortak palete 1 eşleme eklendi/)).toBeVisible();
+  await expect(apply).toBeDisabled();
+  await expect(confirm).not.toBeChecked();
+  await expect(compose).toBeDisabled();
+  await current.selectOption(first.articleId);
+  await expect(override).toHaveValue('CharacterStyle/Vurgu_Italik');
+  await confirm.check();
+  await expect(compose).toBeEnabled();
+  await expect(digest).toHaveText(/^[a-f0-9]{64}$/);
+  await expect(digest).not.toHaveText(original);
+  await page.evaluate(() => window.__fwComposerHarness!.transition('suggestions', 'B'));
+  await expect(bold).toHaveValue('');
+  await expect(italic).toHaveValue('');
+  await expect(override).toHaveCount(0);
+  await expect(compose).toBeDisabled();
+  expect(await page.evaluate(() => window.__fwComposerHarness!.getEvents().some((event) => event.kind === 'compose'))).toBe(false);
 });
 
 test('mounted Composer isolates mapping state across plan, project, source, and delayed-signing transitions', async ({ page }) => {

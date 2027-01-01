@@ -34,6 +34,13 @@ export interface WriterFenceToken {
   toJSON(): never;
 }
 
+/** Explicit writer-authority policy required at auxiliary disk-writer boundaries. */
+export type WriterFencePolicy =
+  | { readonly mode: 'fenced'; readonly token: WriterFenceToken }
+  | { readonly mode: 'explicit-unfenced'; readonly reason: 'read-only-server' | 'external-mcp-caller' | 'unit-test' };
+
+const EXPLICIT_UNFENCED_REASONS = new Set<string>(['read-only-server', 'external-mcp-caller', 'unit-test']);
+
 interface FenceTokenBinding {
   readonly record: LeaseRecord;
   readonly leaseEpoch: number;
@@ -264,12 +271,32 @@ export async function tryAcquireProjectWriterLease(
   }
 }
 
+/** Verify a required WriterFenceToken against its lease epoch, drain state, and lock inode. */
+export function requireWriterFenceToken(token: WriterFenceToken): void {
+  const binding = token ? fenceTokens.get(token) : undefined;
+  if (!binding) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  assertRecordWritable(binding.record, binding.leaseEpoch);
+}
+
+/** Verify a mandatory WriterFencePolicy at auxiliary disk-writer boundaries. */
+export function assertWriterFencePolicy(policy: WriterFencePolicy): void {
+  if (!policy || typeof policy !== 'object') {
+    throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  }
+  if (policy.mode === 'fenced') {
+    requireWriterFenceToken(policy.token);
+    return;
+  }
+  if (policy.mode === 'explicit-unfenced' && EXPLICIT_UNFENCED_REASONS.has(policy.reason)) {
+    return;
+  }
+  throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+}
+
 /** Verify an optional WriterFenceToken against its lease epoch, drain state, and lock inode. */
 export function assertWriterFenceToken(token?: WriterFenceToken): void {
   if (token === undefined) return;
-  const binding = fenceTokens.get(token);
-  if (!binding) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
-  assertRecordWritable(binding.record, binding.leaseEpoch);
+  requireWriterFenceToken(token);
 }
 
 function getOrCreateFenceToken(record: LeaseRecord): WriterFenceToken {

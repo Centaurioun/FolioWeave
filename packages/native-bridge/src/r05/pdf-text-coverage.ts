@@ -227,6 +227,12 @@ function lowerBound(sortedOffsets: readonly number[], target: number): number {
   return lo;
 }
 
+function hasTokenBoundaries(text: string, start: number, end: number): boolean {
+  const validLeft = start === 0 || text.charCodeAt(start - 1) === 0x20;
+  const validRight = end === text.length || text.charCodeAt(end) === 0x20;
+  return validLeft && validRight;
+}
+
 function matchesAtOffset(
   combinedText: string,
   needle: string,
@@ -237,6 +243,7 @@ function matchesAtOffset(
   lastCode: number,
 ): boolean {
   return (
+    hasTokenBoundaries(combinedText, pos, pos + needle.length) &&
     combinedText.charCodeAt(pos + lastOffset) === lastCode &&
     combinedText.charCodeAt(pos + midOffset) === midCode &&
     combinedText.startsWith(needle, pos)
@@ -410,6 +417,53 @@ function findTextMatch(
   return undefined;
 }
 
+function findPlainTokenBoundaryMatch(
+  stream: SearchableText,
+  expected: string,
+  from: number,
+  effectiveLimit: number,
+): TextSpan | undefined {
+  const text = stream.combinedText;
+  const minPos = Math.max(0, from);
+  if (expected.length >= PREFIX_ANCHOR_LENGTH && stream.prefixIndex !== undefined) {
+    const offsets = stream.prefixIndex.get(expected.slice(0, PREFIX_ANCHOR_LENGTH));
+    if (offsets === undefined) return undefined;
+    const start = findExactMatchFrom(text, expected, offsets, minPos, effectiveLimit);
+    return start === -1 ? undefined : { start, end: start + expected.length };
+  }
+  let searchFrom = minPos;
+  const maxStart = effectiveLimit - expected.length;
+  while (searchFrom <= maxStart) {
+    const start = text.indexOf(expected, searchFrom);
+    if (start === -1 || start > maxStart) return undefined;
+    const end = start + expected.length;
+    if (hasTokenBoundaries(text, start, end)) return { start, end };
+    searchFrom = start + 1;
+  }
+  return undefined;
+}
+
+function findTokenBoundaryMatch(
+  stream: SearchableText,
+  expected: string,
+  from: number,
+  limit = stream.combinedText.length,
+): TextSpan | undefined {
+  if (!expected) return undefined;
+  const text = stream.combinedText;
+  const effectiveLimit = Math.min(limit, text.length);
+  if (!stream.hyphenBoundaries.size) {
+    return findPlainTokenBoundaryMatch(stream, expected, from, effectiveLimit);
+  }
+  let start = text.indexOf(expected[0]!, Math.max(0, from));
+  while (start >= 0 && start + expected.length <= effectiveLimit) {
+    const end = matchTextAt(stream, expected, start, effectiveLimit);
+    if (end !== undefined && hasTokenBoundaries(text, start, end)) return { start, end };
+    start = text.indexOf(expected[0]!, start + 1);
+  }
+  return undefined;
+}
+
 function hasCandidateBeforeCursor(
   stream: SearchableText,
   expected: string,
@@ -428,7 +482,7 @@ function hasCandidateBeforeCursor(
       offsets !== undefined && hasExactMatchBefore(stream.combinedText, expected, offsets, cursor)
     );
   }
-  return findTextMatch(stream, expected, 0) !== undefined;
+  return findTokenBoundaryMatch(stream, expected, 0) !== undefined;
 }
 
 function indexExpectedParagraphs(
@@ -478,6 +532,7 @@ function buildPrefixAnchorIndex(
 
   const limit = combinedText.length - PREFIX_ANCHOR_LENGTH;
   for (let pos = 0; pos <= limit; pos += 1) {
+    if (pos > 0 && combinedText.charCodeAt(pos - 1) !== 0x20) continue;
     const pair = (combinedText.charCodeAt(pos) << 16) | combinedText.charCodeAt(pos + 1);
     if (!indexedPrefixPairs.has(pair)) continue;
     const offsets = prefixIndex.get(combinedText.slice(pos, pos + PREFIX_ANCHOR_LENGTH));
@@ -522,7 +577,7 @@ function hasAmbiguousInteriorGapAlignment(
 ): boolean {
   return (
     hasNonWhitespaceInRange(stream.combinedText, cursor, matchStart) &&
-    findTextMatch(stream, expectedPara, matchStart + 1) !== undefined
+    findTokenBoundaryMatch(stream, expectedPara, matchStart + 1) !== undefined
   );
 }
 
@@ -544,7 +599,7 @@ function matchExpectedParagraphs(stream: SearchableText, normalizedExpected: rea
       missingParagraphIndices.push(paragraphIndex);
       continue;
     }
-    const match = findTextMatch(stream, expected, cursor);
+    const match = findTokenBoundaryMatch(stream, expected, cursor);
     if (!match) {
       if (hasCandidateBeforeCursor(stream, expected, cursor)) {
         reorderedParagraphIndices.push(paragraphIndex);
@@ -642,7 +697,7 @@ function matchSupplementalStreams(
     streams
       .flat()
       .map(normalizePdfExtractionText)
-      .some((paragraph) => findTextMatch(available, paragraph, 0))
+      .some((paragraph) => findTokenBoundaryMatch(available, paragraph, 0))
   ) {
     throw new PdfProofExportError(
       'PDF_TEXT_COVERAGE_FAILED',
@@ -716,9 +771,11 @@ function hasIndexedOccurrenceInUncoveredRanges(
     for (let idx = 0; idx < offsets.length; idx += 1) {
       const pos = offsets[idx]!;
       const range = findContainingRange(ranges, pos);
+      const end = pos + text.length;
       if (
         range !== undefined &&
-        pos + text.length <= range.end &&
+        end <= range.end &&
+        hasTokenBoundaries(combinedText, pos, end) &&
         combinedText.startsWith(text, pos)
       ) {
         return true;
@@ -761,7 +818,7 @@ function hasOccurrenceInUncoveredRanges(
   for (let r = 0; r < ranges.length; r += 1) {
     const range = ranges[r]!;
     if (range.end - range.start < text.length) continue;
-    if (findTextMatch(stream, text, range.start, range.end)) {
+    if (findTokenBoundaryMatch(stream, text, range.start, range.end)) {
       return true;
     }
   }
@@ -825,6 +882,13 @@ export function verifyOrderedPdfTextCoverage(
   input: VerifyOrderedPdfTextCoverageInput,
   supplementalStreams: readonly (readonly string[])[] = [],
 ): PdfTextCoverageResult {
+  if (input.expectedTextParagraphs.length === 0) {
+    throw new PdfProofExportError(
+      'PDF_TEXT_COVERAGE_FAILED',
+      'Exported PDF ordered text coverage failed: expectedTextParagraphs must be non-empty.',
+    );
+  }
+
   const rejectUnexpectedText = input.rejectUnexpectedText ?? true;
   const stream = buildNormalizedPageStreams(input.pagesText);
   const { pageStreams, combinedText, hyphenBoundaries } = stream;

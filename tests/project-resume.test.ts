@@ -31,23 +31,25 @@ test('next_issue_step resumes first creation across pending, uncertain and decli
     assert.ok(!text.includes('Private'));
     return JSON.parse(text);
   }
+  const unitFence = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
   assert.equal((await next()).step,'create-publication');
-  const {requestId}=await enqueueProposal(root,draft());
+  const {requestId}=await enqueueProposal(root,draft(),unitFence);
   assert.equal((await next()).step,'await-editor');
-  await claimProposal(root,requestId,'fixture','decline');
+  await claimProposal(root,requestId,'fixture','decline',unitFence);
   const interrupted=await next();
   assert.equal(interrupted.step,'reconcile-creation');
   assert.equal(interrupted.automaticRetry,false);
-  await finishProposal(root,{requestId,state:'declined'});
+  await finishProposal(root,{requestId,state:'declined'},unitFence);
   assert.equal((await next()).step,'create-publication');
 });
 
 test('a full queue still resolves the same request key without appending another proposal',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'fw-queue-')));
   t.after(()=>rm(root,{recursive:true,force:true}));
+  const unitFence = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
   const first=draft();
-  const receipt=await enqueueProposal(root,first);
-  for(let i=1;i<32;i++) await enqueueProposal(root,draft());
-  assert.deepEqual(await enqueueProposal(root,first),receipt);
-  await assert.rejects(enqueueProposal(root,draft()),/QUEUE_FULL/);
+  const receipt=await enqueueProposal(root,first,unitFence);
+  for(let i=1;i<32;i++) await enqueueProposal(root,draft(),unitFence);
+  assert.deepEqual(await enqueueProposal(root,first,unitFence),receipt);
+  await assert.rejects(enqueueProposal(root,draft(),unitFence),/QUEUE_FULL/);
 });

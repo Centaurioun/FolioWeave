@@ -4,7 +4,7 @@ import { link, mkdir, open, lstat, realpath, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { NativeArtifactMetadata, NativeJobRecord } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+import { assertWriterFencePolicy, type WriterFencePolicy } from './writer-authority.ts';
 
 export interface ArtifactAccess {
   get(artifactId: string): Promise<NativeArtifactMetadata | null>;
@@ -21,7 +21,7 @@ export interface MaterializedDerivative extends MaterializationRecord { absolute
 export interface NativeDerivativeMaterializerOptions {
   /** Deterministic fault points used by focused filesystem-safety tests. */
   fault?: (point: 'before-temp-write' | 'after-temp-write' | 'before-temp-chmod' | 'after-temp-chmod' | 'before-temp-sync' | 'after-temp-sync', tempPath: string) => void | Promise<void>;
-  fenceToken?: WriterFenceToken;
+  fencePolicy: WriterFencePolicy;
 }
 
 const HASH = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -83,12 +83,12 @@ function matchesPublishedIdentityAndHash(params: {
 export class NativeDerivativeMaterializer {
   constructor(private readonly workspace: string, private readonly artifacts: ArtifactAccess,
     private readonly jobs: JobAccess, private readonly registry: MaterializationRegistry,
-    private readonly options: NativeDerivativeMaterializerOptions = {}) {
+    private readonly options: NativeDerivativeMaterializerOptions) {
     if (!path.isAbsolute(workspace)) throw new Error('Materialization workspace must be absolute');
   }
 
   async materialize(artifactId: string): Promise<MaterializedDerivative> {
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     const { derivative, source, job, bytes } = await this.loadAndValidateLineage(artifactId);
     const root = await this.ensurePrivateWorkspaceRoot();
     const name = `${randomUUID()}.idml`;
@@ -104,7 +104,7 @@ export class NativeDerivativeMaterializer {
         sourceSha256: source.sha256, sha256: derivative.sha256, sizeBytes: bytes.length, device: Number(opened.dev),
         inode: Number(opened.ino), linkCount: 1, createdAt: new Date().toISOString(), state: 'ready', cleanupEligible: false,
       };
-      assertWriterFenceToken(this.options.fenceToken);
+      assertWriterFencePolicy(this.options.fencePolicy);
       await this.registry.recordMaterialization(record);
       return { ...record, absolutePath: finalPath, workspaceRoot: root };
     } catch (error) {
@@ -174,7 +174,7 @@ export class NativeDerivativeMaterializer {
     tempPath: string; finalPath: string; root: string; bytes: Buffer; expectedSha256: string;
   }) {
     const { tempPath, finalPath, root, bytes, expectedSha256 } = params;
-    assertWriterFenceToken(this.options.fenceToken);
+    assertWriterFencePolicy(this.options.fencePolicy);
     await link(tempPath, finalPath); // same-filesystem atomic no-replace publication
     await unlink(tempPath);
     await syncDirectoryIgnoringUnsupported(root);

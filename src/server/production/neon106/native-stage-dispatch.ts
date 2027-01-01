@@ -6,11 +6,12 @@ import { NativeComposedInspectionReportSchema } from '../../../../packages/nativ
 import { COORDINATED_HOST_LOCK_PATH } from '../../../../packages/native-bridge/src/durable-host-lock.ts';
 import { HostLockConflictError, withDurableHostLock, type DurableHostLockHandle } from '../../../../packages/native-bridge/src/host-lock.ts';
 import { IssueError } from '../issue.ts';
+import type { WriterFencePolicy } from '../../writer-authority.ts';
 import type { NativeStageContext } from './native-stage-executor.ts';
 import { writeNativeStageLedger, type NativeStageLedger, type NativeStageRecord } from './native-run-stages.ts';
 import type { NativeRunStep } from './run-steps.ts';
 
-type NativeDispatch = { stage: NativeRunStep; digest: string; hostIdentity: string };
+type NativeDispatch = { stage: NativeRunStep; digest: string; hostIdentity: string; fencePolicy: WriterFencePolicy };
 type StageHandler = (ctx: NativeStageContext) => Promise<NativeStageRecord>;
 
 function extractFailureDetails(error: unknown): { errorCode: string; reason: string } {
@@ -27,12 +28,12 @@ function extractFailureDetails(error: unknown): { errorCode: string; reason: str
   };
 }
 
-function writeStage(root: string, ledger: NativeStageLedger, record: NativeStageRecord) {
+function writeStage(root: string, ledger: NativeStageLedger, record: NativeStageRecord, fencePolicy: WriterFencePolicy) {
   return writeNativeStageLedger(root, {
     ...ledger,
     updatedAt: record.updatedAt,
     stages: { ...ledger.stages, [record.stage]: record },
-  });
+  }, fencePolicy);
 }
 
 function confirmedRevisionRead(request: Parameters<AppleEventScriptRunner>[0], raw: unknown) {
@@ -104,7 +105,7 @@ function assertStageDocument(result: NativeStageRecord, ledger: NativeStageLedge
 
 async function runStageWithRunningAndReconciliationGuards(
   ctx: NativeStageContext,
-  { stage: nextStage, digest: currentDigest }: NativeDispatch,
+  { stage: nextStage, digest: currentDigest, fencePolicy }: NativeDispatch,
   execute: StageHandler,
   lock: DurableHostLockHandle,
 ) {
@@ -119,13 +120,13 @@ async function runStageWithRunningAndReconciliationGuards(
     documentId: ledger.stages.native_proof_render?.documentId ?? ledger.stages.native_compose?.documentId,
     ...priorProofTarget(ledger, nextStage),
   };
-  const runningLedger = await writeStage(root, ledger, running);
+  const runningLedger = await writeStage(root, ledger, running, fencePolicy);
   const { runner, readRefused } = guardStageDispatch(ctx, running, lock);
   try {
     const result = await execute({ ...ctx, ledger: runningLedger, runner });
     assertStageDocument(result, ledger);
     const record = { ...result, ...attempt };
-    return { ledger: await writeStage(root, ledger, record), record };
+    return { ledger: await writeStage(root, ledger, record, fencePolicy), record };
   } catch (error) {
     const retryable = lock.state === 'reserved' || readRefused(error);
     await writeStage(root, runningLedger, {
@@ -133,7 +134,7 @@ async function runStageWithRunningAndReconciliationGuards(
       status: retryable ? 'failed' : 'reconciliation-required',
       updatedAt: new Date().toISOString(),
       ...extractFailureDetails(error),
-    });
+    }, fencePolicy);
     if (retryable) return { refusal: error };
     throw error;
   }

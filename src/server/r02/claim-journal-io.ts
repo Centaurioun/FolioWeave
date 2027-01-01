@@ -1,9 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { link, lstat, mkdir, open, unlink, type FileHandle } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from '../fenced-persistence.ts';
+import { withStoreWriterLock, type StoreWriterLockErrorMessages } from '../store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from '../writer-authority.ts';
+
+const CLAIM_WRITER_LOCK_ERRORS: StoreWriterLockErrorMessages = {
+  unsafe: 'CLAIM_WRITER_LOCK_UNSAFE',
+  unavailable: 'CLAIM_WRITER_LOCK_UNAVAILABLE',
+  unreadable: 'CLAIM_WRITER_LOCK_UNSAFE',
+  invalid: 'CLAIM_WRITER_LOCK_INVALID',
+  unverifiable: 'CLAIM_WRITER_LOCK_UNVERIFIABLE',
+  held: 'CLAIM_WRITER_LOCK_HELD',
+  emptyTimeout: 'CLAIM_WRITER_LOCK_HELD',
+};
 
 export const CLAIM_JOURNAL_FILENAME = 'approval-claims.journal';
 export const CLAIM_WRITER_LOCK_FILENAME = 'claims.writer-lock';
@@ -140,154 +151,7 @@ export async function appendClaimJournalLine(params: {
   });
 }
 
-interface PublishedClaimWriterLock {
-  readonly handle: FileHandle;
-  readonly dev: number;
-  readonly ino: number;
-}
-
-type InspectedClaimWriterLock =
-  | { readonly status: 'missing' }
-  | { readonly status: 'unsafe' }
-  | { readonly status: 'unreadable' }
-  | { readonly status: 'present'; readonly rawText: string; readonly dev: number; readonly ino: number };
-
-async function publishClaimWriterLockFile(lockPath: string): Promise<PublishedClaimWriterLock> {
-  const tempPath = path.join(path.dirname(lockPath), `.${path.basename(lockPath)}.tmp.${process.pid}.${randomUUID()}`);
-  let handle: FileHandle | undefined;
-  let published = false;
-  try {
-    handle = await open(
-      tempPath,
-      constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    const stat = await handle.stat();
-    if (!isPrivateRegularStat(stat)) {
-      throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-    }
-    await handle.writeFile(`${process.pid}\n`);
-    await handle.sync();
-    await link(tempPath, lockPath);
-    published = true;
-    return { handle, dev: stat.dev, ino: stat.ino };
-  } catch (error) {
-    if (!published && handle) {
-      await handle.close().catch(() => undefined);
-    }
-    throw error;
-  } finally {
-    await unlink(tempPath).catch(() => undefined);
-  }
-}
-
-async function inspectClaimWriterLockFile(lockPath: string): Promise<InspectedClaimWriterLock> {
-  let handle: FileHandle;
-  try {
-    handle = await open(
-      lockPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') return { status: 'missing' };
-    if (code === 'ELOOP') return { status: 'unsafe' };
-    return { status: 'unreadable' };
-  }
-  try {
-    const stat = await handle.stat();
-    if (stat.nlink === 0) return { status: 'missing' };
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return { status: 'unsafe' };
-    if (stat.nlink > 2) return { status: 'unsafe' };
-    const rawText = await handle.readFile('utf8');
-    return { status: 'present', rawText, dev: stat.dev, ino: stat.ino };
-  } catch {
-    return { status: 'unreadable' };
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
-
-export async function unlinkClaimWriterLockIfSameInode(
-  lockPath: string,
-  expected: { readonly dev: number; readonly ino: number },
-): Promise<boolean> {
-  let current: Stats;
-  try {
-    current = await lstat(lockPath);
-  } catch (error) {
-    if (isMissingFileError(error)) return false;
-    throw error;
-  }
-  if (!current.isFile() || current.isSymbolicLink()) return false;
-  if (current.dev !== expected.dev || current.ino !== expected.ino) return false;
-  try {
-    await unlink(lockPath);
-    return true;
-  } catch (error) {
-    if (isMissingFileError(error)) return false;
-    throw error;
-  }
-}
-
-function parseClaimLockOwnerPid(rawText: string): number {
-  const trimmed = rawText.trim();
-  if (trimmed.length === 0) return 0;
-  const ownerPid = Number(trimmed);
-  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) {
-    throw new Error('CLAIM_WRITER_LOCK_INVALID');
-  }
-  return ownerPid;
-}
-
-function isLockOwnerProcessAlive(ownerPid: number): boolean {
-  try {
-    process.kill(ownerPid, 0);
-    return true;
-  } catch (probeError) {
-    if ((probeError as NodeJS.ErrnoException).code === 'ESRCH') {
-      return false;
-    }
-    throw new Error('CLAIM_WRITER_LOCK_UNVERIFIABLE');
-  }
-}
-
-async function tryClearStaleLockFile(lockPath: string): Promise<boolean> {
-  const inspected = await inspectClaimWriterLockFile(lockPath);
-  if (inspected.status === 'missing') return true;
-  if (inspected.status === 'unsafe') throw new Error('CLAIM_WRITER_LOCK_UNSAFE');
-  if (inspected.status === 'unreadable') throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
-  const ownerPid = parseClaimLockOwnerPid(inspected.rawText);
-  if (ownerPid <= 0 || ownerPid === process.pid) return false;
-  if (isLockOwnerProcessAlive(ownerPid)) return false;
-  await unlinkClaimWriterLockIfSameInode(lockPath, inspected).catch(() => false);
-  return true;
-}
-
-async function acquireClaimWriterLock(
-  lockPath: string,
-  lockTimeoutMs: number,
-): Promise<PublishedClaimWriterLock> {
-  const deadline = Date.now() + lockTimeoutMs;
-  while (true) {
-    try {
-      return await publishClaimWriterLockFile(lockPath);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') {
-        if (error instanceof Error && error.message.startsWith('CLAIM_WRITER_LOCK_')) throw error;
-        throw new Error('CLAIM_WRITER_LOCK_UNAVAILABLE');
-      }
-      if (await tryClearStaleLockFile(lockPath)) {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error('CLAIM_WRITER_LOCK_HELD');
-      }
-      await new Promise((resolve) => setTimeout(resolve, 15));
-    }
-  }
-}
+export { unlinkIfSameInode as unlinkClaimWriterLockIfSameInode } from '../store-writer-lock.ts';
 
 export async function withClaimWriterLock<T>(
   params: {
@@ -297,16 +161,15 @@ export async function withClaimWriterLock<T>(
   },
   action: () => Promise<T>,
 ): Promise<T> {
-  assertWriterFenceToken(params.fenceToken);
-  const lockPath = path.join(params.root, CLAIM_WRITER_LOCK_FILENAME);
-  const lock = await acquireClaimWriterLock(lockPath, params.lockTimeoutMs);
-  try {
-    return await action();
-  } finally {
-    try {
-      await unlinkClaimWriterLockIfSameInode(lockPath, lock).catch(() => false);
-    } finally {
-      await lock.handle.close().catch(() => undefined);
-    }
-  }
+  return withStoreWriterLock(
+    {
+      lockPath: path.join(params.root, CLAIM_WRITER_LOCK_FILENAME),
+      fenceToken: params.fenceToken,
+      lockTimeoutMs: params.lockTimeoutMs,
+      ensureParentDir: false,
+      waitWhileHeld: true,
+      errors: CLAIM_WRITER_LOCK_ERRORS,
+    },
+    action,
+  );
 }
