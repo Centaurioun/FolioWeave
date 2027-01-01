@@ -1,16 +1,25 @@
-import { mkdir, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants, type Stats } from 'node:fs';
+import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { fingerprint } from '../agent-proposal-store.ts';
-import { readBounded } from '../production/delivery-files.ts';
+import { STREAM_CHUNK_BYTES } from '../backup-verifier.ts';
 import {
   NativeStageLedgerSchema, NativeStageRecordSchema, type NativeStageLedger, type NativeStageRecord,
 } from '../production/neon106/native-run-stages.ts';
 import { RECIPE_MAX_BYTES } from '../production/neon106/run-storage.ts';
 import { PRODUCTION_RECOVERY, type ApplicationTransferState, type LocalBackupOptions } from './backup-contracts.ts';
-import { digest, exists, readPrivateFile, requirePrivateDirectory, validateApplicationFilePath } from './backup-fs.ts';
+import {
+  digest,
+  exists,
+  ownedByCurrentUser,
+  readPrivateFile,
+  requirePrivateDirectory,
+  validateApplicationFilePath,
+} from './backup-fs.ts';
 import { ProductionHistory, SavedRecipe, parseProductionRecord, type ArchivedStage } from './production-history.ts';
-import { writePrivateFileWithIdentity } from './restore-sealer.ts';
+import { copyAndHashPrivateFileWithIdentity, writePrivateFileWithIdentity } from './restore-sealer.ts';
 
 type Transfer = {
   source: string;
@@ -20,6 +29,38 @@ type Transfer = {
   maxFiles: number;
   onFileHashed?: LocalBackupOptions['onFileHashed'];
 };
+
+type FileHandle = Awaited<ReturnType<typeof open>>;
+
+function isSafeNativeArtifactStat(params: { stat: Stats; limit: number }): boolean {
+  const { stat, limit } = params;
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return false;
+  if ((stat.mode & 0o022) !== 0) return false;
+  return ownedByCurrentUser(stat.uid) && stat.size <= limit;
+}
+
+function matchesSameInodeAndTimes(before: Stats, after: Stats): boolean {
+  if (after.dev !== before.dev || after.ino !== before.ino) return false;
+  if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) return false;
+  return after.ctimeMs === before.ctimeMs;
+}
+
+async function streamHashOpenHandle(
+  handle: FileHandle,
+  limit: number,
+): Promise<{ sizeBytes: number; sha256: string }> {
+  const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const hasher = createHash('sha256');
+  let sizeBytes = 0;
+  while (true) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    if (bytesRead === 0) break;
+    sizeBytes += bytesRead;
+    if (sizeBytes > limit) throw new Error('NATIVE_SIZE_CHANGED');
+    hasher.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+  }
+  return { sizeBytes, sha256: hasher.digest('hex') };
+}
 
 async function addEntry(ctx: Transfer, name: string, bytes: Buffer) {
   const path = PRODUCTION_RECOVERY + '/' + name;
@@ -41,10 +82,70 @@ async function addEntry(ctx: Transfer, name: string, bytes: Buffer) {
 
 async function copyDraftBlob(ctx: Transfer, path: string, expected: string, limitMiB: number) {
   // Adobe and PDF tools can produce 0644 files inside owner-only directories.
-  // The shared reader rejects writable-by-others, linked and changing files.
-  const bytes = await readBounded({ path, limit: Math.min(limitMiB * 1024 * 1024, ctx.maxBytes) });
-  if (!bytes.length || digest(bytes) !== expected) throw new Error('PRODUCTION_RECOVERY_DRAFT_CHANGED');
-  await addEntry(ctx, expected + '.blob', bytes);
+  // Reject writable-by-others, linked, wrong-uid, oversized and changing files.
+  const relPath = PRODUCTION_RECOVERY + '/' + expected + '.blob';
+  validateApplicationFilePath(relPath);
+  const sourceLimit = Math.min(limitMiB * 1024 * 1024, ctx.maxBytes);
+  const before = await lstat(path);
+  if (!isSafeNativeArtifactStat({ stat: before, limit: sourceLimit })) {
+    throw new Error('INVALID_NATIVE_ARTIFACT');
+  }
+  const openFlags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const srcHandle = await open(path, openFlags);
+  try {
+    const opened = await srcHandle.stat();
+    if (!isSafeNativeArtifactStat({ stat: opened, limit: sourceLimit }) || !matchesSameInodeAndTimes(before, opened)) {
+      throw new Error('INVALID_NATIVE_ARTIFACT');
+    }
+    if (!opened.size) throw new Error('PRODUCTION_RECOVERY_DRAFT_CHANGED');
+
+    const existing = ctx.state.fileMap.get(relPath);
+    if (existing) {
+      const actual = await streamHashOpenHandle(srcHandle, sourceLimit);
+      const after = await srcHandle.stat();
+      if (!matchesSameInodeAndTimes(opened, after) || actual.sizeBytes !== opened.size) {
+        throw new Error('NATIVE_SIZE_CHANGED');
+      }
+      if (!actual.sizeBytes || actual.sha256 !== expected) {
+        throw new Error('PRODUCTION_RECOVERY_DRAFT_CHANGED');
+      }
+      if (existing.sha256 !== expected) {
+        throw new Error('PRODUCTION_RECOVERY_DUPLICATE_HISTORY');
+      }
+      return;
+    }
+
+    const remainingBytes = ctx.maxBytes - ctx.state.totalBytes;
+    if (ctx.state.fileMap.size >= ctx.maxFiles || opened.size > remainingBytes) {
+      throw new Error('Application backup exceeds configured file or byte limit');
+    }
+
+    const destinationPath = join(ctx.payload, relPath);
+    const id = await copyAndHashPrivateFileWithIdentity({
+      sourceHandle: srcHandle,
+      destinationPath,
+      maxBytes: Math.min(sourceLimit, remainingBytes),
+      label: relPath,
+    });
+    try {
+      const after = await srcHandle.stat();
+      if (!matchesSameInodeAndTimes(opened, after) || id.sizeBytes !== opened.size) {
+        throw new Error('NATIVE_SIZE_CHANGED');
+      }
+      if (!id.sizeBytes || id.sha256 !== expected) {
+        throw new Error('PRODUCTION_RECOVERY_DRAFT_CHANGED');
+      }
+    } catch (error) {
+      await unlink(destinationPath).catch(() => undefined);
+      throw error;
+    }
+    ctx.state.totalBytes += id.sizeBytes;
+    ctx.state.fileMap.set(relPath, { path: relPath, sha256: id.sha256, sizeBytes: id.sizeBytes });
+    ctx.state.identityMap.set(relPath, { dev: id.dev, ino: id.ino });
+    ctx.onFileHashed?.({ path: relPath, phase: 'transfer' });
+  } finally {
+    await srcHandle.close();
+  }
 }
 
 const Draft = NativeStageRecordSchema.required({

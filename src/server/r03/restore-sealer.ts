@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { chmod, lstat, open, readdir } from 'node:fs/promises';
+import { chmod, lstat, open, readdir, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
+  STREAM_CHUNK_BYTES,
   streamHashPrivateFileWithIdentity,
   type BackupPayloadFileEntry,
   type VerifiedFileDigest,
@@ -121,6 +122,8 @@ function assertVerifiedFileIdentityMatches(params: {
   }
 }
 
+type FileHandle = Awaited<ReturnType<typeof open>>;
+
 export async function writePrivateFileWithIdentity(
   filePath: string,
   bytes: Buffer,
@@ -146,6 +149,66 @@ export async function writePrivateFileWithIdentity(
     dev: fdStat.dev,
     ino: fdStat.ino,
   };
+}
+
+export async function copyAndHashPrivateFileWithIdentity(params: {
+  sourceHandle: FileHandle;
+  destinationPath: string;
+  maxBytes: number;
+  label?: string;
+}): Promise<VerifiedFileIdentity> {
+  const { sourceHandle, destinationPath, maxBytes, label } = params;
+  const fileLabel = label ?? destinationPath;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new Error(`Invalid maxBytes limit for ${fileLabel}`);
+  }
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  const dstHandle = await open(destinationPath, flags, 0o600);
+  let closed = false;
+  try {
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    const hasher = createHash('sha256');
+    let sizeBytes = 0;
+    while (true) {
+      const { bytesRead } = await sourceHandle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      sizeBytes += bytesRead;
+      if (sizeBytes > maxBytes) {
+        throw new Error(`${fileLabel} exceeds the supported size limit`);
+      }
+      const slice = bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead);
+      hasher.update(slice);
+      let written = 0;
+      while (written < slice.length) {
+        const result = await dstHandle.write(slice, written, slice.length - written);
+        if (result.bytesWritten <= 0) {
+          throw new Error(`Failed to write ${fileLabel}`);
+        }
+        written += result.bytesWritten;
+      }
+    }
+    await dstHandle.sync();
+    const fdStat = await dstHandle.stat();
+    await dstHandle.close();
+    closed = true;
+    await chmod(destinationPath, 0o600);
+    const finalStat = await lstat(destinationPath);
+    if (!isPrivateSingleLinkStat(finalStat) || !hasSameFileIdentity(finalStat, fdStat, sizeBytes)) {
+      throw new Error(`${destinationPath} changed while being written`);
+    }
+    return {
+      sizeBytes,
+      sha256: hasher.digest('hex'),
+      dev: fdStat.dev,
+      ino: fdStat.ino,
+    };
+  } catch (error) {
+    if (!closed) {
+      await dstHandle.close().catch(() => undefined);
+    }
+    await unlink(destinationPath).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function applyDeltaPathRehash(params: {

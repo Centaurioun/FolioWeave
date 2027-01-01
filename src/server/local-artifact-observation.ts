@@ -11,6 +11,7 @@ const SAFE_ID = /^art_[a-f0-9-]{36}$/;
 const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 const MAX_OBJECTS = 20_000;
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 
 type ArtifactMetadata = ReturnType<typeof NativeArtifactMetadataSchema.parse>;
 type ObservationState = 'stable' | 'unstable' | 'consistency-not-established';
@@ -28,6 +29,12 @@ export interface LocalArtifactObservation {
 export interface ReadOnlyArtifactHandle {
   stat(): Promise<Stats>;
   readFile(): Promise<Buffer>;
+  read?(
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): Promise<{ bytesRead: number }>;
   close(): Promise<void>;
 }
 
@@ -193,6 +200,31 @@ interface KindScanState {
   observedBytes: number;
 }
 
+async function readAndHashObjectHandle(
+  handle: ReadOnlyArtifactHandle,
+  maxBytes: number,
+  computeDigest: boolean,
+): Promise<{ sizeBytes: number; sha256: string } | null> {
+  if (typeof handle.read !== 'function') {
+    const bytes = await handle.readFile();
+    if (bytes.length > maxBytes) return null;
+    return { sizeBytes: bytes.length, sha256: computeDigest ? hash(bytes) : '' };
+  }
+  const chunk = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+  const hasher = computeDigest ? createHash('sha256') : null;
+  let sizeBytes = 0;
+  while (true) {
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+    if (bytesRead === 0) break;
+    sizeBytes += bytesRead;
+    if (sizeBytes > maxBytes) return null;
+    if (hasher) {
+      hasher.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+    }
+  }
+  return { sizeBytes, sha256: hasher ? hasher.digest('hex') : '' };
+}
+
 async function readAndVerifyObjectContent(params: {
   fs: ArtifactObservationFileSystem;
   objectPath: string;
@@ -204,11 +236,12 @@ async function readAndVerifyObjectContent(params: {
   try {
     const opened = await handle.stat();
     if (!isPrivateRegularStat(opened) || !sameIdentity(before, opened)) return false;
-    const bytes = await handle.readFile();
+    const measured = await readAndHashObjectHandle(handle, opened.size, expected !== undefined);
+    if (!measured) return false;
     const after = await handle.stat();
-    if (!sameIdentity(opened, after) || bytes.length !== after.size) return false;
+    if (!sameIdentity(opened, after) || measured.sizeBytes !== after.size) return false;
     if (!expected) return true;
-    return bytes.length === expected.sizeBytes && hash(bytes) === expected.sha256;
+    return measured.sizeBytes === expected.sizeBytes && measured.sha256 === expected.sha256;
   } finally {
     await handle.close();
   }
@@ -351,8 +384,9 @@ function summarizeObservationFindings(params: {
   const missingArtifactIds = metadata
     .filter((item) => !listed.has(`${item.kind}/${item.artifactId}.blob`))
     .map((item) => item.artifactId);
+  const unsafeEntrySet = new Set(unsafeEntries);
   const corruptArtifactIds = metadata
-    .filter((item) => unsafeEntries.includes(`objects/${item.kind}/${item.artifactId}.blob`))
+    .filter((item) => unsafeEntrySet.has(`objects/${item.kind}/${item.artifactId}.blob`))
     .map((item) => item.artifactId);
 
   return {
@@ -360,7 +394,7 @@ function summarizeObservationFindings(params: {
     orphanFileIds: [...new Set(orphanFileIds)].sort(),
     missingArtifactIds: [...new Set(missingArtifactIds)].sort(),
     corruptArtifactIds: [...new Set(corruptArtifactIds)].sort(),
-    unsafeEntries: [...new Set(unsafeEntries)].sort(),
+    unsafeEntries: [...unsafeEntrySet].sort(),
   };
 }
 

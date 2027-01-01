@@ -14,6 +14,11 @@ import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { createEmptyNativeStageLedger, writeNativeStageLedger } from '../src/server/production/neon106/native-run-stages.ts';
+import { NATIVE_RUN_STEPS } from '../src/server/production/neon106/run-steps.ts';
+import { Recipe, saveRecipe } from '../src/server/production/run.ts';
+import { PRODUCTION_RECOVERY } from '../src/server/r03/backup-contracts.ts';
+import { captureProductionHistory } from '../src/server/r03/production-archive.ts';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
@@ -1877,4 +1882,196 @@ test('restoreApplicationBackup seals application-restore-state-v1.json, rejects 
     assert.match(caught.message, /post-rename verification failed/i);
     assert.ok((await lstat(target)).isDirectory());
   }
+});
+
+test('streaming draft backup accepts 0644 multi-chunk drafts, deduplicates identical stage blobs, and cleans up tampered or empty drafts', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'folioweave-stream-drafts-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const { repository, project } = await workspace(dataRoot);
+  const { file: idmlFile } = await repository.ingestBuffer(
+    project.projectId,
+    'template.idml',
+    await buildSyntheticIdmlBuffer('minimal-valid'),
+    false,
+  );
+  await repository.ingestBuffer(project.projectId, 'text.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const recipe = Recipe.parse({
+    requestKey: randomUUID(),
+    nativeWordStructures: true,
+    source: { kind: 'existing', projectId: project.projectId, planId: plan.planId, expectedVersion: plan.version },
+    layout: { layoutFileId: idmlFile.fileId, layoutSha256: idmlFile.sha256 },
+  });
+  const fencePolicy = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
+  const { runRef } = await saveRecipe(dataRoot, repository, recipe, fencePolicy);
+  await releaseWorkspace(dataRoot);
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+
+  const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+  const runDir = path.join(dataRoot, '.local', 'artifacts', 'publishing', `run-${runRef.slice(0, 16)}`);
+  const attempt1 = `${runRef.slice(0, 12)}-${randomUUID()}`;
+  const attempt2 = `${runRef.slice(0, 12)}-${randomUUID()}`;
+
+  const indd1Path = path.join(runDir, `derivative-${attempt1}.indd`);
+  const pdf1Path = path.join(runDir, `proof-${attempt1}.pdf`);
+  const png1Path = path.join(runDir, `proof-pages-${attempt1}`, 'page-001.png');
+  const indd2Path = path.join(runDir, `revised-${attempt2}.indd`);
+  const pdf2Path = path.join(runDir, `proof-${attempt2}.pdf`);
+  const png2Path = path.join(runDir, `proof-pages-${attempt2}`, 'page-001.png');
+
+  await mkdir(path.dirname(png1Path), { mode: 0o700, recursive: true });
+  await mkdir(path.dirname(png2Path), { mode: 0o700, recursive: true });
+
+  // Multi-chunk (> 64 KiB) synthetic draft payloads with 0644 permissions inside owner-only dirs
+  const indd1Bytes = Buffer.alloc(STREAM_CHUNK_BYTES * 2 + 511, 0x41);
+  const pdfSharedBytes = Buffer.alloc(STREAM_CHUNK_BYTES * 2 + 127, 0x42);
+  const pngSharedBytes = Buffer.alloc(STREAM_CHUNK_BYTES + 333, 0x43);
+  const indd2Bytes = Buffer.alloc(STREAM_CHUNK_BYTES * 2 + 777, 0x44);
+
+  for (const [filePath, bytes] of [
+    [indd1Path, indd1Bytes],
+    [pdf1Path, pdfSharedBytes],
+    [png1Path, pngSharedBytes],
+    [indd2Path, indd2Bytes],
+    [pdf2Path, pdfSharedBytes],
+    [png2Path, pngSharedBytes],
+  ] as const) {
+    await writeFile(filePath, bytes, { mode: 0o644 });
+    await chmod(filePath, 0o644);
+  }
+
+  const ledger = createEmptyNativeStageLedger({
+    projectId: project.projectId,
+    runRef,
+    planId: plan.planId,
+    planVersion: plan.version,
+    compositionId: 'native-word-' + sha('synthetic-layout'),
+    derivativeSha256: idmlFile.sha256,
+  });
+  for (const stage of NATIVE_RUN_STEPS.slice(0, 6)) {
+    ledger.stages[stage] = {
+      stage,
+      digest: sha(stage),
+      status: 'completed',
+      updatedAt: ledger.updatedAt,
+    };
+  }
+  Object.assign(ledger.stages.native_proof_render!, {
+    derivativeInddPath: indd1Path,
+    derivativeInddSha256: sha(indd1Bytes),
+    pdfProofPath: pdf1Path,
+    pdfProofSha256: sha(pdfSharedBytes),
+    workingDocumentPath: indd1Path,
+    pageCount: 1,
+    proofPages: [{
+      pageNumber: 1,
+      pageLabel: null,
+      pngArtifactId: 'page-001',
+      pngSha256: sha(pngSharedBytes),
+      widthPx: 100,
+      heightPx: 100,
+      dpi: 150,
+    }],
+  });
+  Object.assign(ledger.stages.three_way_revision!, {
+    derivativeInddPath: indd2Path,
+    derivativeInddSha256: sha(indd2Bytes),
+    pdfProofPath: pdf2Path,
+    pdfProofSha256: sha(pdfSharedBytes),
+    workingDocumentPath: indd2Path,
+    pageCount: 1,
+    proofPages: [{
+      pageNumber: 1,
+      pageLabel: null,
+      pngArtifactId: 'page-001',
+      pngSha256: sha(pngSharedBytes),
+      widthPx: 100,
+      heightPx: 100,
+      dpi: 150,
+    }],
+  });
+  await writeNativeStageLedger(dataRoot, ledger, fencePolicy);
+
+  // 1. Streaming backup with 0644 multi-chunk drafts and duplicate PDF/PNG blobs across stages
+  const transferredRecoveryPaths: string[] = [];
+  const bundle = path.join(root, 'bundle-stream');
+  const backup = await createApplicationBackup(dataRoot, bundle, {
+    onFileHashed: (event) => {
+      if (event.phase === 'transfer' && event.path.startsWith(`${PRODUCTION_RECOVERY}/`)) {
+        transferredRecoveryPaths.push(event.path);
+      }
+    },
+  });
+  assert.equal(backup.productionRecovery?.draftBlobs, 4, 'duplicate PDF and PNG blobs should be stored once');
+  const sharedPdfRel = `${PRODUCTION_RECOVERY}/${sha(pdfSharedBytes)}.blob`;
+  const sharedPngRel = `${PRODUCTION_RECOVERY}/${sha(pngSharedBytes)}.blob`;
+  assert.equal(transferredRecoveryPaths.filter((p) => p === sharedPdfRel).length, 1);
+  assert.equal(transferredRecoveryPaths.filter((p) => p === sharedPngRel).length, 1);
+
+  const restored = path.join(root, 'restored-stream');
+  await restoreApplicationBackup(bundle, restored);
+  for (const bytes of [indd1Bytes, indd2Bytes, pdfSharedBytes, pngSharedBytes]) {
+    const blobPath = path.join(restored, PRODUCTION_RECOVERY, `${sha(bytes)}.blob`);
+    assert.equal((await lstat(blobPath)).mode & 0o777, 0o600);
+    assert.deepEqual(await readFile(blobPath), bytes);
+  }
+
+  // 2. Reject group-writable (0664) native draft
+  await chmod(indd1Path, 0o664);
+  await assert.rejects(createApplicationBackup(dataRoot, path.join(root, 'bundle-0664')), /INVALID_NATIVE_ARTIFACT/);
+  await chmod(indd1Path, 0o644);
+
+  // 3. Tampered duplicate source (second stage) is still stream-verified and rejected
+  const tamperedPdf2 = Buffer.from(pdfSharedBytes);
+  tamperedPdf2[tamperedPdf2.length - 1] ^= 0xff;
+  await writeFile(pdf2Path, tamperedPdf2, { mode: 0o644 });
+  await chmod(pdf2Path, 0o644);
+  await assert.rejects(
+    createApplicationBackup(dataRoot, path.join(root, 'bundle-dup-tampered')),
+    /PRODUCTION_RECOVERY_DRAFT_CHANGED/,
+  );
+  await writeFile(pdf2Path, pdfSharedBytes, { mode: 0o644 });
+  await chmod(pdf2Path, 0o644);
+
+  // 4. Tampered primary draft unlinks staged .blob immediately on PRODUCTION_RECOVERY_DRAFT_CHANGED
+  const tamperedIndd1 = Buffer.from(indd1Bytes);
+  tamperedIndd1[tamperedIndd1.length - 1] ^= 0xff;
+  await writeFile(indd1Path, tamperedIndd1, { mode: 0o644 });
+  await chmod(indd1Path, 0o644);
+  const stagedTampered = path.join(root, 'staged-tampered');
+  await mkdir(stagedTampered, { mode: 0o700 });
+  await assert.rejects(
+    captureProductionHistory({
+      source: dataRoot,
+      payload: stagedTampered,
+      state: { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 },
+      maxBytes: 64 * 1024 * 1024,
+      maxFiles: 100,
+    }),
+    /PRODUCTION_RECOVERY_DRAFT_CHANGED/,
+  );
+  const tamperedStagedFiles = await readdir(path.join(stagedTampered, PRODUCTION_RECOVERY));
+  assert.deepEqual(tamperedStagedFiles, [], 'tampered draft must not leave a staged .blob file');
+
+  // 5. Zero-length draft rejects with PRODUCTION_RECOVERY_DRAFT_CHANGED and leaves no staged .blob
+  await writeFile(indd1Path, Buffer.alloc(0), { mode: 0o644 });
+  await chmod(indd1Path, 0o644);
+  const stagedZero = path.join(root, 'staged-zero');
+  await mkdir(stagedZero, { mode: 0o700 });
+  await assert.rejects(
+    captureProductionHistory({
+      source: dataRoot,
+      payload: stagedZero,
+      state: { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 },
+      maxBytes: 64 * 1024 * 1024,
+      maxFiles: 100,
+    }),
+    /PRODUCTION_RECOVERY_DRAFT_CHANGED/,
+  );
+  const zeroStagedFiles = await readdir(path.join(stagedZero, PRODUCTION_RECOVERY));
+  assert.deepEqual(zeroStagedFiles, [], 'zero-length draft must not leave a staged .blob file');
 });
