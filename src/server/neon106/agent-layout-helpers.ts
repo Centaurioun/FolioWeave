@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { z } from 'zod';
 import {
   validateStoryTarget,
@@ -8,102 +7,40 @@ import {
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../../packages/contracts/src/index.ts';
-import type { CompositionDraft, LayoutReview, LayoutSelection } from '../../../packages/contracts/src/agent-proposals.ts';
+import type { CompositionDraft, LayoutReview } from '../../../packages/contracts/src/agent-proposals.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 import { compileArticleForComposition, validateAndResolveCompiledArticle } from '../compiled-manuscript-composition.ts';
 import { inspectIdmlBuffer } from '../../../packages/idml-core/src/index.ts';
 import { composeOverflowSafeV1 } from '../overflow-composition-profile.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { reviewWordTransfer, type WordTransfer } from '../word-template-transfer.ts';
-import { characterRef, paragraphRef, sourceForPlan, storyRef, styleRef } from '../agent-layout.ts';
+import {
+  characterRef,
+  isDocxSourceConsistent,
+  isEligibleDocumentStory,
+  isEligibleVisibleTextFrame,
+  isLayoutConsistentWithSelection,
+  isPlanAvailableForSelection,
+  paragraphRef,
+  sourceForPlan,
+  storyRef,
+  styleRef,
+} from './agent-layout-primitives.ts';
 
-type Selection = z.infer<typeof LayoutSelection>;
+export {
+  isDocxSourceConsistent,
+  isEligibleDocumentStory,
+  isEligibleVisibleTextFrame,
+  isLayoutConsistentWithSelection,
+  isPlanAvailableForSelection,
+};
+
 type StoryTarget = { story: IdmlInspectionReport['stories'][number]; pages: string[] };
 type CompiledArticleResult = Awaited<ReturnType<typeof compileArticleForComposition>>;
 export type StyleResolver = (
   ref: string | undefined,
   kind: 'paragraph' | 'character',
 ) => IdmlInspectionReport['styles'][number];
-
-function sha256Hex(bytes: Buffer): string {
-  return createHash('sha256').update(bytes).digest('hex');
-}
-
-export function isPlanAvailableForSelection(
-  plan: VersionedIssuePlan | undefined,
-  repo: ProjectRepository,
-  selection: Selection,
-): plan is VersionedIssuePlan {
-  if (!plan || plan.isSampleData) return false;
-  if (plan.projectId !== selection.projectId || plan.version !== selection.expectedVersion) return false;
-  if (!plan.articles.length || plan.articles.length > 100) return false;
-  return repo.getProject(selection.projectId)?.isSampleData === false;
-}
-
-function isMatchingUploadedFile(
-  file: UploadedFileRecord | undefined,
-  projectId: string,
-  kind: UploadedFileRecord['kind'],
-  expectedSha256: string,
-): file is UploadedFileRecord {
-  if (!file || file.isSampleData) return false;
-  if (file.projectId !== projectId || file.kind !== kind) return false;
-  return file.status === 'parsed' && file.sha256 === expectedSha256;
-}
-
-function isMatchingIdmlReport(
-  report: IdmlInspectionReport | undefined,
-  selection: Selection,
-): boolean {
-  if (!report || report.isSampleData) return false;
-  if (report.status !== 'parsed' || report.fileId !== selection.layoutFileId) return false;
-  return report.sha256 === selection.layoutSha256;
-}
-
-function hasVerifiedFileBytes(bytes: Buffer | undefined, sizeBytes: number, expectedSha256: string): boolean {
-  if (!bytes || bytes.length !== sizeBytes) return false;
-  return sha256Hex(bytes) === expectedSha256;
-}
-
-export function isLayoutConsistentWithSelection(params: {
-  file: UploadedFileRecord | undefined;
-  report: IdmlInspectionReport | undefined;
-  bytes: Buffer | undefined;
-  selection: Selection;
-}): boolean {
-  const { file, report, bytes, selection } = params;
-  if (!isMatchingUploadedFile(file, selection.projectId, 'idml', selection.layoutSha256)) return false;
-  if (!isMatchingIdmlReport(report, selection)) return false;
-  return hasVerifiedFileBytes(bytes, file.sizeBytes, selection.layoutSha256);
-}
-
-export function isDocxSourceConsistent(params: {
-  file: UploadedFileRecord | undefined;
-  bytes: Buffer | undefined;
-  projectId: string;
-  expectedSha256: string;
-}): boolean {
-  const { file, bytes, projectId, expectedSha256 } = params;
-  if (!isMatchingUploadedFile(file, projectId, 'docx', expectedSha256)) return false;
-  return hasVerifiedFileBytes(bytes, file.sizeBytes, file.sha256);
-}
-
-export function isEligibleVisibleTextFrame(
-  frame: IdmlInspectionReport['textFrames'][number],
-): boolean {
-  if (!frame.isVisible || frame.spreadType !== 'document-spread') return false;
-  if (!frame.parentStoryResolved || !frame.parentStoryId) return false;
-  return frame.resolutionConfidence !== 'ambiguous';
-}
-
-export function isEligibleDocumentStory(
-  story: IdmlInspectionReport['stories'][number],
-  storyCount: number | undefined,
-): boolean {
-  if (storyCount !== 1 || !story.isActive) return false;
-  if (story.storyContext !== 'document-active') return false;
-  return story.editSafety === 'safe-editable' && !story.unsupportedConstructs.length;
-}
 
 export function requireConfirmedTarget(
   report: IdmlInspectionReport,

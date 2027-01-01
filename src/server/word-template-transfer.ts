@@ -12,6 +12,9 @@ import type {
   DocxLossFinding,
 } from '../../packages/docx-core/src/compiler/ir-types.ts';
 import { inspectTransferXml, refuseTransfer } from './neon106/word-transfer-xml.ts';
+import { TransferReviewRequired } from './word-transfer-error.ts';
+
+export { TransferReviewRequired };
 
 export interface WordTransfer {
   sourceSha256: string;
@@ -22,22 +25,6 @@ export interface WordTransfer {
   spacerStyleId: string | null;
 }
 export type WordTransferSet = ReadonlyMap<string, WordTransfer>;
-
-export class TransferReviewRequired extends Error {
-  constructor(
-    readonly reason:
-      | 'section_layout'
-      | 'text_direction'
-      | 'word_structure'
-      | 'complex_script_format'
-      | 'bookmark'
-      | 'property'
-      | 'loss_accounting'
-      | 'paragraph_identity',
-  ) {
-    super('WORD_TEMPLATE_TRANSFER_REQUIRES_MANUAL_REVIEW');
-  }
-}
 
 interface TransferEligibilityInput {
   article: StructuredArticle;

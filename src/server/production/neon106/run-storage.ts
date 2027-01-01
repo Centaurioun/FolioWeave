@@ -8,7 +8,7 @@ import { ProposalHash } from '../../../../packages/contracts/src/agent-proposals
 import { fingerprint, loadProposal, lookupRequestKey } from '../../agent-proposal-store.ts';
 import { fencedAtomicReplaceFile, fencedLinkNewFile } from '../../fenced-persistence.ts';
 import type { WriterFencePolicy } from '../../writer-authority.ts';
-import { IssueError } from '../issue.ts';
+import { IssueError } from '../issue-error.ts';
 
 export const RECIPE_MAX_BYTES = 128 * 1024;
 export * from './run-steps.ts';

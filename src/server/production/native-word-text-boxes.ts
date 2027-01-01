@@ -3,7 +3,7 @@ import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packa
 import { readWordTextBoxSources } from '../../../packages/docx-core/src/text-box-inventory.ts';
 import type { ComposeMultiArticleBlockInput } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
-import { IssueError } from './issue.ts';
+import { IssueError } from './issue-error.ts';
 
 type NativeBox = NonNullable<ComposeMultiArticleBlockInput['textBoxes']>[number];
 type SourceRow = ReturnType<typeof readWordTextBoxSources>['rows'][number];

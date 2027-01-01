@@ -1,8 +1,6 @@
 import { resolveOverflowSafeProfile } from './overflow-composition-profile.ts';
 import { templateRemainders } from './template-remainders.ts';
 import { articlePlaceholder } from './template-targets.ts';
-import { isContentsPlaceholder } from './production/native-contents-target.ts';
-import { requireCurrentProfile } from './production/profile-identity.ts';
 import type { WordTransfer } from './word-template-transfer.ts';
 import type { z } from 'zod';
 import {
@@ -17,114 +15,26 @@ import { applyIssuePlanUpdate } from '../../packages/issue-planner/src/index.ts'
 import type { ProjectRepository } from './repository.ts';
 import { fingerprint } from './agent-proposal-store.ts';
 import {
+  characterRef,
+  eligibleStories,
+  loadLayout,
+  paragraphRef,
+  sourceForPlan,
+  storyRef,
+  styleRef,
+} from './neon106/agent-layout-primitives.ts';
+import {
   buildImageInstructionsSummary,
   createStyleResolver,
-  isDocxSourceConsistent,
-  isEligibleDocumentStory,
-  isEligibleVisibleTextFrame,
-  isLayoutConsistentWithSelection,
-  isPlanAvailableForSelection,
   prepareSingleArticleComposition,
   requireConfirmedTarget,
   resolveEmphasisStyleIds,
   verifyOverflowSafePreview,
 } from './neon106/agent-layout-helpers.ts';
 
+export { characterRef, eligibleStories, loadLayout, paragraphRef, sourceForPlan, storyRef, styleRef };
+
 type Selection = z.infer<typeof LayoutSelection>;
-type Segment = StructuredArticle['segments'][number];
-
-export const paragraphRef = (segment: Segment) => fingerprint(['paragraph', segment.role, segment.styleName || null]);
-export const characterRef = (name: string) => fingerprint(['character', name]);
-export const storyRef = (report: IdmlInspectionReport, storyId: string) => fingerprint([report.sha256, 'story', storyId]);
-export const styleRef = (report: IdmlInspectionReport, style: IdmlInspectionReport['styles'][number]) =>
-  fingerprint([report.sha256, style.kind, style.styleId]);
-
-function hasTemplateMismatch(
-  plan: ReturnType<ProjectRepository['getIssuePlan']>,
-  layoutFileId: string,
-  layoutSha256: string,
-): boolean {
-  const tpl = plan?.publicationTemplate;
-  if (!tpl) return false;
-  return tpl.layoutFileId !== layoutFileId || tpl.layoutSha256 !== layoutSha256;
-}
-
-export function loadLayout(repo: ProjectRepository, selection: Selection) {
-  const { planId, layoutFileId, layoutSha256 } = selection;
-  const plan = repo.getIssuePlan(planId);
-  if (plan) requireCurrentProfile(repo, plan);
-  if (hasTemplateMismatch(plan, layoutFileId, layoutSha256)) {
-    throw new Error('PROFILE_LAYOUT_MISMATCH');
-  }
-
-  const file = repo.getFile(layoutFileId);
-  const report = repo.getIdmlReport(layoutFileId);
-  const bytes = repo.getFileBuffer(layoutFileId);
-  if (!isPlanAvailableForSelection(plan, repo, selection)) {
-    throw new Error('PLAN_UNAVAILABLE');
-  }
-  if (!isLayoutConsistentWithSelection({ file, report, bytes, selection })) {
-    throw new Error('LAYOUT_CHANGED');
-  }
-  const review: LayoutReview = {
-    issue: plan.issueTitle.slice(0, 160),
-    layout: file!.sanitizedName.slice(0, 160),
-    targets: [],
-    mappings: [],
-  };
-  return { plan, report: report!, review };
-}
-
-export function sourceForPlan(repo: ProjectRepository, projectId: string, articleId: string) {
-  const article = repo.getArticle(articleId);
-  if (!article || article.isSampleData) throw new Error('ARTICLE_UNAVAILABLE');
-  const file = repo.getFile(article.sourceFileId);
-  const bytes = repo.getFileBuffer(article.sourceFileId);
-  if (!isDocxSourceConsistent({ file, bytes, projectId, expectedSha256: article.sourceSha256 })) {
-    throw new Error('ARTICLE_SOURCE_CHANGED');
-  }
-  return { article, file: file!, bytes: bytes! };
-}
-
-function indexVisibleStoryFrames(
-  textFrames: IdmlInspectionReport['textFrames'],
-): Map<string, IdmlInspectionReport['textFrames']> {
-  const visible = new Map<string, IdmlInspectionReport['textFrames']>();
-  for (const frame of textFrames) {
-    if (!isEligibleVisibleTextFrame(frame)) continue;
-    const list = visible.get(frame.parentStoryId!) ?? [];
-    list.push(frame);
-    visible.set(frame.parentStoryId!, list);
-  }
-  return visible;
-}
-
-function resolveEligibleStoryPages(
-  story: IdmlInspectionReport['stories'][number],
-  visible: ReadonlyMap<string, IdmlInspectionReport['textFrames']>,
-): string[] | undefined {
-  const ids = new Set(story.referencedByFrameIds);
-  const frames = visible.get(story.storyId)?.filter((frame) => ids.has(frame.frameId));
-  if (!frames?.length) return undefined;
-  return [...new Set(frames.map((frame) => (frame.pageName ? frame.pageName : frame.pageId ?? '?').slice(0, 64)))];
-}
-
-export function eligibleStories(report: IdmlInspectionReport) {
-  const counts = new Map<string, number>();
-  for (const story of report.stories) {
-    counts.set(story.storyId, (counts.get(story.storyId) ?? 0) + 1);
-  }
-  const visible = indexVisibleStoryFrames(report.textFrames);
-  const targets = new Map<string, { story: IdmlInspectionReport['stories'][number]; pages: string[] }>();
-  for (const story of report.stories) {
-    if (!isEligibleDocumentStory(story, counts.get(story.storyId))) continue;
-    if (isContentsPlaceholder(story)) continue;
-    const pages = resolveEligibleStoryPages(story, visible);
-    if (!pages) continue;
-    targets.set(storyRef(report, story.storyId), { story, pages });
-  }
-  return targets;
-}
 
 function isArticleBindingLocked(
   item: { locked?: boolean; bindingStatus: string; sectionId?: string },

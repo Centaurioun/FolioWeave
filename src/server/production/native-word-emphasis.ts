@@ -1,7 +1,7 @@
 import {confirmFrozenField, frozenMetadata} from './frozen-word-fields.ts';
 import type { ContentLedgerFieldReference, ContentLedgerRun } from '../../../packages/docx-core/src/content-ledger.ts';
 import type { NativeWordEmphasis } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
-import { IssueError } from './issue.ts';
+import { IssueError } from './issue-error.ts';
 
 export function reviewRequired(): never {
   throw new IssueError('NATIVE_ARTICLE_CONTENT_REQUIRES_REVIEW');

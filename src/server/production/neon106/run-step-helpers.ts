@@ -38,7 +38,7 @@ import {
   type NativeStageLedger,
   resolveNextNativeStageFromLedger,
 } from './native-run-stages.ts';
-import { computeNativeStageDigest, readNativeRunLedger } from './native-stage-executor.ts';
+import { computeNativeStageDigest, readNativeRunLedger } from './native-stage-ledger.ts';
 
 export type StepResult =
   | { view: Record<string, unknown>; proposal: null }
