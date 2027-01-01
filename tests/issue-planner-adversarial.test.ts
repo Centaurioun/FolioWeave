@@ -638,3 +638,75 @@ test('query-only Design DNA keeps invalid candidate diagnostics and rejects malf
   assert.ok(result.diagnosticReasons.some((reason) => reason.code === 'MISSING_OR_UNSUPPORTED_ARCHETYPE'));
   assert.ok(result.diagnosticReasons.some((reason) => reason.code === 'INVALID_ARCHETYPE_MEASUREMENT'));
 });
+
+test('applyIssuePlanUpdate rejects forged native-verified status while preserving valid status transitions', () => {
+  const articles = buildTwentyArticleCorpus().slice(0, 3);
+  const initial = planWholeIssue({
+    planId: 'adv-patch-status-guard',
+    projectId: 'proj-adv',
+    publicationId: 'pub-adv',
+    issueTitle: 'Status Guard Issue',
+    issueNumber: '88',
+    targetPageBudget: 40,
+    articles,
+  });
+
+  const context = {
+    knownArticleIds: new Set(articles.map((a) => a.articleId)),
+    knownArchetypeIds: new Set<string>(),
+    inspectedIdmlByFileId: new Map(),
+  };
+
+  assert.throws(
+    () => applyIssuePlanUpdate(initial.plan, initial.plan.version, { status: 'native-verified' }, context),
+    /FABRICATED_NATIVE_FIT_REJECTED/
+  );
+
+  let current = initial.plan;
+  for (const nextStatus of ['approved', 'structurally-validated', 'proposed'] as const) {
+    const updated = applyIssuePlanUpdate(current, current.version, { status: nextStatus }, context);
+    assert.equal(updated.plan.status, nextStatus);
+    assert.equal(updated.plan.nativeLayoutVerified, false);
+    assert.equal(updated.plan.version, current.version + 1);
+    current = updated.plan;
+  }
+});
+
+test('planWholeIssue versioned replan with matching expectedVersion succeeds without STALE_PLAN_VERSION', () => {
+  const articles = buildTwentyArticleCorpus().slice(0, 5);
+
+  const replan = planWholeIssue({
+    planId: 'adv-valid-replan',
+    projectId: 'proj-adv',
+    publicationId: 'pub-adv',
+    issueTitle: 'Valid Replan Issue',
+    issueNumber: '88',
+    targetPageBudget: 40,
+    articles,
+    existingPlanVersion: 2,
+    expectedVersion: 2,
+  });
+
+  assert.equal(replan.plan.version, 3);
+  assert.equal(
+    replan.budgetReport.diagnostics.some((d) => d.code === 'STALE_PLAN_VERSION'),
+    false,
+    'Valid replan must not emit STALE_PLAN_VERSION'
+  );
+
+  assert.throws(
+    () =>
+      planWholeIssue({
+        planId: 'adv-stale-replan',
+        projectId: 'proj-adv',
+        publicationId: 'pub-adv',
+        issueTitle: 'Stale Replan Issue',
+        issueNumber: '88',
+        targetPageBudget: 40,
+        articles,
+        existingPlanVersion: 2,
+        expectedVersion: 1,
+      }),
+    /SURUM_CAKISMASI/
+  );
+});

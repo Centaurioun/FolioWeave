@@ -29,9 +29,21 @@ function makeMockCorpusResult(
   } = {}
 ): StoryFlowPaginationCorpusResult {
   const analyzeP95 = overrides.analyzeWarmP95Ms ?? 12;
+  const analyzeMax = analyzeP95 + 1;
   const solveP95 = overrides.solveWarmP95Ms ?? 45;
+  const solveMax = solveP95 + 2;
   const warmupRuns = overrides.warmupRuns ?? 3;
   const measuredRuns = overrides.measuredRuns ?? 20;
+  const buildWarmSamples = (minMs: number, medianMs: number, p95Ms: number, maxMs: number) =>
+    Array.from({ length: measuredRuns }, (_, index) =>
+      index === 0
+        ? minMs
+        : index === measuredRuns - 1
+          ? maxMs
+          : index <= Math.floor(measuredRuns / 2)
+            ? medianMs
+            : p95Ms
+    );
   return {
     corpus,
     warmupRuns,
@@ -51,9 +63,9 @@ function makeMockCorpusResult(
         minMs: analyzeP95 - 2,
         medianMs: analyzeP95 - 1,
         p95Ms: analyzeP95,
-        maxMs: analyzeP95 + 1,
-        p95DistinctFromMax: measuredRuns >= 20,
-        samplesMs: Array.from({ length: measuredRuns }, () => analyzeP95),
+        maxMs: analyzeMax,
+        p95DistinctFromMax: analyzeP95 !== analyzeMax,
+        samplesMs: buildWarmSamples(analyzeP95 - 2, analyzeP95 - 1, analyzeP95, analyzeMax),
       },
       coldRssBytes: 100_000_000,
       coldHeapUsedBytes: 30_000_000,
@@ -72,9 +84,9 @@ function makeMockCorpusResult(
         minMs: solveP95 - 5,
         medianMs: solveP95 - 2,
         p95Ms: solveP95,
-        maxMs: solveP95 + 2,
-        p95DistinctFromMax: measuredRuns >= 20,
-        samplesMs: Array.from({ length: measuredRuns }, () => solveP95),
+        maxMs: solveMax,
+        p95DistinctFromMax: solveP95 !== solveMax,
+        samplesMs: buildWarmSamples(solveP95 - 5, solveP95 - 2, solveP95, solveMax),
       },
       coldRssBytes: 105_000_000,
       coldHeapUsedBytes: 32_000_000,
@@ -93,11 +105,30 @@ function makeMockCorpusResult(
   };
 }
 
-test('summarize enforces nearest-rank p95 separation from max at n >= 20', () => {
+test('summarize reports p95/max numeric-value distinctness at reported precision', () => {
   const fiveSamples = summarize([10, 20, 30, 40, 50]);
   assert.equal(fiveSamples.sampleCount, 5);
   assert.equal(fiveSamples.p95DistinctFromMax, false);
   assert.equal(fiveSamples.p95Ms, fiveSamples.maxMs);
+
+  const oneSample = summarize([7]);
+  assert.equal(oneSample.p95Ms, oneSample.maxMs);
+  assert.equal(oneSample.p95DistinctFromMax, false);
+
+  const equalSamples = summarize(Array.from({ length: 20 }, () => 7));
+  assert.equal(equalSamples.p95Ms, 7);
+  assert.equal(equalSamples.maxMs, 7);
+  assert.equal(equalSamples.p95DistinctFromMax, false);
+
+  const tiedUpperTail = summarize([...Array.from({ length: 18 }, (_, i) => i + 1), 20, 20]);
+  assert.equal(tiedUpperTail.p95Ms, 20);
+  assert.equal(tiedUpperTail.maxMs, 20);
+  assert.equal(tiedUpperTail.p95DistinctFromMax, false);
+
+  const roundedTogether = summarize([...Array.from({ length: 18 }, () => 0), 7.001, 7.004]);
+  assert.equal(roundedTogether.p95Ms, 7);
+  assert.equal(roundedTogether.maxMs, 7);
+  assert.equal(roundedTogether.p95DistinctFromMax, false);
 
   const twentySamples = summarize(Array.from({ length: 20 }, (_, i) => i + 1));
   assert.equal(twentySamples.sampleCount, 20);
@@ -292,9 +323,15 @@ test('benchmarkStoryFlowCorpus runs warm-up and measured repetitions end-to-end 
   assert.equal(result.totalObstacles, 16);
   assert.ok(result.analyzeStoryFlows.analyzedStoryCount >= 4);
   assert.equal(result.analyzeStoryFlows.warm.sampleCount, 20);
-  assert.equal(result.analyzeStoryFlows.warm.p95DistinctFromMax, true);
+  assert.equal(
+    result.analyzeStoryFlows.warm.p95DistinctFromMax,
+    result.analyzeStoryFlows.warm.p95Ms !== result.analyzeStoryFlows.warm.maxMs
+  );
   assert.equal(result.solveOverflowLayout.warm.sampleCount, 20);
-  assert.equal(result.solveOverflowLayout.warm.p95DistinctFromMax, true);
+  assert.equal(
+    result.solveOverflowLayout.warm.p95DistinctFromMax,
+    result.solveOverflowLayout.warm.p95Ms !== result.solveOverflowLayout.warm.maxMs
+  );
   assert.equal(result.solveOverflowLayout.status, 'fit');
   assert.equal(result.solveOverflowLayout.fidelityExactMatch, true);
   assert.equal(result.solveOverflowLayout.measuredFidelityExactMatchCount, 20);

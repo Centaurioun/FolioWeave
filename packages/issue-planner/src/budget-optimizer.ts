@@ -250,7 +250,7 @@ export function computePlacementSchedule(
       orderIndex: g.orderIndex,
       articleIds: g.placements.map((p) => p.articleId),
       startPageMin: first.startPageMin,
-      endPageMin: first.startPageMin + effectiveMinPages - 1,
+      endPageMin: Math.max(last.endPageMin, first.startPageMin + effectiveMinPages - 1),
       startPageMax: first.startPageMax,
       endPageMax: Math.max(last.endPageMax, first.startPageMax + effectiveMaxPages - 1),
       estimatedMinPages: effectiveMinPages,

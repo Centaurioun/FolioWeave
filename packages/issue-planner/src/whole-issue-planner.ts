@@ -310,7 +310,7 @@ export function planWholeIssue(input: WholeIssuePlanningInput): WholeIssuePlanni
     inspectedIdmlByFileId: input.inspectedIdmlByFileId,
     designDnaProvider: designDna,
     targetDesignEraId: targetEraId,
-    expectedVersion: input.expectedVersion,
+    expectedVersion: input.existingPlanVersion !== undefined ? primaryPlan.version : input.expectedVersion,
     humanApprovalGranted: input.humanApprovalGranted,
   });
   budgetReport.diagnostics.push(...collectUnsupportedDocxDiagnostics(classifications));
