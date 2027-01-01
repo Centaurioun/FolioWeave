@@ -2,17 +2,17 @@ import { z } from 'zod';
 import { IssueDraft, ProposalHash } from '../../../../packages/contracts/src/agent-proposals.ts';
 import { sourceForPlan } from '../../agent-layout.ts';
 import { buildIssueDraft } from '../../agent-proposal-actions.ts';
-import { localDraftWriterRunning, fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
+import { fingerprint, loadProposal, proposalStatus } from '../../agent-proposal-store.ts';
 import { IssueError } from '../../production/issue.ts';
 import type { NativeStageApprovalClaim } from '../../production/neon106/native-stage-authority.ts';
 import { isTerminalCompletedStage } from '../../production/neon106/native-run-stages.ts';
 import { isNativeRunStep, type RunStep } from '../../production/neon106/run-storage.ts';
 import { advanceNativeStage, nextRunStep, Recipe, RunSelection, savedRecipe } from '../../production/run.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { bounded, nativeStageReply } from '../production-responses.ts';
+import { bounded, nativeStageReply, sessionRunView } from '../production-responses.ts';
 import type { registerAgentProposals } from '../agent-proposals.ts';
 import { type NativeRunControls, nativeRecoveryTool } from './native-stage-input.ts';
-import { isExplicitAutoLocalMode } from '../standalone-auto-writer.ts';
+import { automaticDraftMode } from '../standalone-auto-writer.ts';
 
 export const ImportedIssueSchema = IssueDraft.omit({ manuscripts: true }).extend({
   importRequests: z.array(ProposalHash).min(1).max(10),
@@ -458,6 +458,7 @@ async function advanceAwaitingEditorStep(
   if (canAdvanceNativeStage(view)) {
     return advanceNativeControlledStep(params, view, proposed, end);
   }
+  if (view.automaticLocal === true) return { kind: 'finish', view: sessionRunView(view) };
   if (!canWaitForEditor(view, params.waitSeconds, end)) {
     return { kind: 'finish', view };
   }
@@ -502,7 +503,7 @@ async function advanceProposalStep(
   const receipt = JSON.parse(response.content[0].text);
   const appliedLocally = step.view.automaticLocal === true && receipt.state === 'applied';
   const continueAutomatically = appliedLocally && proposed.size < params.maxProposals;
-  if (!params.waitSeconds && !continueAutomatically) {
+  if (!continueAutomatically && (!params.waitSeconds || step.view.automaticLocal === true)) {
     return { kind: 'finish', view: { stage: action.kind, receipt } };
   }
   const next = await nextRunStep(params.root, await params.read(), params.selection, params.env);
@@ -513,7 +514,7 @@ export async function runControlledIssueLoop(params: ControlledIssueLoopParams) 
   const { root, read, selection, waitSeconds, signal } = params;
   const end = Date.now() + waitSeconds * 1000;
   const proposed = new Set<string>();
-  const automaticLocal = (await localDraftWriterRunning(root)) || isExplicitAutoLocalMode(params.env);
+  const automaticLocal = await automaticDraftMode(root, params.env);
   const finish = (view: unknown) =>
     bounded({
       ...selection,

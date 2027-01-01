@@ -18,6 +18,7 @@ import { extractRetouchedParagraphsFromNativeStory } from '../../editorial-recon
 import { LocalArtifactStore } from '../../artifact-store.ts';
 import { nativeImageFrameAnchors } from '../../native-image-selection.ts';
 import { IssueError } from '../issue.ts';
+import { assertRevisionProjection, editableRevisionText, verifyRevisionStructures, type RevisionArticles } from '../revision-native-structures.ts';
 import type { RetouchEditRecord } from './retouched-layout-helpers.ts';
 import type { NativeStageContext } from './native-stage-executor.ts';
 import type { NativeImageQcRecordSchema } from './native-run-stages.ts';
@@ -453,6 +454,7 @@ export async function evaluateNativeImageAndLinkQc(
   targetDoc: TargetDocumentHandle,
   minimumPpi: number,
   allowDraftFontWarnings = false,
+  options: { fixedPagePlacements?: number; reopened?: boolean } = {},
 ): Promise<{
   status: 'completed' | 'failed';
   fontReconciliation: NativeFontReconciliationEntry[];
@@ -464,10 +466,15 @@ export async function evaluateNativeImageAndLinkQc(
     runDir: ctx.runDir,
     stepName: 'native-image-qc-inspect',
     targetDocument: targetDoc,
-    allowUnsaved: true,
+    allowUnsaved: !options.reopened,
     includeStoryContents: false,
     runner: ctx.runner,
   });
+  const { document } = nativeReport;
+  if (options.reopened && (!document.saved || document.modified || document.id !== targetDoc.nativeDocumentId ||
+      !targetDoc.filePath || document.fullName !== targetDoc.filePath)) {
+    throw new IssueError('NATIVE_TARGET_DOCUMENT_CHANGED');
+  }
   const fontReconciliation = buildFontReconciliationEntries(nativeReport);
   const localLinks = inspectPlannedImageLinks(ctx);
   const ppiCheck = measureGraphicPpiWarnings(nativeReport, minimumPpi);
@@ -477,8 +484,12 @@ export async function evaluateNativeImageAndLinkQc(
   const brokenLinks = localLinks.brokenLinks + nativeMissing;
   const warnings = [...localLinks.warnings, ...ppiCheck.warnings];
 
-  const missingNativeInventory = localLinks.totalImages > 0 && (!summary || summary.normal < localLinks.totalImages ||
-    summary.unknown > 0 || summary.total !== summary.normal + summary.embedded + summary.missing + summary.modified + summary.unknown);
+  // Unsaved layouts have no native link root. Once reopened, every external
+  // placement, including each reuse of a fixed PDF, must resolve inside Links.
+  const expected = localLinks.totalImages + (options.fixedPagePlacements ?? 0);
+  const missingNativeInventory = !summary || summary.normal < expected || summary.unknown > 0 ||
+    summary.total !== summary.normal + summary.embedded + summary.missing + summary.modified + summary.unknown ||
+    (options.reopened && (summary.total !== expected || summary.roots?.inside !== expected));
   // A placed PDF or vector may not expose a raster resolution. Only require
   // measured raster evidence for the planned raster placements.
   const measured = nativeReport.graphicMeasurements?.filter(graphic => graphic.effectivePpi).length ?? 0;
@@ -510,7 +521,7 @@ export async function evaluateNativeImageAndLinkQc(
     status: failed ? 'failed' : 'completed',
     fontReconciliation,
     imageQc: {
-      totalImages: Math.max(localLinks.totalImages, summary?.total ?? 0),
+      totalImages: summary?.total ?? 0,
       minimumPpi,
       belowMinimumPpi: ppiCheck.belowMinimumPpi,
       brokenLinks,
@@ -537,6 +548,7 @@ function groupEditsByPosition(edits: readonly RetouchEditRecord[]): Map<number, 
 }
 
 interface RevisionTarget {
+  index: number;
   storyId: string;
   expected: readonly string[];
   edits: readonly RetouchEditRecord[];
@@ -568,7 +580,7 @@ function prepareParagraphReplacement(edit: RetouchEditRecord, expected: readonly
   const paragraphIndex = edit.paragraph - 1;
   if (edit.fromParagraph !== undefined) throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
   const { previousText, revisedText } = edit;
-  if (typeof previousText !== 'string' || typeof revisedText !== 'string') {
+  if (!editableRevisionText(previousText) || !editableRevisionText(revisedText)) {
     throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
   }
   if (expected[paragraphIndex] !== revisedText || seen.has(paragraphIndex)) {
@@ -582,9 +594,10 @@ function paragraphsMatch(texts: readonly string[], expected: readonly string[]) 
   return texts.length === expected.length && texts.every((text, i) => text === expected[i]);
 }
 
-function prepareSelectiveEdits(report: NativeComposedInspectionReport, target: RevisionTarget) {
+function prepareSelectiveEdits(report: NativeComposedInspectionReport, target: RevisionTarget, articles?: RevisionArticles) {
   const { story, texts } = readRevisionStory(report, target.storyId);
   if (texts.length !== target.expected.length) throw new IssueError('NATIVE_REVISION_LIVE_TEXT_MISMATCH');
+  assertRevisionProjection(articles?.[target.index].blocks, target.expected);
   const seen = new Set<number>();
   const pending: ReturnType<typeof prepareParagraphReplacement>[] = [];
   for (const edit of target.edits) {
@@ -598,7 +611,7 @@ function prepareSelectiveEdits(report: NativeComposedInspectionReport, target: R
   }
   // Check untouched paragraphs, including the editor's preserved retouches.
   if (!paragraphsMatch(texts, target.expected)) throw new IssueError('NATIVE_REVISION_LIVE_TEXT_MISMATCH');
-  return { storyId: story.id, expectedParagraphCount: texts.length, edits: pending };
+  return { index: target.index, storyId: story.id, expectedParagraphCount: texts.length, edits: pending };
 }
 
 async function inspectRevisionDocument(
@@ -641,8 +654,8 @@ function resolveRevisionTargets(
     throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
   }
   const targets = [...expectedByPosition].map(([position, expected]) => {
-    const check = checks[articles.findIndex(article => article.position === position)];
-    return { storyId: verifiedRevisionStoryId(check), expected, edits: grouped.get(position) ?? [] };
+    const index = articles.findIndex(article => article.position === position);
+    return { index, storyId: verifiedRevisionStoryId(checks[index]), expected, edits: grouped.get(position) ?? [] };
   });
   if (new Set(targets.map(t => t.storyId)).size !== targets.length) throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
   return targets;
@@ -689,11 +702,23 @@ async function applyPreparedRevisions(
   return editedBlocks;
 }
 
-function verifyRevisedStories(after: NativeComposedInspectionReport, targets: readonly RevisionTarget[]) {
+const revisionStyleKeys = ['index', 'styleName', 'fontName', 'pointSize', 'leading'] as const;
+
+function verifyRevisedStories(
+  before: NativeComposedInspectionReport,
+  after: NativeComposedInspectionReport,
+  targets: readonly RevisionTarget[],
+) {
   for (const target of targets) {
     const { story, texts } = readRevisionStory(after, target.storyId);
     if (story.overset !== false || !paragraphsMatch(texts, target.expected)) {
       throw new IssueError('NATIVE_REVISION_POST_VERIFY_FAILED');
+    }
+    const previous = before.stories.find(item => item.id === target.storyId)!;
+    const changed = story.paragraphs.some((paragraph, i) =>
+      revisionStyleKeys.some(key => paragraph[key] !== previous.paragraphs[i][key]));
+    if (changed || previous.uniformTracking !== story.uniformTracking) {
+      throw new IssueError('NATIVE_REVISION_FORMAT_CHANGED');
     }
   }
 }
@@ -702,15 +727,26 @@ export async function executeAllSelectiveRevisions(
   ctx: NativeStageContext,
   targetDoc: TargetDocumentHandle,
   edits: readonly RetouchEditRecord[],
-  expectedByPosition: ReadonlyMap<number, readonly string[]>,
+  input: ReadonlyMap<number, readonly string[]> | {
+    expectedByPosition: ReadonlyMap<number, readonly string[]>;
+    articles: RevisionArticles;
+  },
 ): Promise<number> {
+  const { expectedByPosition, articles } = 'expectedByPosition' in input ? input : { expectedByPosition: input, articles: undefined };
   const targets = resolveRevisionTargets(ctx, targetDoc, edits, expectedByPosition);
+  if (articles && articles.length !== ctx.plan.articles.length) throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
   // Resolve every article before the first write so a bad second target cannot
   // leave an earlier story partially revised.
   const before = await inspectRevisionDocument(ctx, targetDoc, 'three-way-pre-inspect');
-  const prepared = targets.map(target => prepareSelectiveEdits(before, target));
+  const prepared = targets.map(target => prepareSelectiveEdits(before, target, articles));
+  if (articles) {
+    await verifyRevisionStructures({
+      runDir: ctx.runDir, runner: ctx.runner,
+      targetDocument: { nativeDocumentId: targetDoc.nativeDocumentId, filePath: targetDoc.filePath! },
+    }, articles, prepared);
+  }
   const editedBlocks = await applyPreparedRevisions(ctx, targetDoc, prepared);
   const after = await inspectRevisionDocument(ctx, targetDoc, 'three-way-post-inspect', editedBlocks);
-  verifyRevisedStories(after, targets);
+  verifyRevisedStories(before, after, targets);
   return editedBlocks;
 }

@@ -1,3 +1,4 @@
+import {sourceImageType} from './print-images.ts';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -559,7 +560,7 @@ export class ProjectRepository {
     if (lower.endsWith('.pdf')) {
       return this.ingestPdfBuffer(meta, buffer);
     }
-    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    if (sourceImageType(lower)) {
       return this.ingestImageBuffer(meta, buffer, lower);
     }
 
@@ -727,7 +728,7 @@ export class ProjectRepository {
     lower: string,
   ): { file: UploadedFileRecord } {
     const { blobPath, byteLength } = this.persistAcceptedBlob(meta.fileId, buffer);
-    const mimeType = lower.endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const mimeType = sourceImageType(lower)!;
     const record: UploadedFileRecord = {
       ...meta,
       kind: 'image',

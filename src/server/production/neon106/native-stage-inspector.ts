@@ -3,7 +3,7 @@ import { SUPPORTED_NON_FONT_LINK_EXTENSIONS } from '../../../../packages/contrac
 import { loadLayout } from '../../agent-layout.ts';
 import { sanitizeUntrustedLabel } from '../../mcp/untrusted-label.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { retouchedLayout } from '../retouched-layout.ts';
+import { nativeRevisionPreview } from '../retouched-layout.ts';
 import { currentNativeProof, hasVerifiedNativeLayout, resolveNextNativeStageFromLedger, type NativeStageRecord } from './native-run-stages.ts';
 import { computeNativeStageDigest, resolveNativeRun } from './native-stage-executor.ts';
 import { nativeStageBlockReason } from './native-stage-preconditions.ts';
@@ -226,7 +226,7 @@ export async function inspectThreeWayRevision(
     };
   }
   const retouchedPreview = retouched
-    ? await retouchedLayout(
+    ? await nativeRevisionPreview(
         repo,
         {
           projectId: selection.projectId,
@@ -235,7 +235,6 @@ export async function inspectThreeWayRevision(
           layoutFileId: retouched.layoutFileId,
           layoutSha256: retouched.layoutSha256,
         },
-        false,
       ).catch((error: unknown) => ({ error: error instanceof Error ? error.message : 'REVISION_PREVIEW_FAILED' }))
     : null;
 
@@ -245,16 +244,6 @@ export async function inspectThreeWayRevision(
     ? loadLayout(repo, { projectId: selection.projectId, planId: plan.planId, expectedVersion: plan.version, layoutFileId: layoutId, layoutSha256: layoutSha }).report.counts
     : null;
 
-  const formattedPreview =
-    retouchedPreview && 'kind' in retouchedPreview && retouchedPreview.kind === 'preview'
-      ? {
-          kind: retouchedPreview.kind,
-          digest: retouchedPreview.digest,
-          editedPositions: retouchedPreview.edits.map((e) => ({ position: e.position, paragraph: e.paragraph })),
-          preservedCount: retouchedPreview.preserved.length,
-        }
-      : retouchedPreview;
-
   return {
     projectId: selection.projectId,
     runRef: selection.runRef,
@@ -263,7 +252,7 @@ export async function inspectThreeWayRevision(
     applicable: true,
     derivedFrom: plan.derivedFrom,
     layoutCounts: layoutMeta,
-    retouchedPreview: formattedPreview,
+    retouchedPreview,
     nativeStage: revisionSummary(ledger?.stages.three_way_revision),
     nativeLayoutVerified: hasVerifiedNativeLayout(ledger, true),
     publicationApproved: false,

@@ -32,6 +32,20 @@ export function validFixedPageReservations(policy: FixedPageSelection): boolean 
   return true;
 }
 
+function anchoredPage(asset: NonNullable<Policy['fixedPageAssets']>[number], physicalPages: number): number {
+  if (asset.pageAnchor === 'last-page') return physicalPages;
+  if (asset.pageAnchor === 'inside-back-cover') return physicalPages - 1;
+  return asset.page;
+}
+
+function outOfRange(page: number, physicalPages: number) {
+  return page < 1 || page > physicalPages;
+}
+
+function hasFixedTargetConflict(page: number, physicalPages: number, used: Set<number>, pinned: Set<number>) {
+  return outOfRange(page, physicalPages) || used.has(page) || pinned.has(page);
+}
+
 // Keep planned slots for structural scheduling. Only the measured document
 // determines end-relative targets. Free all moving slots before checking overlaps.
 export function inspectFinalFixedPages(policy: FixedPageSelection, physicalPages: number) {
@@ -45,14 +59,13 @@ export function inspectFinalFixedPages(policy: FixedPageSelection, physicalPages
   const assets = valid ? policy.fixedPageAssets ?? [] : [];
   for (const asset of assets) used.delete(asset.page);
   const rows = assets.map(asset => {
-    const page = asset.pageAnchor === 'last-page' ? physicalPages :
-      asset.pageAnchor === 'inside-back-cover' ? physicalPages - 1 : asset.page;
-    if (page < 1 || page > physicalPages || used.has(page) || pinned.has(page)) issues.add('FIXED_PAGE_TARGET_CONFLICT');
+    const page = anchoredPage(asset, physicalPages);
+    if (hasFixedTargetConflict(page, physicalPages, used, pinned)) issues.add('FIXED_PAGE_TARGET_CONFLICT');
     if (page !== asset.page) shiftedFixedPages.push({ plannedPage: asset.page, physicalPage: page });
     used.add(page);
     return { ...asset, page };
   });
-  if ([...used].some(page => page < 1 || page > physicalPages)) issues.add('RESERVED_PAGE_ABSENT');
+  if ([...used].some(page => outOfRange(page, physicalPages))) issues.add('RESERVED_PAGE_ABSENT');
   return { rows, reservedPages: [...used].sort((a, b) => a - b), issues: [...issues], shiftedFixedPages };
 }
 
@@ -86,37 +99,33 @@ interface SlotSearchContext {
   blocked: ReadonlySet<number>;
 }
 
-function hasInvalidFixedStarts(
-  fixed: ReadonlyMap<number, number>,
-  items: readonly PlanArticle[],
-  budget: number,
-): boolean {
-  for (const [pos, page] of fixed) {
-    if (page > budget || !items.some((a) => a.position === pos)) return true;
-  }
-  return false;
+function invalidArticle({ position, estimatedPages: { min, max } }: PlanArticle, i: number): boolean {
+  return position !== i + 1 || !Number.isSafeInteger(min) || !Number.isSafeInteger(max) || min < 1 || min > max;
 }
 
-function hasInvalidPlanStructure(budget: number, items: readonly PlanArticle[]): boolean {
-  const invalidBudget = budget > 2000 || budget < 1;
-  const invalidItemCount = items.length === 0 || items.length > 100;
-  if (invalidBudget || invalidItemCount) return true;
-  if (new Set(items.map((item) => item.position)).size !== items.length) return true;
-  return items.some((item) => item.estimatedPages.min > item.estimatedPages.max);
+function planStructureConflict(budget: number, items: readonly PlanArticle[]): string | null {
+  if (!Number.isSafeInteger(budget) || outOfRange(budget, 2000)) return 'targetPageBudget must be 1..2000';
+  if (outOfRange(items.length, 100)) return 'expected 1..100 selected articles';
+  const ids = items.map(item => item.articleId).filter(id => id !== undefined);
+  if (new Set(ids).size !== ids.length) return 'each articleId must occur exactly once';
+  return items.some(invalidArticle) ? 'positions must run from 1..N with positive min <= max estimates' : null;
 }
 
-function hasInvalidReservationsOrPlan(
+function reservationConflict(
   budget: number,
   items: readonly PlanArticle[],
   policy: Policy,
   maps: { fixed: ReadonlyMap<number, number>; blocked: ReadonlySet<number> },
-): boolean {
-  if (hasInvalidPlanStructure(budget, items)) return true;
-  if (maps.fixed.size !== policy.fixedStarts.length || maps.blocked.size !== policy.reservedPages.length) {
-    return true;
+): string | null {
+  if (!validFixedPageReservations(policy)) return 'each fixed asset needs a distinct reserved page and unique relative anchor';
+  if (maps.fixed.size !== policy.fixedStarts.length) return 'an article cannot have multiple fixed starts';
+  const outside = [...maps.blocked].find(page => outOfRange(page, budget));
+  if (outside !== undefined) return `reserved page ${outside} outside targetPageBudget=${budget}`;
+  for (const [position, page] of maps.fixed) {
+    if (outOfRange(position, items.length)) return `no article at fixedStart position=${position}`;
+    if (outOfRange(page, budget)) return `fixedStart page ${page} outside targetPageBudget=${budget}`;
   }
-  if ([...maps.blocked].some((p) => p > budget)) return true;
-  return hasInvalidFixedStarts(maps.fixed, items, budget);
+  return null;
 }
 
 function hasStartParityMismatch(start: number, parity: SectionConstraint['startPageParity']): boolean {
@@ -194,42 +203,48 @@ function findContiguousSlot(ctx: SlotSearchContext): { spans: Span[]; after: num
 function computeGroupLength(
   section: SectionConstraint | undefined,
   required: number,
-  budget: number,
 ): { length: number; withinLimits: boolean } {
   const length = section?.fixedPageCount ?? Math.max(section?.minPageBudget ?? 0, required);
   const withinLimits =
     required <= length &&
-    length <= (section?.maxPageBudget ?? budget) &&
+    length <= (section?.maxPageBudget ?? Infinity) &&
     length >= (section?.minPageBudget ?? 0);
   return { length, withinLimits };
 }
 
-function collectLockedStartRules(ctx: SlotSearchContext): string[] {
-  const lockedStart = ctx.section?.lockedStartPage;
-  if (lockedStart === undefined) return [];
+function startRules(ctx: SlotSearchContext, key: string, page?: number): string[] {
+  if (page === undefined) return [];
   const rules: string[] = [];
-  if (hasStartParityMismatch(lockedStart, ctx.section?.startPageParity)) {
-    rules.push(`lockedStartPage=${lockedStart} conflicts with startPageParity=${ctx.section?.startPageParity}`);
+  if (hasStartParityMismatch(page, ctx.section?.startPageParity)) {
+    rules.push(`${key}=${page} conflicts with startPageParity=${ctx.section?.startPageParity}`);
   }
-  if (lockedStart < ctx.cursor) {
-    rules.push(`lockedStartPage=${lockedStart} precedes current cursor=${ctx.cursor}`);
-  }
+  if (page < ctx.cursor) rules.push(`${key}=${page} precedes current cursor=${ctx.cursor}`);
   return rules;
 }
 
 function collectSlotRules(ctx: SlotSearchContext, page: number): string[] {
-  const rules = collectLockedStartRules(ctx);
-  if (rangeHasBlockedPage(page, Math.min(ctx.budget + 1, page + ctx.length), ctx.blocked)) {
-    rules.push(`slot [${page}..${page + ctx.length - 1}] overlaps reserved ad/fixed pages`);
+  const lock = ctx.section?.lockedStartPage;
+  const pin = ctx.fixed.get(ctx.group[0]!.position);
+  const rules = [...startRules(ctx, 'lockedStartPage', lock), ...startRules(ctx, 'fixedStart', pin)];
+  if (lock && pin && lock !== pin) rules.push(`lockedStartPage=${lock} conflicts with fixedStart=${pin}`);
+  const blocked = [...ctx.blocked].filter(p => p >= page && p < page + ctx.length).sort((a, b) => a - b);
+  if (blocked.length) {
+    rules.push(`slot [${page}..${page + ctx.length - 1}] overlaps reserved pages ${blocked.slice(0, 8).join(', ')}`);
   }
   if (page + ctx.length - 1 > ctx.budget) {
     rules.push(`required span (${ctx.length}p starting at p.${page}) exceeds targetPageBudget=${ctx.budget}`);
   }
-  const fixedConflict = ctx.group.find((a) => ctx.fixed.has(a.position));
-  if (fixedConflict) {
-    rules.push(`fixedStart(position=${fixedConflict.position}, page=${ctx.fixed.get(fixedConflict.position)}) cannot align contiguously`);
-  }
+  rules.push(...fixedStartRules(ctx));
   return rules.length > 0 ? rules : [`no contiguous ${ctx.length}-page window fits remaining non-reserved pages`];
+}
+
+function fixedStartRules(ctx: SlotSearchContext): string[] {
+  const pins = ctx.group.filter(item => ctx.fixed.has(item.position));
+  const item = pins.find(article => ctx.blocked.has(ctx.fixed.get(article.position)!)) ?? pins[0];
+  if (!item) return [];
+  const page = ctx.fixed.get(item.position)!;
+  const cause = ctx.blocked.has(page) ? 'is reserved' : 'cannot align contiguously';
+  return [`fixedStart(position=${item.position}, page=${page}) ${cause}`];
 }
 
 function diagnoseNoContiguousSlot(ctx: SlotSearchContext): Conflict {
@@ -247,29 +262,45 @@ function diagnoseNoContiguousSlot(ctx: SlotSearchContext): Conflict {
   };
 }
 
+function pageDemand(items: readonly PlanArticle[], sections: readonly SectionConstraint[], policy: Policy) {
+  const demands = new Map<string, number>();
+  let articleDemand = 0;
+  for (const item of items) {
+    const pages = policy.scenario === 'compact' ? item.estimatedPages.min : item.estimatedPages.max;
+    articleDemand += pages;
+    if (item.sectionId) demands.set(item.sectionId, (demands.get(item.sectionId) ?? 0) + pages);
+  }
+  const minimumPadding = sections.reduce((sum, section) => sum +
+    Math.max(0, (section.fixedPageCount ?? section.minPageBudget ?? 0) - (demands.get(section.sectionId) ?? 0)), 0);
+  return { articleDemand, minimumPadding };
+}
+
 function buildPlanPagesResult(
   policy: Policy,
   budget: number,
   blockedCount: number,
-  state: { items: readonly PlanArticle[]; spans: Span[]; conflicts: Conflict[] },
+  state: { items: readonly PlanArticle[]; spans: Span[]; conflicts: Conflict[];
+    sections?: readonly SectionConstraint[]; sectionPadding?: number; lastSectionPage?: number },
 ) {
   const allocated = state.spans.reduce((n, x) => n + x.end - x.start + 1, 0);
   const complete = state.spans.length === state.items.length && !state.conflicts.length && state.items.length > 0;
   const end = state.spans.at(-1)?.end ?? 0;
   const trailingReservations = policy.reservedPages.filter((page) => page > end).length;
-  const articleDemand = state.items.reduce((sum, item) =>
-    sum + (policy.scenario === 'compact' ? item.estimatedPages.min : item.estimatedPages.max), 0);
+  const { articleDemand, minimumPadding } = pageDemand(state.items, state.sections ?? [], policy);
+  const padding = state.sectionPadding ?? 0;
   return {
     cost: {
       articleDemand,
-      minimumShortfall: Math.max(0, articleDemand + blockedCount - budget),
-      unassignedNonReserved: complete ? budget - blockedCount - allocated : null,
+      minimumShortfall: Math.max(0, articleDemand + minimumPadding + blockedCount - budget),
+      unassignedNonReserved: complete ? budget - blockedCount - allocated - padding : null,
       gapsBeforeLastArticle: complete ? end - allocated - (blockedCount - trailingReservations) : null,
     },
     evidence: 'heuristic-unmeasured' as const,
     scenario: policy.scenario,
     budget,
     reserved: blockedCount,
+    sectionPaddingPages: complete ? padding : null,
+    lastCommittedPage: complete ? Math.max(state.lastSectionPage ?? end, ...policy.reservedPages) : null,
     allocated,
     complete,
     unplaced: state.items.length - state.spans.length,
@@ -287,8 +318,9 @@ function collectNextSectionGroup(
 ): { nextIndex: number; group: PlanArticle[]; section: SectionConstraint | undefined; conflict: Conflict | null } {
   const first = items[startIndex]!;
   const id = first.sectionId;
-  const section = id ? sectionMap.get(id) : undefined;
-  if (id && (!section || seen.has(id))) {
+  if (!id) return { nextIndex: startIndex + 1, group: [first], section: undefined, conflict: null };
+  const section = sectionMap.get(id);
+  if (!section || seen.has(id)) {
     return {
       nextIndex: startIndex,
       group: [],
@@ -297,14 +329,15 @@ function collectNextSectionGroup(
         code: 'UNKNOWN_OR_DISCONTIGUOUS_SECTION',
         position: first.position,
         sectionId: id,
-        conflictingRules: [`sectionId=${id} is unknown or split across non-contiguous articles`],
+        conflictingRules: ['sectionId is unknown or split across non-contiguous articles'],
         message: `Article ${first.position} references unknown or discontiguous section "${id}".`,
+        suggestedResolution: 'Check section membership and keep section articles together.',
       },
     };
   }
-  if (id) seen.add(id);
+  seen.add(id);
   let endIndex = startIndex + 1;
-  while (id && endIndex < items.length && items[endIndex]!.sectionId === id) endIndex++;
+  while (items[endIndex]?.sectionId === id) endIndex++;
   return { nextIndex: endIndex, group: items.slice(startIndex, endIndex), section, conflict: null };
 }
 
@@ -321,7 +354,7 @@ function scheduleSectionGroup(ctx: {
   const position = group[0]!.position;
   const sizes = group.map((a) => (policy.scenario === 'compact' ? a.estimatedPages.min : a.estimatedPages.max));
   const required = sizes.reduce((a, b) => a + b, 0);
-  const { length, withinLimits } = computeGroupLength(section, required, budget);
+  const { length, withinLimits } = computeGroupLength(section, required);
   if (!withinLimits) {
     return {
       spans: [],
@@ -354,6 +387,7 @@ function buildSectionOrderConflict(
     ...(section?.sectionId ? { sectionId: section.sectionId } : {}),
     conflictingRules: [`orderIndex=${order} <= prior orderIndex=${lastOrder}`],
     message: `Section "${section?.sectionLabel ?? section?.sectionId}" orderIndex (${order}) precedes or collides with prior section (${lastOrder}).`,
+    suggestedResolution: 'Align section order with the saved article positions.',
   };
 }
 
@@ -364,13 +398,14 @@ function scheduleAllGroups(params: {
   budget: number;
   fixed: ReadonlyMap<number, number>;
   blocked: ReadonlySet<number>;
-}): { spans: Span[]; conflicts: Conflict[]; seen: Set<string> } {
+}) {
   const { items, sectionMap, policy, budget, fixed, blocked } = params;
   const spans: Span[] = [];
   const conflicts: Conflict[] = [];
   const seen = new Set<string>();
   let lastOrder = -1;
   let cursor = 1;
+  let sectionPadding = 0;
 
   for (let i = 0; i < items.length;) {
     const nextGroup = collectNextSectionGroup(items, i, sectionMap, seen);
@@ -383,11 +418,13 @@ function scheduleAllGroups(params: {
     if (order !== undefined) lastOrder = order;
     const scheduled = scheduleSectionGroup({ group: nextGroup.group, section: nextGroup.section, policy, budget, cursor, fixed, blocked });
     if (scheduled.conflict) { conflicts.push(scheduled.conflict); break; }
+    const articlePages = scheduled.spans.reduce((n, span) => n + span.end - span.start + 1, 0);
+    sectionPadding += scheduled.after - scheduled.spans[0]!.start - articlePages;
     spans.push(...scheduled.spans);
     cursor = scheduled.after;
     i = nextGroup.nextIndex;
   }
-  return { spans, conflicts, seen };
+  return { spans, conflicts, seen, sectionPadding, lastSectionPage: cursor - 1 };
 }
 
 // Reserve physical pages before allocating contiguous article spans. Never silently defer a story.
@@ -398,14 +435,16 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
   const fixed = new Map(policy.fixedStarts.map((p) => [p.position, p.page]));
   const blocked = new Set(policy.reservedPages);
 
-  if (!validFixedPageReservations(policy) || hasInvalidReservationsOrPlan(budget, items, policy, { fixed, blocked })) {
+  const problem = planStructureConflict(budget, items) ?? reservationConflict(budget, items, policy, { fixed, blocked });
+  if (problem) {
     return buildPlanPagesResult(policy, budget, blocked.size, {
       items,
       spans: [],
       conflicts: [{
         code: 'INVALID_RESERVATIONS_OR_PLAN',
-        conflictingRules: ['reservedPages/fixedStarts out of budget, duplicate positions, or min > max estimates'],
+        conflictingRules: [problem],
         message: 'Issue plan or page reservation policy contains invalid bounds or duplicate positions.',
+        suggestedResolution: 'Check article identities and positions, page ranges, reservation slots and fixed asset anchors.',
       }],
     });
   }
@@ -415,11 +454,12 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
     return buildPlanPagesResult(policy, budget, blocked.size, {
       items,
       spans: [],
-      conflicts: [{ code: 'DUPLICATE_SECTION_ID', message: 'Duplicate sectionId in sectionConstraints.' }],
+      conflicts: [{ code: 'DUPLICATE_SECTION_ID', message: 'Duplicate sectionId in sectionConstraints.',
+        suggestedResolution: 'Use a unique stable identifier per section.' }],
     });
   }
 
-  const { spans, conflicts, seen } = scheduleAllGroups({ items, sectionMap, policy, budget, fixed, blocked });
+  const { spans, conflicts, seen, sectionPadding, lastSectionPage } = scheduleAllGroups({ items, sectionMap, policy, budget, fixed, blocked });
   for (const s of sections) {
     if (!seen.has(s.sectionId)) {
       conflicts.push({
@@ -427,8 +467,9 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
         page: s.lockedStartPage,
         sectionId: s.sectionId,
         message: `Section "${s.sectionLabel}" has no scheduled articles.`,
+        suggestedResolution: 'Resolve earlier placement conflicts and check section membership.',
       });
     }
   }
-  return buildPlanPagesResult(policy, budget, blocked.size, { items, spans, conflicts });
+  return buildPlanPagesResult(policy, budget, blocked.size, { items, spans, conflicts, sections, sectionPadding, lastSectionPage });
 }
