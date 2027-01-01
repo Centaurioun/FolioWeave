@@ -21,9 +21,18 @@ function descendants(nodes:Node[]) {
   }
   return all;
 }
+function isExternalTargetMode(node:Node) {
+  const mode=attr(node,'TargetMode').trim().toLowerCase();
+  return Boolean(mode) && mode!=='internal';
+}
+function isUnsafeTarget(target:string) {
+  if(!target || target.startsWith('/')) return true;
+  if(/[:%\\?#]/.test(target)) return true;
+  return target.split('/').includes('..');
+}
 function localTarget(node:Node,folder:string,entries:Entries) {
   const target=attr(node,'Target');
-  if(attr(node,'TargetMode')==='External'||/[:%\\?#]/.test(target)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
+  if(isExternalTargetMode(node) || isUnsafeTarget(target)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
   const path=posix.join(folder,target);
   if(!entries.has(path)) throw Error('WORD_PRINT_RELATIONSHIP_REVIEW');
   return path;
@@ -45,7 +54,8 @@ function asset(node:Node|undefined,rels:Map<string,string>,entries:Entries) {
   if(!data) throw Error('WORD_PRINT_MEDIA_MISSING');
   return {path,digest:sha256Hex(data)};
 }
-function preview(n:Node,rels:Map<string,string>,entries:Entries,audit:Audit) {
+function preview(n:Node,ctx:Context) {
+  const {rels,entries,audit,consumedOleObjects}=ctx;
   const shape=children(n).filter(c=>tag(c)==='v:shape');
   const objects=children(n).filter(c=>tag(c)==='o:OLEObject');
   if(children(n).length!==2) throw Error('WORD_PRINT_OBJECT_REVIEW');
@@ -54,6 +64,7 @@ function preview(n:Node,rels:Map<string,string>,entries:Entries,audit:Audit) {
   if(images.length!==1||attr(objects[0],'Type')!=='Embed') throw Error('WORD_PRINT_PREVIEW_REQUIRED');
   const source=asset(objects[0],rels,entries), image=asset(images[0],rels,entries);
   if(!source.path.startsWith('word/embeddings/')||!image.path.startsWith('word/media/')) throw Error('WORD_PRINT_OBJECT_PATH');
+  consumedOleObjects.add(objects[0]);
   audit.objects.push({source:source.digest,preview:image.digest});
   delete n['w:object'];
   delete n[':@'];
@@ -65,19 +76,41 @@ function field(instr:string,audit:Audit) {
     throw Error('WORD_PRINT_FIELD_REVIEW');
   audit.fields.push(kind);
 }
-type Context={entries:Entries;audit:Audit;rels:Map<string,string>;note:boolean};
-const held=new Set(['w:altChunk','w:ins','w:del','w:moveFrom','w:moveTo','w:subDoc','w:control']);
+type Context={entries:Entries;audit:Audit;rels:Map<string,string>;note:boolean;consumedOleObjects:WeakSet<Node>};
+const held=new Set([
+  'w:altChunk','w:ins','w:del','w:moveFrom','w:moveTo','w:subDoc','w:control',
+  'w:attachedTemplate','w:mailMerge','w:dataSource','w:odso','w:sourceFileName','w:fldData',
+]);
+const externalRefAttrs=new Set(['href','src','link']);
+function isExternalRefAttrKey(rawKey:string) {
+  const key=rawKey.startsWith('@_')?rawKey.slice(2):rawKey;
+  const lower=key.toLowerCase();
+  if(lower==='xmlns' || lower.startsWith('xmlns:')) return false;
+  const colon=lower.lastIndexOf(':');
+  const local=colon>=0?lower.slice(colon+1):lower;
+  return externalRefAttrs.has(local);
+}
 function checkReferences(n:Node) {
-  if(['src','href','r:link'].some(key=>attr(n,key))) throw Error('WORD_PRINT_EXTERNAL_REFERENCE');
+  const attrs=n[':@'];
+  if(!attrs) return;
+  for(const key of Object.keys(attrs)) {
+    if(isExternalRefAttrKey(key)) throw Error('WORD_PRINT_EXTERNAL_REFERENCE');
+  }
+}
+function isOleObjectTag(tagName:string|null) {
+  if(!tagName) return false;
+  const lower=tagName.toLowerCase();
+  return lower==='oleobject' || lower.endsWith(':oleobject');
 }
 
 const mediaTags=new Set(['a:blip','v:imagedata']);
 function inspectNode(n:Node,ctx:Context) {
-  const {note,rels,entries,audit}=ctx;
+  const {note,rels,entries,audit,consumedOleObjects}=ctx;
   const t=tag(n);
   if(held.has(t??'')) throw Error('WORD_PRINT_EDITOR_REVIEW');
   checkReferences(n);
-  if(t==='w:object') preview(n,rels,entries,audit);
+  if(t==='w:object') preview(n,ctx);
+  if(isOleObjectTag(t) && !consumedOleObjects.has(n)) throw Error('WORD_PRINT_OBJECT_REVIEW');
   if(t==='m:oMath') audit.equations++;
   if(t==='w:fldSimple') field(attr(n,'w:instr'),audit);
   if(t==='w:instrText') field(extractDirectText(children(n)),audit);
@@ -88,10 +121,15 @@ function inspectNode(n:Node,ctx:Context) {
   }
 }
 
+const riskyRelType=/(?:^|\/)(oleObject|package|attachedTemplate|hyperlink|subDocument|mailMerge\w*|frame|control|aFChunk|externalLink\w*|vbaProject|vbaData|activeXControl\w*)$/i;
+function isRiskyRelationship(node:Node) {
+  if(isExternalTargetMode(node)) return true;
+  return riskyRelType.test(attr(node,'Type'));
+}
 function stripEmbeddedRelationships(nodes:Node[]) {
   for(const root of nodes) {
     if(tag(root)!=='Relationships') continue;
-    root.Relationships=children(root).filter(n=>!/(oleObject|package)$/.test(attr(n,'Type')));
+    root.Relationships=children(root).filter(n=>!isRiskyRelationship(n));
   }
   return writer.build(nodes);
 }
@@ -126,7 +164,7 @@ export async function printSource(bytes:Buffer) {
     const key=posix.join(posix.dirname(name),'_rels',posix.basename(name)+'.rels');
     const note=/^word\/(foot|end)notes\.xml$/.test(name);
     const rels=maps.get(key)??new Map();
-    out.file(name,packagePart(name,entry.buffer,{entries,audit,rels,note}));
+    out.file(name,packagePart(name,entry.buffer,{entries,audit,rels,note,consumedOleObjects:new WeakSet()}));
   }
   return {bytes:await out.generateAsync({type:'nodebuffer',compression:'DEFLATE'}),audit};
 }
