@@ -42,3 +42,39 @@ export function normalizeStyleName(value: string | null | undefined): string {
 export function collapseStyleName(value: string | null | undefined): string {
   return foldStyleChars(value).replace(/[\s_-]+/g, '');
 }
+
+export type EditorialSlotRole =
+  | 'caption'
+  | 'subtitle'
+  | 'heading'
+  | 'headline'
+  | 'byline'
+  | 'pullQuote'
+  | 'body';
+
+export interface ClassifyEditorialSlotRoleOptions {
+  /** Whether to classify body/text/metin/gövde style names as `'body'`. Defaults to `true`. */
+  includeBody?: boolean;
+}
+
+/**
+ * Classify a paragraph style name into a canonical editorial slot role using
+ * deterministic Turkish-safe normalization (`collapseStyleName`) and strict
+ * specificity precedence (`caption` -> `subtitle` -> `heading` -> `headline`
+ * -> `byline` -> `pullQuote` -> `body`).
+ */
+export function classifyEditorialSlotRole(
+  styleName: string | null | undefined,
+  options?: ClassifyEditorialSlotRoleOptions
+): EditorialSlotRole | null {
+  const normalized = collapseStyleName(styleName);
+  if (!normalized) return null;
+  if (/caption|altyazi|resimalt|fotografalti|cutline/.test(normalized)) return 'caption';
+  if (/subtitle|subhead|dek|deck|spot|altbaslik/.test(normalized)) return 'subtitle';
+  if (/heading|arabaslik/.test(normalized)) return 'heading';
+  if (/headline|title|baslik/.test(normalized)) return 'headline';
+  if (/byline|author|yazar|imza/.test(normalized)) return 'byline';
+  if (/quote|alinti/.test(normalized)) return 'pullQuote';
+  if (options?.includeBody !== false && /body|text|metin|govde/.test(normalized)) return 'body';
+  return null;
+}
