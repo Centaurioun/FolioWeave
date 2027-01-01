@@ -49,6 +49,7 @@ export interface ProposalRouteContext {
   composition: IssueCompositionService;
   actor: ProposalActor;
   fenceToken?: WriterFenceToken;
+  manualOnly?: true;
 }
 
 export function createProposalRouteContext(input: ProposalRouteContext): ProposalRouteContext {
@@ -169,7 +170,7 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     }
     const result = await enqueueProposal(
       ctx.root,
-      { version: 1, requestKey, created: Date.now(), before, action },
+      { version: 1, requestKey, created: Date.now(), before, action, manualOnly: ctx.manualOnly },
       { fenceToken: ctx.fenceToken },
     );
     if (CLOSED_STATES.has(result.state)) return res.status(409).json({ error: 'REVIEW_CLOSED' });
@@ -204,6 +205,7 @@ async function enqueueAndVerifyPendingDigest(
     {
       version: 1,
       requestKey: input.requestKey,
+      manualOnly: ctx.manualOnly,
       before,
       action: input.action,
       created: Date.now(),
@@ -281,7 +283,7 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     const before = proposalBaseline(ctx.repo, action);
     const result = await enqueueProposal(
       ctx.root,
-      { version: 1, requestKey, created: Date.now(), before, action },
+      { version: 1, requestKey, created: Date.now(), before, action, manualOnly: ctx.manualOnly },
       { fenceToken: ctx.fenceToken },
     );
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
@@ -495,6 +497,7 @@ async function processProposalDecision(
 ) {
   const { requestId, decision: choice, typographyDigest } = input.decision;
   const pending = await loadProposal(ctx.root, requestId);
+  if (pending.manualOnly && !ctx.manualOnly) return res.status(409).json({ error: 'MANUAL_REVIEW_REQUIRED' });
   const typography = resolveRequiredTypographyDigest(pending);
   if (choice === 'accept' && typographyDigest !== typography) {
     return res.status(409).json({ error: 'EXPLICIT_TYPOGRAPHY_DECISION_REQUIRED' });
@@ -570,7 +573,16 @@ export function registerProposalRoutes(
   actor: ProposalActor,
   fenceToken?: WriterFenceToken,
 ) {
-  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor, fenceToken };
+  const ctx: ProposalRouteContext = {
+    repo,
+    root,
+    inbox,
+    archive,
+    composition,
+    actor,
+    fenceToken,
+    manualOnly: app.locals.automaticLocal ? undefined : true,
+  };
   if (app.locals.automaticLocal) {
     app.get('/api/editor-proposals/:id/status', async (req, res) => {
       if (!actor(req)) return res.sendStatus(401);
@@ -655,6 +667,10 @@ async function runDrainLocalDraftQueue(
   const entries = await pendingProposals(ctx.root);
   for (const { requestId, proposal } of entries) {
     if (options.shouldStop?.()) break;
+    if (proposal.manualOnly) {
+      summary.skipped += 1;
+      continue;
+    }
     const isExplicitResume =
       options.resumeImport === requestId && proposal.action.kind === 'import_files';
     const retireStale =

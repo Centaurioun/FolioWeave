@@ -273,12 +273,13 @@ export async function parseDocxBuffer(
 
   emitTrailingNotes(state);
 
-  const headlineSeg = state.segments.find((s) => s.role === 'headline') ?? state.segments[0];
+  const headlineSeg = state.segments.find((s) => s.role === 'headline' && s.charCount > 0 && s.text.trim());
   const subtitleSeg = state.segments.find((s) => s.role === 'subtitle') ?? null;
   const bylineSeg = state.segments.find((s) => s.role === 'byline') ?? null;
 
-  const title =
-    headlineSeg?.text?.trim()?.slice(0, 180) || options.fileName.replace(/\.docx$/i, '');
+  // Only the fallback excerpt is bounded. An authored title can be longer.
+  const excerpt = state.segments[0]?.text.trim().slice(0, 180).replace(/[\uD800-\uDBFF]$/u, '');
+  const title = headlineSeg?.text.trim() || excerpt || options.fileName.replace(/\.docx$/i, '');
   const editorialType = inferEditorialType(state.segments);
   const lossAccounting = buildLossAccounting(state, embeddedMediaCount);
 

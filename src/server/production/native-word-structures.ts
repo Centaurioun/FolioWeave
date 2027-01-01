@@ -7,7 +7,6 @@ import { inspectNativeTypography } from '../neon106/word-transfer-xml.ts';
 import { projectNativeWordTextBoxes } from './native-word-text-boxes.ts';
 import { nativeParagraphText, projectWordRuns, reviewRequired } from './native-word-emphasis.ts';
 
-const representedCoverage = new Set(['table', 'footnote', 'note_definition', 'note_marker']);
 const representedFindings = new Set([
   'footnote-reference',
   'unhandled-word-element:w:footnoteRef',
@@ -102,11 +101,26 @@ function assertBoxCoverage(finding: Coverage, boxes: BoxProjection | null) {
   if (finding.positions.some(position => !boxes.boxesByPosition.has(position))) reviewRequired();
 }
 
-function assertCoverage(finding: Coverage, ledger: DocxContentLedger, boxes: BoxProjection | null) {
-  if (representedCoverage.has(finding.kind)) return;
+function assertInlineCoverage(finding: Coverage, ledger: DocxContentLedger, boxes: BoxProjection | null) {
   if (finding.kind !== 'superscript' && finding.kind !== 'subscript') return assertBoxCoverage(finding, boxes);
   const boxCount = finding.part === 'body' ? boxes?.counts.get(finding.kind) ?? 0 : 0;
   if (countVerticalRuns(ledger, finding.part, finding.kind) + boxCount !== finding.count) reviewRequired();
+}
+
+function assertCoverage(findings: readonly Coverage[], ledger: DocxContentLedger, boxes: BoxProjection | null) {
+  const counts = new Map([
+    ['body/table', ledger.blocks.filter(block => block.table).length],
+    ['body/footnote', ledger.blocks.reduce((sum, block) => sum + block.noteReferences.length, 0)],
+    ['footnotes/note_definition', ledger.notes.length],
+    ['footnotes/note_marker', ledger.notes.length],
+  ]);
+  for (const finding of findings) {
+    const key = finding.part + '/' + finding.kind;
+    if (!counts.has(key)) assertInlineCoverage(finding, ledger, boxes);
+    else if (counts.get(key) !== finding.count) reviewRequired();
+    counts.delete(key);
+  }
+  if ([...counts.values()].some(count => count > 0)) reviewRequired();
 }
 
 function isUnmergedCell(cell: SourceCell, column: number) {
@@ -245,6 +259,13 @@ export async function projectNativeWordStructures(
   return (await inspectNativeWordProjection(bytes, artifact, options)).blocks;
 }
 
+function assertSourceEvidence(ledger: DocxContentLedger, artifact: CompiledArticleArtifact) {
+  const fingerprint = ledger.fingerprints.sourceBytesSha256;
+  if (fingerprint !== artifact.compilation.ir.fingerprints.sourceBytesSha256) reviewRequired();
+  if (fingerprint !== artifact.coverage.sourceSha256) reviewRequired();
+  if (artifact.coverage.omittedFragments || artifact.coverage.textBoxes.omitted) reviewRequired();
+}
+
 // The review tool must report only decisions accepted by the same projection as native composition.
 export async function inspectNativeWordProjection(
   bytes: Buffer,
@@ -252,18 +273,20 @@ export async function inspectNativeWordProjection(
   options: { templateTypography?: boolean },
 ) {
   const ledger = await buildDocxContentLedger(bytes);
-  if (ledger.fingerprints.sourceBytesSha256 !== artifact.compilation.ir.fingerprints.sourceBytesSha256) reviewRequired();
+  assertSourceEvidence(ledger, artifact);
+  const { coverage } = artifact;
   const { findings, replacements } = options.templateTypography
     ? await resolveNativeMarginFolios(bytes, artifact.coverage)
     : { findings: artifact.coverage.findings, replacements: [] };
-  const boxes = findings.some(f => f.kind === 'text_box') ? await projectNativeWordTextBoxes(bytes) : null;
+  const hasBoxes = coverage.textBoxes.rows.length > 0 || findings.some(f => f.kind === 'text_box');
+  const boxes = hasBoxes ? await projectNativeWordTextBoxes(bytes, coverage) : null;
   const templateTypography = options.templateTypography === true;
   const ctx: Projection = {
     boxes, templateTypography, typography: await inspectNativeTypography(bytes).catch(reviewRequired),
     notes: new Map(ledger.notes.map(note => [note.id, note])), assignedBoxes: new Set(),
     folioPaths: new Set(replacements.map(row => row.part + '/unmodeled-text')),
   };
-  for (const finding of findings) assertCoverage(finding, ledger, boxes);
+  assertCoverage(findings, ledger, boxes);
   assertSupportedStructure(artifact, ctx);
   return { blocks: projectBlocks(artifact, ledger, ctx), replacements, properties: ctx.typography.properties };
 }
