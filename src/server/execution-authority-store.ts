@@ -186,34 +186,102 @@ function deferredSqliteReadTransaction<T>(params: {
   }
 }
 
-export function openExecutionAuthority(options: OpenExecutionAuthorityOptions) {
-  const mode = validateOpenOptions(options);
-  const isReadWrite = mode === 'read-write';
+function assertInitializable(options: OpenExecutionAuthorityOptions): void {
+  if (!options.initialize) fail('NOT_INITIALIZED');
+  assertWriterFenceToken(options.fenceToken);
+}
+
+function ensureAuthorityPaths(options: OpenExecutionAuthorityOptions): {
+  root: string;
+  path: string;
+  created: boolean;
+  identity: string[];
+} {
   const root = options.dataRoot;
   if (!existsSync(root)) {
-    if (!options.initialize) fail('NOT_INITIALIZED');
-    assertWriterFenceToken(options.fenceToken);
+    assertInitializable(options);
     mkdirSync(root, { recursive: true, mode: 0o700 });
   }
   const rootStat = privateDirectory(root);
   const path = join(root, 'execution-authority-v1.sqlite');
   let created = false;
   if (!existsSync(path)) {
-    if (!options.initialize) fail('NOT_INITIALIZED');
-    assertWriterFenceToken(options.fenceToken);
+    assertInitializable(options);
     // Exclusive creation prevents a second initializer from overwriting a database.
     const fd = openSync(path, 'wx', 0o600);
     closeSync(fd);
     created = true;
   }
   const dbStat = privateDatabase(path);
+  const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
+  return { root, path, created, identity };
+}
+
+function assertWalJournalMode(get: (sql: string) => Row | undefined): void {
+  const journal = get('PRAGMA journal_mode');
+  if (!journal || journal.journal_mode !== 'wal') fail('JOURNAL_MODE');
+}
+
+function initializeNewAuthoritySchema(params: {
+  db: DatabaseSync;
+  identity: string[];
+  fenceToken?: WriterFenceToken;
+}): void {
+  assertWriterFenceToken(params.fenceToken);
+  params.db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
+  try {
+    params.db.exec(SCHEMA);
+    params.db.prepare('INSERT INTO identity VALUES (1,4,?,?,?,?,?,?)').run(...params.identity, randomUUID());
+    assertWriterFenceToken(params.fenceToken);
+    params.db.exec('COMMIT');
+  } catch (e) {
+    try { params.db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+}
+
+function configureAuthorityConnection(params: {
+  db: DatabaseSync;
+  mode: ExecutionAuthorityOpenMode;
+  created: boolean;
+  identity: string[];
+  fenceToken?: WriterFenceToken;
+  verifyIdentity: () => void;
+  get: (sql: string) => Row | undefined;
+}): void {
+  if (params.mode === 'immutable-read-only') {
+    params.db.exec('PRAGMA query_only=ON;');
+    params.verifyIdentity();
+    return;
+  }
+  if (params.mode === 'read-only') {
+    params.db.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON;');
+    params.verifyIdentity();
+    assertWalJournalMode(params.get);
+    return;
+  }
+  params.db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
+  if (params.created) {
+    initializeNewAuthoritySchema(params);
+  } else {
+    // Verify identity before changing persistent journal settings.
+    params.verifyIdentity();
+    assertWalJournalMode(params.get);
+  }
+  params.verifyIdentity();
+  if (params.get('PRAGMA synchronous')?.synchronous !== 2) fail('SYNC_MODE');
+}
+
+export function openExecutionAuthority(options: OpenExecutionAuthorityOptions) {
+  const mode = validateOpenOptions(options);
+  const isReadWrite = mode === 'read-write';
+  const { root, path, created, identity } = ensureAuthorityPaths(options);
   const db = openAuthorityDatabase(path, mode);
   let closed = false;
   let poisoned = false;
   const now = () => timestamp((options.now ?? Date.now)());
   const get = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).get(...args) as Row | undefined;
   const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
-  const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
   function verifyIdentity() {
     if (mode === 'immutable-read-only') assertNoUncheckpointedWal(path);
     const r = privateDirectory(root), d = privateDatabase(path);
@@ -225,34 +293,7 @@ export function openExecutionAuthority(options: OpenExecutionAuthorityOptions) {
         typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
   }
   try {
-    if (isReadWrite) {
-      db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
-      if (created) {
-        assertWriterFenceToken(options.fenceToken);
-        db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
-        try {
-          db.exec(SCHEMA);
-          run('INSERT INTO identity VALUES (1,4,?,?,?,?,?,?)', ...identity, randomUUID());
-          assertWriterFenceToken(options.fenceToken);
-          db.exec('COMMIT');
-        } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-      } else {
-        // Verify identity before changing persistent journal settings.
-        verifyIdentity();
-        const journal = get('PRAGMA journal_mode');
-        if (!journal || journal.journal_mode !== 'wal') fail('JOURNAL_MODE');
-      }
-      verifyIdentity();
-      if (get('PRAGMA synchronous')?.synchronous !== 2) fail('SYNC_MODE');
-    } else if (mode === 'read-only') {
-      db.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON;');
-      verifyIdentity();
-      const journal = get('PRAGMA journal_mode');
-      if (!journal || journal.journal_mode !== 'wal') fail('JOURNAL_MODE');
-    } else {
-      db.exec('PRAGMA query_only=ON;');
-      verifyIdentity();
-    }
+    configureAuthorityConnection({ db, mode, created, identity, fenceToken: options.fenceToken, verifyIdentity, get });
   } catch (e) { db.close(); throw e; }
 
   function transaction<T>(fn: () => T): T {
