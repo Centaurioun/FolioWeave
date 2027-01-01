@@ -267,16 +267,25 @@ test('per-boot capability token is required on GET and POST API routes including
   assert.equal(consent.status, 201, consent.body);
 });
 
-test('API capability guard matches Express case-insensitive routes before dispatch', async (t) => {
+test('API capability guard matches canonical routes and rejects non-canonical /API prefixes at the edge', async (t) => {
   const f = await startFixture(t);
-  const routeCases = ['/api/projects', '/API/projects', '/Api/Projects', '/aPi/projects', '/API/PROJECTS/', '/API/projects?view=synthetic'];
-  const apiRoot = await sendRawHttp(f.port, {
-    method: 'GET', path: '/API', headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
-  });
-  assert.equal(apiRoot.status, 403, 'case-insensitive bare API root must remain guarded');
-  assert.equal(JSON.parse(apiRoot.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+  const canonicalRouteCases = ['/api/projects', '/api/PROJECTS/', '/api/projects?view=synthetic'];
+  const nonCanonicalPrefixCases = ['/API', '/API/projects', '/Api/Projects', '/aPi/projects', '/API/PROJECTS/', '/API/projects?view=synthetic'];
 
-  for (const routePath of routeCases) {
+  const headerVariants: Array<Record<string, string>> = [
+    { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+    { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin', [LOCAL_API_TOKEN_HEADER]: f.token },
+  ];
+  for (const routePath of nonCanonicalPrefixCases) {
+    for (const headers of headerVariants) {
+      const res = await sendRawHttp(f.port, { method: 'GET', path: routePath, headers });
+      assert.equal(res.status, 400, `${routePath} non-canonical /api prefix must be rejected at the edge`);
+      assert.equal(res.headers['cache-control'], 'no-store');
+      assert.equal(JSON.parse(res.body).error, 'API_PATH_CASE_INVALID');
+    }
+  }
+
+  for (const routePath of canonicalRouteCases) {
     const missing = await sendRawHttp(f.port, {
       method: 'GET', path: routePath,
       headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
@@ -304,44 +313,60 @@ test('API capability guard matches Express case-insensitive routes before dispat
   }
 
   const projectCount = f.repository.listProjects().length;
-  for (const routePath of routeCases) {
+  for (const routePath of [...canonicalRouteCases, ...nonCanonicalPrefixCases]) {
     const denied = await sendRawHttp(f.port, {
       method: 'POST', path: routePath,
       headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ name: 'Synthetic unauthorized route test', publicationTitle: 'Synthetic' }),
     });
-    assert.equal(denied.status, 403, `${routePath} mutation without token must be denied`);
+    const expectedStatus = routePath.startsWith('/api') ? 403 : 400;
+    assert.equal(denied.status, expectedStatus, `${routePath} mutation without token must be denied`);
   }
   assert.equal(f.repository.listProjects().length, projectCount, 'denied route variants must not create a project');
 
   const callback = await sendRawHttp(f.port, {
-    method: 'POST', path: '/API/native-channel/report',
+    method: 'POST', path: '/api/NATIVE-CHANNEL/REPORT',
     headers: { Host: f.host, Origin: f.origin, 'Content-Type': 'application/json' },
     body: '{}',
   });
-  assert.equal(callback.status, 409, 'case-insensitive bearer callback route must reach its own credential gate');
+  assert.equal(callback.status, 409, 'canonical /api bearer callback route must reach its own credential gate');
   assert.equal(JSON.parse(callback.body).error, 'NATIVE_CHANNEL_REPORT_REFUSED');
 
   const discoveryPreflight = await sendRawHttp(f.port, {
-    method: 'OPTIONS', path: '/API/NATIVE-DISCOVERY/REPORT',
+    method: 'OPTIONS', path: '/api/NATIVE-DISCOVERY/REPORT',
     headers: { Host: f.host, Origin: f.origin },
   });
-  assert.equal(discoveryPreflight.status, 405, 'the exact case-insensitive discovery OPTIONS exception must reach its own refusal handler');
+  assert.equal(discoveryPreflight.status, 405, 'canonical /api discovery OPTIONS exception must reach its own refusal handler');
   assert.equal(JSON.parse(discoveryPreflight.body).error, 'NATIVE_DISCOVERY_PREFLIGHT_NOT_SUPPORTED');
 
   const nonExceptionMethod = await sendRawHttp(f.port, {
-    method: 'GET', path: '/API/native-channel/report',
+    method: 'GET', path: '/api/NATIVE-CHANNEL/REPORT',
     headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
   });
   assert.equal(nonExceptionMethod.status, 403, 'methods outside the bearer callback exception still require the API token');
   assert.equal(JSON.parse(nonExceptionMethod.body).error, 'LOCAL_API_TOKEN_REQUIRED');
 
   const discoveryNonExceptionMethod = await sendRawHttp(f.port, {
-    method: 'GET', path: '/API/NATIVE-DISCOVERY/REPORT',
+    method: 'GET', path: '/api/NATIVE-DISCOVERY/REPORT',
     headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
   });
   assert.equal(discoveryNonExceptionMethod.status, 403, 'discovery methods outside POST/OPTIONS still require the API token');
   assert.equal(JSON.parse(discoveryNonExceptionMethod.body).error, 'LOCAL_API_TOKEN_REQUIRED');
+
+  for (const [method, badPath] of [
+    ['POST', '/API/native-channel/report'],
+    ['OPTIONS', '/API/NATIVE-DISCOVERY/REPORT'],
+    ['GET', '/API/native-channel/report'],
+    ['GET', '/API/NATIVE-DISCOVERY/REPORT'],
+  ] as const) {
+    const res = await sendRawHttp(f.port, {
+      method,
+      path: badPath,
+      headers: { Host: f.host, Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' },
+    });
+    assert.equal(res.status, 400, `${method} ${badPath} non-canonical prefix must return 400`);
+    assert.equal(JSON.parse(res.body).error, 'API_PATH_CASE_INVALID');
+  }
 });
 
 test('host, cross-site Referer, cross-site Origin, and duplicate headers are rejected with 403 even with a valid token', async (t) => {
@@ -658,19 +683,27 @@ test('inline file downloads set X-Content-Type-Options: nosniff and Content-Secu
   assert.equal(cookieInlineRes.headers['x-content-type-options'], 'nosniff');
   assert.equal(cookieInlineRes.headers['content-security-policy'], "default-src 'none'; sandbox");
 
-  const mixedCaseDownloadPath = `/API/FILES/${encodeURIComponent(ingested.file.fileId)}/DOWNLOAD?inline=1`;
+  const mixedCaseSubpath = `/api/FILES/${encodeURIComponent(ingested.file.fileId)}/DOWNLOAD?inline=1`;
   const mixedCaseWithoutCookie = await sendRawHttp(f.port, {
-    method: 'GET', path: mixedCaseDownloadPath,
+    method: 'GET', path: mixedCaseSubpath,
     headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin' },
   });
-  assert.equal(mixedCaseWithoutCookie.status, 403, 'mixed-case download route must still require its download capability');
+  assert.equal(mixedCaseWithoutCookie.status, 403, 'mixed-case download sub-path must still require its download capability');
   const mixedCaseWithCookie = await sendRawHttp(f.port, {
-    method: 'GET', path: mixedCaseDownloadPath,
+    method: 'GET', path: mixedCaseSubpath,
     headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', Cookie: cookiePair },
   });
-  assert.equal(mixedCaseWithCookie.status, 200, 'mixed-case route must preserve the existing browser-download cookie contract');
+  assert.equal(mixedCaseWithCookie.status, 200, 'canonical /api mixed-case sub-path must preserve the existing browser-download cookie contract');
   assert.equal(mixedCaseWithCookie.headers['content-type'], 'application/pdf');
   assert.equal(mixedCaseWithCookie.headers['x-content-type-options'], 'nosniff');
   assert.equal(mixedCaseWithCookie.headers['content-security-policy'], "default-src 'none'; sandbox");
   assert.match(mixedCaseWithCookie.body, /^%PDF-/);
+
+  const nonCanonicalDownloadPath = `/API/FILES/${encodeURIComponent(ingested.file.fileId)}/DOWNLOAD?inline=1`;
+  const nonCanonicalDownload = await sendRawHttp(f.port, {
+    method: 'GET', path: nonCanonicalDownloadPath,
+    headers: { Host: f.host, 'Sec-Fetch-Site': 'same-origin', Cookie: cookiePair },
+  });
+  assert.equal(nonCanonicalDownload.status, 400, 'non-canonical /API prefix download route must be rejected at the edge');
+  assert.equal(JSON.parse(nonCanonicalDownload.body).error, 'API_PATH_CASE_INVALID');
 });

@@ -26,6 +26,7 @@ export interface IssuePlanArticleRowProps {
   isBusy: boolean;
   isSaving: boolean;
   externalPlanChanged: boolean;
+  isContinuationTarget?: boolean;
   onSectionLabelChange: (index: number, sectionLabel: string) => void;
   onSectionChange: (index: number, sectionId: string) => void;
   onOpenReassignMembershipDialog: (articleId: string) => void;
@@ -57,6 +58,7 @@ export const IssuePlanArticleRow: React.FC<IssuePlanArticleRowProps> = ({
   isBusy,
   isSaving,
   externalPlanChanged,
+  isContinuationTarget = false,
   onSectionLabelChange,
   onSectionChange,
   onOpenReassignMembershipDialog,
@@ -86,7 +88,13 @@ export const IssuePlanArticleRow: React.FC<IssuePlanArticleRowProps> = ({
       : null;
 
   return (
-    <tr className="hover:bg-[#FBF9F5]">
+    <tr
+      className={
+        isContinuationTarget
+          ? 'bg-[#FFFBEB] hover:bg-[#FEF3C7]'
+          : 'hover:bg-[#FBF9F5]'
+      }
+    >
       <td className="py-3 px-3 font-mono tabular-nums font-semibold text-[#1C1917] align-top whitespace-nowrap">
         #{item.position}
         {item.locked && <span className="ml-1.5 text-[#9A3412]">[Kilitli]</span>}

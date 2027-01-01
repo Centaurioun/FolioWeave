@@ -5,12 +5,11 @@ import {
   SCHEMA_VERSION,
   StoryContinuationPlanningResultSchema,
   type IdmlInspectionReport,
-  type LockedArticleConstraint,
   type StoryContinuationPlanningResult,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../../packages/idml-core/src/index.ts';
-import { UNASSIGNED_ARCHETYPE_ID, planWholeIssue } from '../../packages/issue-planner/src/index.ts';
+import { projectWholeIssueScheduleFromPlan } from '../../packages/issue-planner/src/index.ts';
 import { analyzeStoryFlows, planStoryContinuation } from '../../packages/story-flow/src/index.ts';
 import {
   createProjectDesignDnaPlanningContext,
@@ -53,43 +52,6 @@ export class StoryFlowServiceError extends Error {
 const digestBytes = (bytes: Buffer): string =>
   crypto.createHash('sha256').update(bytes).digest('hex');
 
-function shouldRestoreValidatedActiveEraCandidates(
-  placement: ReturnType<typeof planWholeIssue>['placements'][number],
-  planned: VersionedIssuePlan['articles'][number] | undefined,
-): planned is VersionedIssuePlan['articles'][number] {
-  if (!planned || planned.locked) return false;
-  const isUnassigned =
-    placement.archetypeCandidates.length === 1 &&
-    placement.archetypeCandidates[0] === UNASSIGNED_ARCHETYPE_ID;
-  if (!isUnassigned) return false;
-  return (
-    planned.archetypeCandidates.length > 0 &&
-    !planned.archetypeCandidates.includes(UNASSIGNED_ARCHETYPE_ID)
-  );
-}
-
-function reconcileValidatedActiveEraArchetypes(
-  result: ReturnType<typeof planWholeIssue>,
-  plan: VersionedIssuePlan,
-  hasDesignDnaContext: boolean,
-): ReturnType<typeof planWholeIssue> {
-  if (!hasDesignDnaContext) return result;
-  const plannedByArticleId = new Map(plan.articles.map((item) => [item.articleId, item]));
-  let changed = false;
-  const placements = result.placements.map((placement) => {
-    const planned = plannedByArticleId.get(placement.articleId);
-    if (!shouldRestoreValidatedActiveEraCandidates(placement, planned)) {
-      return placement;
-    }
-    changed = true;
-    return {
-      ...placement,
-      archetypeCandidates: [...planned.archetypeCandidates],
-    };
-  });
-  return changed ? { ...result, placements } : result;
-}
-
 function resolveValidatedLiveDnaProvider(
   snapshot: WorkspaceSnapshot,
   dnaContext: ProjectDesignDnaPlanningContext,
@@ -115,77 +77,6 @@ function resolveValidatedLiveDnaProvider(
   }
 }
 
-function buildLockedArticleConstraint(
-  item: VersionedIssuePlan['articles'][number],
-  hasLiveDnaContext: boolean,
-): LockedArticleConstraint {
-  const primaryArchetypeId = item.archetypeCandidates[0];
-  const includeLockedArchetype =
-    hasLiveDnaContext && Boolean(primaryArchetypeId) && primaryArchetypeId !== UNASSIGNED_ARCHETYPE_ID;
-  return {
-    articleId: item.articleId,
-    lockedPosition: item.position,
-    lockedSectionLabel: item.sectionLabel,
-    ...(includeLockedArchetype ? { lockedArchetypeId: primaryArchetypeId } : {}),
-    ...(item.targetIssueFileId ? { targetIssueFileId: item.targetIssueFileId } : {}),
-    ...(item.targetStoryId ? { targetStoryId: item.targetStoryId } : {}),
-  };
-}
-
-function formatRecomputeErrorReason(error: unknown): string {
-  if (error instanceof Error) {
-    const isEraError =
-      error.message.includes('CROSS_ERA_CONTAMINATION_PREVENTED') ||
-      error.message.includes('MISSING_OR_UNSUPPORTED_ARCHETYPE');
-    if (isEraError) return error.message;
-  }
-  return 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.';
-}
-
-function runSectionedRecompute(
-  baseInput: Parameters<typeof planWholeIssue>[0],
-  plan: VersionedIssuePlan,
-  hasLiveDnaContext: boolean,
-): { result?: ReturnType<typeof planWholeIssue>; reason: string } {
-  const sectionIdByArticleId = new Map(
-    plan.articles
-      .map((item) => [item.articleId, item.sectionId])
-      .filter((entry): entry is [string, string] => Boolean(entry[1])),
-  );
-  const hasOrphanSection = plan.sectionConstraints!.some(
-    (constraint) => !plan.articles.some((item) => item.sectionId === constraint.sectionId),
-  );
-  if (hasOrphanSection) {
-    return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
-  }
-  const result = reconcileValidatedActiveEraArchetypes(
-    planWholeIssue({
-      ...baseInput,
-      sectionConstraints: plan.sectionConstraints!,
-      sectionIdByArticleId,
-    }),
-    plan,
-    hasLiveDnaContext,
-  );
-  return { result, reason: '' };
-}
-
-function runUnsectionedRecompute(
-  baseInput: Parameters<typeof planWholeIssue>[0],
-  plan: VersionedIssuePlan,
-  hasLiveDnaContext: boolean,
-): { result?: ReturnType<typeof planWholeIssue>; reason: string } {
-  const unsectioned = planWholeIssue(baseInput);
-  const legacy = buildLegacySectionDisplayMappings(plan, unsectioned);
-  if (!legacy.mappings) return { reason: legacy.reason };
-  const result = reconcileValidatedActiveEraArchetypes(
-    planWholeIssue({ ...baseInput, sectionConstraints: legacy.mappings }),
-    plan,
-    hasLiveDnaContext,
-  );
-  return { result, reason: '' };
-}
-
 function refusedResult(
   plan: VersionedIssuePlan,
   sourceIdmlSha256: string,
@@ -201,63 +92,6 @@ function refusedResult(
     diagnostics: [{ code, message }],
     nativeLayoutVerified: false,
   });
-}
-
-function buildLegacySectionDisplayMappings(
-  plan: VersionedIssuePlan,
-  unsectioned: ReturnType<typeof planWholeIssue>,
-): {
-  mappings?: Array<{
-    sectionId: string;
-    sectionLabel: string;
-    sectionRole: ReturnType<typeof planWholeIssue>['sections'][number]['sectionRole'];
-    orderIndex: number;
-  }>;
-  reason: string;
-} {
-  const labelsByRole = new Map<string, string>();
-  const orderByRole = new Map<string, number>();
-  for (const section of unsectioned.sections) {
-    const savedLabels = new Set(
-      section.articleIds
-        .map((articleId) => plan.articles.find((item) => item.articleId === articleId)?.sectionLabel)
-        .filter((label): label is string => Boolean(label)),
-    );
-    if (savedLabels.size !== 1) {
-      return {
-        reason: `Section ${section.sectionId} has no single saved editorial label to recompute deterministically.`,
-      };
-    }
-    const label = [...savedLabels][0]!;
-    const priorLabel = labelsByRole.get(section.sectionRole);
-    if (priorLabel !== undefined && priorLabel !== label) {
-      return {
-        reason: `The current legacy plan has multiple saved labels for section role ${section.sectionRole}; its schedule cannot be reconstructed deterministically.`,
-      };
-    }
-    labelsByRole.set(section.sectionRole, label);
-    const earliestPosition = Math.min(
-      ...section.articleIds.map(
-        (articleId) =>
-          plan.articles.find((item) => item.articleId === articleId)?.position ?? Number.MAX_SAFE_INTEGER,
-      ),
-    );
-    orderByRole.set(section.sectionRole, Math.max(0, earliestPosition - 1));
-  }
-
-  const mappings = unsectioned.sections
-    .filter(
-      (section, index, values) =>
-        values.findIndex((candidate) => candidate.sectionRole === section.sectionRole) === index,
-    )
-    .map((section) => ({
-      sectionId: section.sectionId,
-      sectionLabel: labelsByRole.get(section.sectionRole)!,
-      sectionRole: section.sectionRole,
-      orderIndex: orderByRole.get(section.sectionRole)!,
-    }));
-
-  return { mappings, reason: '' };
 }
 
 export class StoryFlowReviewService {
@@ -550,7 +384,7 @@ export class StoryFlowReviewService {
     articles: WorkspaceSnapshot['articles'],
     selectedIdmlReport: IdmlInspectionReport,
     dnaContext: ProjectDesignDnaPlanningContext,
-  ): Promise<{ result?: ReturnType<typeof planWholeIssue>; reason: string }> {
+  ): Promise<{ result?: ReturnType<typeof projectWholeIssueScheduleFromPlan>; reason: string }> {
     if (plan.articles.length === 0 || plan.articles.length > 250) {
       return { reason: 'The current issue plan has no articles or exceeds the bounded schedule recomputation limit.' };
     }
@@ -563,40 +397,30 @@ export class StoryFlowReviewService {
     const dnaResolution = resolveValidatedLiveDnaProvider(snapshot, dnaContext, plan);
     if (dnaResolution.error) return { reason: dnaResolution.error };
 
-    const { hasLiveDnaContext } = dnaResolution;
-    const effectiveDesignDnaProvider = dnaResolution.provider ?? dnaContext.designDnaProvider;
-    const lockedArticles = plan.articles
-      .filter((item) => item.locked)
-      .map((item) => buildLockedArticleConstraint(item, hasLiveDnaContext));
-    const baseInput = {
-      planId: plan.planId,
-      projectId: plan.projectId,
-      publicationId: plan.publicationId,
-      issueTitle: plan.issueTitle,
-      issueNumber: plan.issueNumber,
-      targetPageBudget: plan.targetPageBudget,
-      articles: verifiedArticles.planArticles,
-      version: plan.version,
-      expectedVersion: plan.version,
-      existingPlanVersion: plan.version,
-      updatedAt: plan.updatedAt,
-      isSampleData: plan.isSampleData,
-      targetDesignEraId: dnaContext.targetDesignEraId,
-      designDnaProvider: effectiveDesignDnaProvider,
-      fallbackArchetypes: snapshot.archetypes,
-      knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
-      knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
-      inspectedIdmlByFileId: collectedReports.reports,
-      lockedArticles,
-      requireAllKnownArticles: false,
-    };
+    const hasOrphanSection = Boolean(
+      plan.sectionConstraints?.some(
+        (constraint) => !plan.articles.some((item) => item.sectionId === constraint.sectionId),
+      ),
+    );
+    if (hasOrphanSection) {
+      return { reason: 'A persisted section constraint has no stable article membership in the current plan.' };
+    }
 
     try {
-      return plan.sectionConstraints?.length
-        ? runSectionedRecompute(baseInput, plan, hasLiveDnaContext)
-        : runUnsectionedRecompute(baseInput, plan, hasLiveDnaContext);
-    } catch (error) {
-      return { reason: formatRecomputeErrorReason(error) };
+      const result = projectWholeIssueScheduleFromPlan({
+        plan,
+        articles: verifiedArticles.planArticles,
+        targetDesignEraId: dnaContext.targetDesignEraId,
+        designDnaProvider: dnaResolution.provider ?? dnaContext.designDnaProvider,
+        fallbackArchetypes: snapshot.archetypes,
+        knownArticleIds: new Set(snapshot.articles.map((article) => article.articleId)),
+        knownArchetypeIds: new Set(snapshot.archetypes.map((archetype) => archetype.archetypeId)),
+        inspectedIdmlByFileId: collectedReports.reports,
+        requireAllKnownArticles: false,
+      });
+      return { result, reason: '' };
+    } catch {
+      return { reason: 'The current Whole-Issue Planner could not recompute a feasible schedule from validated project data.' };
     }
   }
 }

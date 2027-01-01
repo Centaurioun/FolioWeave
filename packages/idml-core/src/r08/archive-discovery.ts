@@ -10,8 +10,15 @@ import {
   type ValidatedZipEntry,
   type ZipSecurityLimits,
 } from '../zip-reader.ts';
-import { isVisibleAttribute, toArray, type AddFindingFn } from './shared.ts';
+
 import { decodeXmlEntities, decodeXmlPropertyText } from '../xml-entities.ts';
+import {
+  isVisibleAttribute,
+  parseMarginPreference,
+  toArray,
+  type AddFindingFn,
+  type IdmlMarginsPt,
+} from './shared.ts';
 
 export interface DiscoveredIdmlArchive {
   readonly entries: Map<string, ValidatedZipEntry>;
@@ -26,6 +33,7 @@ export interface ParsedDesignMapResult {
   readonly layerVisibility: Map<string, boolean>;
   readonly declaredSpreadRefs: readonly string[];
   readonly declaredMasterRefs: readonly string[];
+  readonly declaredPreferencesRefs: readonly string[];
 }
 
 export interface ParsedIdmlResources {
@@ -153,6 +161,7 @@ export function parseDesignMapAndLayers(
   const declaredSpreadRefs = extractDeclaredSrcRefs(docNode['idPkg:Spread']);
   const declaredMasterRefs = extractDeclaredSrcRefs(docNode['idPkg:MasterSpread']);
   const declaredLayerRefs = extractDeclaredSrcRefs(docNode['idPkg:Layer']);
+  const declaredPreferencesRefs = extractDeclaredSrcRefs(docNode['idPkg:Preferences']);
 
   const layerVisibility = new Map<string, boolean>();
   collectLayerVisibility(docNode.Layer, layerVisibility);
@@ -168,7 +177,37 @@ export function parseDesignMapAndLayers(
     if (xmlInput) parseExternalLayerFile(ref, xmlInput, xmlParser, layerVisibility);
   }
 
-  return { idmlVersion, layerVisibility, declaredSpreadRefs, declaredMasterRefs };
+  return {
+    idmlVersion,
+    layerVisibility,
+    declaredSpreadRefs,
+    declaredMasterRefs,
+    declaredPreferencesRefs,
+  };
+}
+
+export function parseDocumentMargins(
+  rawFiles: ReadonlyMap<string, SafeXmlInput>,
+  declaredPreferencesRefs: readonly string[],
+  xmlParser: SafeXmlParser,
+): IdmlMarginsPt | null {
+  const preferenceCandidates = Array.from(
+    new Set([...declaredPreferencesRefs, 'Resources/Preferences.xml']),
+  );
+  for (const prefPath of preferenceCandidates) {
+    const prefXml = rawFiles.get(prefPath);
+    if (!prefXml) continue;
+    let parsedPrefs: any;
+    try {
+      parsedPrefs = xmlParser.parse(prefXml, prefPath);
+    } catch (err) {
+      throw new Error(`XML_AYRISTIRMA_HATASI: "${prefPath}" ayrıştırılamadı (${(err as Error).message}).`);
+    }
+    const prefRoot = parsedPrefs?.['idPkg:Preferences'] ?? parsedPrefs?.Preferences ?? parsedPrefs;
+    const parsedMargins = parseMarginPreference(prefRoot?.MarginPreference);
+    if (parsedMargins) return parsedMargins;
+  }
+  return null;
 }
 
 function collectStyleGroup(

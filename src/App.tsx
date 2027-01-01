@@ -3,6 +3,7 @@ import { RetouchedRevision } from './components/RetouchedRevision.tsx';
 import { ProductionHandoff } from './components/ProductionHandoff.tsx';
 import { PublicationTemplates } from './components/PublicationTemplates.tsx';
 import { ContinuationRequest } from './components/ContinuationRequest.tsx';
+import { ActiveIssuePlanBar } from './components/ActiveIssuePlanBar.tsx';
 import { IssueImagePicker } from './components/IssueImagePicker.tsx';
 import { IssueImageReview } from './components/IssueImageReview.tsx';
 import { StructuralDeliveries } from './components/StructuralDeliveries.tsx';
@@ -26,6 +27,7 @@ import {
 } from 'lucide-react';
 import { GlobalRecoveryBanner } from './components/OperatorStatusAndDiagnosticsPanel.tsx';
 import { SidebarIssuePlanSwitcher } from './components/SidebarIssuePlanSwitcher.tsx';
+import { useStoryFlowContinuationHandoff } from './hooks/useStoryFlowContinuationHandoff.ts';
 import type { HealthResponse } from './lib/api.ts';
 import { normalizeHealthDiagnostics } from './lib/health-diagnostics.ts';
 import {
@@ -127,6 +129,12 @@ export default function App({ initialHealth }: AppProps) {
     handleReviewDesignDnaArchetype,
     handleRecordDesignDnaOverride,
   } = useFolioWeaveWorkbench();
+
+  const {
+    continuationHandoff,
+    dismissContinuationHandoff,
+    openIssuePlannerFromContinuation,
+  } = useStoryFlowContinuationHandoff(selectedProjectId, setSelectedArticleId, requestNavigation);
 
   const effectiveHealth = health ?? initialHealth ?? null;
   const healthVm = normalizeHealthDiagnostics(effectiveHealth);
@@ -291,43 +299,13 @@ export default function App({ initialHealth }: AppProps) {
             <RetouchedRevision key={activeIssuePlan.planId+':'+activeIssuePlan.version} plan={activeIssuePlan}
               files={snapshot.files} disabled={isBusy||hasUnsavedIssuePlanChanges} />}
           {snapshot && snapshot.issuePlans.length > 1 && activeIssuePlan && (
-            <section className="flex flex-wrap items-center gap-3 rounded border bg-white px-4 py-3 text-sm">
-              <label className="flex flex-wrap items-center gap-2 font-semibold">Çalışılan sayı
-                <select id="fw-active-issue" className="max-w-full rounded border px-2 py-1 font-normal"
-                  value={activeIssuePlan.planId} disabled={isBusy || hasUnsavedIssuePlanChanges}
-                  onChange={event => selectIssuePlan(event.target.value)}>
-                  {snapshot.issuePlans.map(plan => <option key={plan.planId} value={plan.planId}>
-                    {plan.issueNumber} · {plan.issueTitle} · Sürüm {plan.version}
-                  </option>)}
-                </select>
-              </label>
-              <span>{activeIssuePlan.articles.length} yazı · {activeIssuePlan.targetPageBudget} sayfa hedefi</span>
-              {activeIssuePlan.publicationTemplate && <div className="w-full">
-                <p>Seçilen şablon · <bdi>{snapshot.files.find(f => f.fileId === activeIssuePlan.publicationTemplate?.layoutFileId &&
-                  f.sha256 === activeIssuePlan.publicationTemplate?.layoutSha256)?.sanitizedName ?? 'Kaynak bulunamadı'}</bdi>
-                  {' · '}{activeIssuePlan.publicationTemplate.referenceHashes.length} referans sayı</p>
-                {snapshot.designDna?.stateVersion !== activeIssuePlan.publicationTemplate.designVersion &&
-                  <p>Yayın profili değişmiş veya erişilemiyor. Bu taslak ilk seçimdeki şablonu koruyor.</p>}
-              </div>}
-              {activeIssuePlan.derivedFrom && <details className="w-full">
-                <summary className="cursor-pointer">Taslağın kaynağı ve değişen yazılar</summary>
-                {snapshot.issuePlans.filter(parent => parent.planId === activeIssuePlan.derivedFrom?.planId &&
-                  parent.projectId === activeIssuePlan.projectId && parent.planId !== activeIssuePlan.planId).map(parent =>
-                  <div key={parent.planId} className="space-y-1 py-2">
-                    <p><bdi>{parent.issueTitle}</bdi> · Kaynak sürüm {activeIssuePlan.derivedFrom?.version}</p>
-                    {parent.version !== activeIssuePlan.derivedFrom?.version && <p>Kaynak plan daha sonra değişti. Güncel sürüm {parent.version}.</p>}
-                    <button type="button" disabled={isBusy || hasUnsavedIssuePlanChanges} className="underline"
-                      onClick={() => selectIssuePlan(parent.planId)}>Kaynak planın güncel sürümüne dön</button>
-                  </div>)}
-                {activeIssuePlan.derivedFrom.purpose === 'profile-template' && <p>Yayın şablonundan oluşturulan taslak</p>}
-                {activeIssuePlan.derivedFrom.purpose === 'continuation' && <p>Devam sayfası taslağı</p>}
-                {activeIssuePlan.derivedFrom.changes.map(change => <p key={change.position}>
-                  {change.position}. yazı · <bdi>{snapshot.files.find(f => f.sha256 === change.originalSha256)?.sanitizedName ?? 'Kaynak bulunamadı'}</bdi>
-                  {' → '}<bdi>{snapshot.files.find(f => f.sha256 === change.replacementSha256)?.sanitizedName ?? 'Yeni dosya bulunamadı'}</bdi>
-                </p>)}
-              </details>}
-              {hasUnsavedIssuePlanChanges && <p>Sayı değiştirmeden önce planı kaydedin veya değişiklikleri geri alın.</p>}
-            </section>
+            <ActiveIssuePlanBar
+              snapshot={snapshot}
+              activeIssuePlan={activeIssuePlan}
+              disabled={isBusy || hasUnsavedIssuePlanChanges}
+              hasUnsavedIssuePlanChanges={hasUnsavedIssuePlanChanges}
+              onSelectIssuePlan={selectIssuePlan}
+            />
           )}
           {effectiveHealth?.agentProposalsEnabled && effectiveHealth.automaticLocal && snapshot && !snapshot.project.isSampleData &&
             <EditorIssueBuilder key={snapshot.project.projectId} automatic snapshot={snapshot}
@@ -572,6 +550,8 @@ export default function App({ initialHealth }: AppProps) {
               onPreviewOptimization={handlePreviewIssuePlanOptimization}
               onUnsavedChangesChange={setHasUnsavedIssuePlanChanges}
               onOpenLayoutSelection={openDesignerSelection}
+              continuationHandoff={continuationHandoff}
+              onDismissContinuationHandoff={dismissContinuationHandoff}
               isBusy={isBusy}
             /></Suspense>
           )}
@@ -596,6 +576,7 @@ export default function App({ initialHealth }: AppProps) {
               onComposeIssue={handleComposeIssue}
               workspaceSelection={designerSelection}
               onWorkspaceSelectionChange={setDesignerSelection}
+              onOpenIssuePlannerFromContinuation={openIssuePlannerFromContinuation}
             /></Suspense>
           )}
 

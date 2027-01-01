@@ -1369,3 +1369,180 @@ test('runComposedIdmlPreDispatchGate succeeds on Turkish manuscript with leading
     (err: unknown) => err instanceof DocxPlacementError && err.code === 'BOS_METIN',
   );
 });
+
+test('composeOverflowSafeV1 converts centered PathGeometry frame coordinates to page-relative space and preserves original transform/path', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceZip = await JSZip.loadAsync(baseIdmlBytes);
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const baseSpreadXml = await sourceZip.file(spreadPath)!.async('string');
+
+  // Real InDesign-style spread-centered Page (595.28x841.89) with 36pt MarginPreference
+  // and a centered PathGeometry TextFrame (523.28x769.89) whose ItemTransform centers it on the page.
+  const centeredPathXml =
+    '<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>' +
+    '<PathPointType Anchor="-261.64 -384.945" LeftDirection="-261.64 -384.945" RightDirection="-261.64 -384.945"/>' +
+    '<PathPointType Anchor="-261.64 384.945" LeftDirection="-261.64 384.945" RightDirection="-261.64 384.945"/>' +
+    '<PathPointType Anchor="261.64 384.945" LeftDirection="261.64 384.945" RightDirection="261.64 384.945"/>' +
+    '<PathPointType Anchor="261.64 -384.945" LeftDirection="261.64 -384.945" RightDirection="261.64 -384.945"/>' +
+    '</PathPointArray></GeometryPathType></PathGeometry></Properties>';
+  const updatedSpreadXml = baseSpreadXml
+    .replace(
+      '<Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 0 0"/>',
+      '<Page Self="p1" Name="1" AppliedMaster="u_master_A" GeometricBounds="0 0 841.89 595.28" ItemTransform="1 0 0 1 -297.64 -420.945"><MarginPreference Top="36" Right="36" Bottom="36" Left="36"/></Page>',
+    )
+    .replace(
+      /<TextFrame Self="tf_article_1"[^>]*>[\s\S]*?<\/TextFrame>/,
+      `<TextFrame Self="tf_article_1" Name="tf_article_1" ParentStory="u201" PreviousTextFrame="n" NextTextFrame="n" Visible="true" ItemLayer="u_layer_main" AppliedObjectStyle="ObjectStyle/Metin_Sutunu" ItemTransform="1 0 0 1 0 0"><TextFramePreference TextColumnCount="1"/>${centeredPathXml}</TextFrame>`,
+    );
+  assert.notEqual(updatedSpreadXml, baseSpreadXml);
+  sourceZip.file(spreadPath, updatedSpreadXml);
+  const sourceIdmlBytes = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  // Build a long Turkish manuscript guaranteed to overflow onto continuation pages
+  const longBody = Array.from(
+    { length: 28 },
+    (_, i) =>
+      p(
+        `Paragraf ${i + 1}: İstanbul’un tarihî matbaalarında sayfa kenar boşlukları ve çoklu çerçeve dizgisi özenle korunur; ` +
+          'her satır, özgün karakter bütünlüğünü yitirmeden devam sayfalarına aktarılır. ' +
+          'Şablonun gerçek koordinat uzayı ve çerçeve dönüşümü bozulmadan korunmalıdır.',
+        'Normal',
+      ),
+  );
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Gerçek InDesign Şablonunda Çerçeve Koruma Testi', 'Heading1'),
+    ...longBody,
+  ].join('\n'));
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-centered-frame-36pt',
+    sourceFileId: 'file-docx-centered-36pt',
+    fileName: 'centered-36pt.docx',
+  });
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
+
+  const result = await composeOverflowSafeV1({
+    request,
+    sourceIdmlBytes,
+    article,
+    sourceDocxBytes: docxBytes,
+  });
+
+  assert.equal(result.structuralValidationReport.status, 'passed');
+  assert.equal(result.structuralValidationReport.nativeLayoutVerified, false);
+  assert.ok(result.totalPagesUsed >= 2, `expected multi-page continuation, got ${result.totalPagesUsed}`);
+  assert.equal(result.totalFramesUsed, result.totalPagesUsed);
+
+  const outZip = await JSZip.loadAsync(result.buffer);
+  const outSpreadXml = await outZip.file(spreadPath)!.async('string');
+  const existingFrameXml = outSpreadXml.match(/<TextFrame Self="tf_article_1"[\s\S]*?<\/TextFrame>/)?.[0];
+  assert.ok(existingFrameXml, 'original TextFrame must exist in composed spread');
+  assert.match(existingFrameXml, /ItemTransform="1 0 0 1 0 0"/);
+  assert.ok(existingFrameXml.includes(centeredPathXml), 'original centered PathGeometry must remain untouched');
+  assert.match(existingFrameXml, new RegExp(`NextTextFrame="${result.orderedFrameIds[1]}"`));
+});
+
+test('composeOverflowSafeV1 respects 48pt document MarginPreference from Resources/Preferences.xml without INVALID_FRAME_GEOMETRY', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceZip = await JSZip.loadAsync(baseIdmlBytes);
+  const prefsXml = await sourceZip.file('Resources/Preferences.xml')!.async('string');
+  sourceZip.file(
+    'Resources/Preferences.xml',
+    prefsXml.replace(
+      '</idPkg:Preferences>',
+      '  <MarginPreference Top="48" Right="48" Bottom="48" Left="48"/>\n</idPkg:Preferences>',
+    ),
+  );
+  // Resize initial frame to fit 48pt margins (499.28x745.89), which exceeds hardcoded 56pt safe box (483.28x729.89)
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const baseSpreadXml = await sourceZip.file(spreadPath)!.async('string');
+  const updatedSpreadXml = baseSpreadXml.replace(
+    'GeometricBounds="56 56 785.89 539.28"',
+    'GeometricBounds="48 48 793.89 547.28"',
+  );
+  assert.notEqual(updatedSpreadXml, baseSpreadXml);
+  sourceZip.file(spreadPath, updatedSpreadXml);
+  const sourceIdmlBytes = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  const longBody = Array.from(
+    { length: 28 },
+    (_, i) =>
+      p(
+        `Paragraf ${i + 1}: 48 punto kenar boşluklu dergi şablonunda uzun makale devam sayfalarına güvenle taşmalıdır; ` +
+          'şablonun gerçek kenar boşlukları Resources/Preferences.xml içinden okunur ve sabit 56 punto kısıtı yüzünden reddedilmez.',
+        'Normal',
+      ),
+  );
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('48 Punto Kenar Boşluklu Şablon Testi', 'Heading1'),
+    ...longBody,
+  ].join('\n'));
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-48pt-doc-margins',
+    sourceFileId: 'file-docx-48pt',
+    fileName: 'margins-48pt.docx',
+  });
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
+
+  const result = await composeOverflowSafeV1({
+    request,
+    sourceIdmlBytes,
+    article,
+    sourceDocxBytes: docxBytes,
+  });
+
+  assert.equal(result.structuralValidationReport.status, 'passed');
+  assert.ok(result.totalPagesUsed >= 2, `expected multi-page continuation, got ${result.totalPagesUsed}`);
+  const outReport = await inspectIdmlBuffer(result.buffer, { fileId: 'out-48pt', fileName: 'out-48pt.idml' });
+  const contFrame = outReport.textFrames.find((f) => f.frameId === result.orderedFrameIds[1]);
+  assert.ok(contFrame?.worldBounds, 'continuation frame must have resolved worldBounds');
+  assert.equal(contFrame.worldBounds.top, 48);
+  assert.equal(contFrame.worldBounds.left, 48);
+});
+
+test('composeOverflowSafeV1 falls back deterministically to 36pt margins when IDML omits MarginPreference', async () => {
+  const baseIdmlBytes = await buildSyntheticIdmlBuffer('turkish-multipage-base');
+  const sourceZip = await JSZip.loadAsync(baseIdmlBytes);
+  // Frame sized for 36pt margins (523.28x769.89) with no MarginPreference in Page or Preferences.xml
+  const spreadPath = 'Spreads/Spread_u101.xml';
+  const baseSpreadXml = await sourceZip.file(spreadPath)!.async('string');
+  sourceZip.file(
+    spreadPath,
+    baseSpreadXml.replace('GeometricBounds="56 56 785.89 539.28"', 'GeometricBounds="36 36 805.89 559.28"'),
+  );
+  const sourceIdmlBytes = await sourceZip.generateAsync({ type: 'nodebuffer' });
+
+  const longBody = Array.from(
+    { length: 28 },
+    (_, i) =>
+      p(
+        `Paragraf ${i + 1}: MarginPreference bulunmayan IDML paketinde deterministik 36 punto varsayılan kenar boşluğu devreye girer ` +
+          've devam sayfaları güvenli editoryal alan içinde üretilir.',
+        'Normal',
+      ),
+  );
+  const docxBytes = await buildWordDocxFromBodyXml([
+    p('Eksik MarginPreference 36 Punto Varsayılan Testi', 'Heading1'),
+    ...longBody,
+  ].join('\n'));
+  const article = await parseDocxBuffer(docxBytes, {
+    articleId: 'art-36pt-fallback',
+    sourceFileId: 'file-docx-36pt-fallback',
+    fileName: 'fallback-36pt.docx',
+  });
+  const request = await buildOverflowRequestForArticle(article, sourceIdmlBytes, docxBytes);
+
+  const result = await composeOverflowSafeV1({
+    request,
+    sourceIdmlBytes,
+    article,
+    sourceDocxBytes: docxBytes,
+  });
+
+  assert.equal(result.structuralValidationReport.status, 'passed');
+  assert.ok(result.totalPagesUsed >= 2, `expected multi-page continuation, got ${result.totalPagesUsed}`);
+  const outReport = await inspectIdmlBuffer(result.buffer, { fileId: 'out-36pt-fb', fileName: 'out-36pt-fb.idml' });
+  const contFrame = outReport.textFrames.find((f) => f.frameId === result.orderedFrameIds[1]);
+  assert.ok(contFrame?.worldBounds, 'continuation frame must have resolved worldBounds');
+  assert.equal(contFrame.worldBounds.top, 36);
+  assert.equal(contFrame.worldBounds.left, 36);
+});
