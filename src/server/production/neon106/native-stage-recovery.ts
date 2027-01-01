@@ -15,6 +15,7 @@ import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import { ProjectRepository } from '../../repository.ts';
 import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { IssueError } from '../issue.ts';
+import { verifyStageRecordJobScope } from './native-stage-authority.ts';
 import { resolveNativeRun } from './native-stage-executor.ts';
 import { type NativeStageRecord } from './native-run-stages.ts';
 import { NATIVE_RUN_STEPS, readValidatedPrivateJsonFile, type RunSelectionData } from './run-storage.ts';
@@ -213,11 +214,19 @@ async function authorizeRecovery(root: string, env: NodeJS.ProcessEnv) {
 async function readFailedStage(root: string, selection: RunSelectionData) {
   const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await repo.ensureInitialized();
-  const { ledger, composition } = await resolveNativeRun(root, repo, selection);
+  const { ledger, plan, composition } = await resolveNativeRun(root, repo, selection);
   const records = Object.values(ledger?.stages ?? {}).filter(r => r.status === 'reconciliation-required' || r.status === 'running');
   const record = records[0];
   if (!record || !composition) throw new IssueError('NATIVE_RECOVERY_SCOPE_CHANGED');
-  assertScope(records.length === 1 && record.jobId === composition.jobId);
+  const jobOk = await verifyStageRecordJobScope({
+    canonicalRoot: await realpath(root),
+    runRef: selection.runRef,
+    record,
+    projectId: selection.projectId,
+    plan,
+    composition,
+  });
+  assertScope(records.length === 1 && jobOk);
   return record;
 }
 

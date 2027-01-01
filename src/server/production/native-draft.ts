@@ -12,6 +12,7 @@ import {
   currentNativeProof, hasVerifiedNativeLayout, NativeStageRecordSchema, resolveNextNativeStageFromLedger,
   type NativeStageLedger,
 } from './neon106/native-run-stages.ts';
+import { verifyStageRecordJobScope } from './neon106/native-stage-authority.ts';
 import { readNativeRunLedger, resolveNativeRun } from './neon106/native-stage-executor.ts';
 import type { RunSelectionData } from './neon106/run-storage.ts';
 
@@ -42,12 +43,12 @@ function completedRun(selection: RunSelectionData, resolved: ResolvedRun) {
   return { composition, ledger, revised };
 }
 
-function draftProof({ composition, ledger, revised }: ReturnType<typeof completedRun>) {
+function draftProof({ ledger, revised }: ReturnType<typeof completedRun>) {
   const stage = revised ? 'three_way_revision' : 'native_proof_render';
   const result = DraftProofSchema.safeParse(currentNativeProof(ledger, revised));
   if (!result.success) throw new IssueError('NATIVE_DRAFT_UNAVAILABLE');
   const proof = result.data;
-  if (proof.stage !== stage || proof.jobId !== composition.jobId) throw new IssueError('NATIVE_DRAFT_UNAVAILABLE');
+  if (proof.stage !== stage || !proof.jobId) throw new IssueError('NATIVE_DRAFT_UNAVAILABLE');
   return { stage, proof } as const;
 }
 
@@ -64,6 +65,7 @@ function selectProof(selection: RunSelectionData, resolved: ResolvedRun, options
   if (pageNumber < 1 || pageNumber > proof.pageCount) throw new IssueError('NATIVE_DRAFT_PAGE_OUT_OF_RANGE');
   return {
     stage, page: proof.proofPages[pageNumber - 1], pageCount: proof.pageCount, composition: run.composition, ledger: run.ledger,
+    jobId: proof.jobId,
     pdfPath: proof.pdfProofPath, pdfSha256: proof.pdfProofSha256,
     inddPath: proof.derivativeInddPath, inddSha256: proof.derivativeInddSha256,
   } as const;
@@ -154,6 +156,15 @@ export async function verifyNativeDraft(
   const { plan } = resolved;
   const { composition, stage, pageCount, ledger } = selected;
   const canonicalRoot = await realpath(root);
+  const jobOk = await verifyStageRecordJobScope({
+    canonicalRoot,
+    runRef: selection.runRef,
+    record: { jobId: selected.jobId, stage },
+    projectId: selection.projectId,
+    plan,
+    composition,
+  });
+  if (!jobOk) throw new IssueError('NATIVE_DRAFT_UNAVAILABLE');
   const paths = proofPaths(canonicalRoot, selection.runRef, selected);
   try {
     const before = await snapshot(paths);

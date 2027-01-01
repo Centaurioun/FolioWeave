@@ -1,11 +1,13 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import {
   buildAdmissionBindingDigestPayload,
   buildAdmissionRequestDigestPayload,
   canonicalizeUtf8NfcJson,
+  NativeJobRecordSchema,
   type IssueCompositionRecordV2,
+  type NativeJobRecord,
 } from '../../../../packages/contracts/src/index.ts';
 import type {
   AdmissionClaimBinding,
@@ -487,4 +489,92 @@ export async function issueNativeStageApprovalClaim(params: {
   } finally {
     await leaseResult.lease.release();
   }
+}
+
+export interface StageJobScopeParams {
+  readonly canonicalRoot: string;
+  readonly runRef: string;
+  readonly record: { readonly jobId?: string; readonly stage: NativeRunStep };
+  readonly projectId: string;
+  readonly plan: { readonly planId: string; readonly version: number };
+  readonly composition: {
+    readonly jobId: string;
+    readonly idmlSourceFileId: string;
+    readonly idmlSourceSha256: string;
+  };
+}
+
+async function isPrivateDirAt(dirPath: string): Promise<boolean> {
+  const info = await lstat(dirPath);
+  if (!info.isDirectory()) return false;
+  const uid = process.getuid ? process.getuid() : info.uid;
+  if (info.uid !== uid || (info.mode & 0o077) !== 0) return false;
+  return (await realpath(dirPath)) === dirPath;
+}
+
+async function isPrivateFileAt(filePath: string): Promise<boolean> {
+  const info = await lstat(filePath);
+  if (!info.isFile() || info.nlink !== 1) return false;
+  const uid = process.getuid ? process.getuid() : info.uid;
+  if (info.uid !== uid || (info.mode & 0o077) !== 0) return false;
+  return (await realpath(filePath)) === filePath;
+}
+
+async function readPrivateJobJournal(canonicalRoot: string): Promise<string | null> {
+  const storeDir = path.join(canonicalRoot, 'native-jobs-v1');
+  const journalPath = path.join(storeDir, 'jobs.journal');
+  try {
+    if (!(await isPrivateDirAt(storeDir))) return null;
+    if (!(await isPrivateFileAt(journalPath))) return null;
+    const raw = await readFile(journalPath, 'utf8');
+    const lastNewline = raw.lastIndexOf('\n');
+    return lastNewline >= 0 ? raw.slice(0, lastNewline) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseJobRecordFromLine(line: string): NativeJobRecord | null {
+  try {
+    const parsed = JSON.parse(line) as { job?: unknown };
+    const result = NativeJobRecordSchema.safeParse(parsed.job);
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function findJobRecordInJournal(journalText: string, jobId: string): NativeJobRecord | null {
+  const lines = journalText.split('\n');
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (!line || !line.includes(jobId)) continue;
+    const job = parseJobRecordFromLine(line);
+    if (job && job.jobId === jobId) return job;
+  }
+  return null;
+}
+
+function matchesStageJobScope(job: NativeJobRecord, params: StageJobScopeParams): boolean {
+  if (job.projectId !== params.projectId) return false;
+  if (job.issuePlanId !== params.plan.planId || job.issuePlanVersion !== params.plan.version) return false;
+  if (job.documentId !== params.composition.idmlSourceFileId) return false;
+  if (job.sourceSha256 !== params.composition.idmlSourceSha256) return false;
+  const expectedKeyPrefix = `native-stage:${params.runRef.slice(0, 12)}:${params.record.stage}:`;
+  return job.idempotencyKey.startsWith(expectedKeyPrefix);
+}
+
+/**
+ * Verifies in read-only mode (without creating directories or acquiring writer locks) that a
+ * NativeStageRecord's `jobId` either matches the legacy `composition.jobId` or corresponds to
+ * an admitted `NativeJobStore` job bound to the exact project, plan, source IDML, and stage digest.
+ */
+export async function verifyStageRecordJobScope(params: StageJobScopeParams): Promise<boolean> {
+  const { jobId } = params.record;
+  if (!jobId) return false;
+  if (jobId === params.composition.jobId) return true;
+  const journalText = await readPrivateJobJournal(params.canonicalRoot);
+  if (!journalText) return false;
+  const job = findJobRecordInJournal(journalText, jobId);
+  return job !== null && matchesStageJobScope(job, params);
 }
