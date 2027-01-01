@@ -21,6 +21,7 @@ import {
 import { initializeNativeApprovalKey, loadNativeApprovalKey } from '../src/server/native-approval-key.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { ProjectRepository } from '../src/server/repository.ts';
 import { recoverLatest } from '../src/server/recovery-vault.ts';
 import {
   RestorePostPublishVerificationError,
@@ -318,8 +319,8 @@ test('P39/V14 fault-tolerant recovery rolls back from corrupt latest generation 
   assert.equal(recovered.verified, true);
   assert.equal(recovered.activated, false);
 
-  // Verify parity across project / source / plan / profile / version / artifact SHA-256s
-  const restoredRepo = await createLeasedTestProjectRepository(recovered.destination);
+  // Verify parity across project / source / plan / profile / version / artifact SHA-256s (read-only while quarantined)
+  const restoredRepo = new ProjectRepository(path.join(recovered.destination, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await restoredRepo.ensureInitialized();
   const snap = restoredRepo.getWorkspaceSnapshot(project.projectId)!;
   assert.equal(snap.project.projectId, project.projectId);
@@ -327,7 +328,6 @@ test('P39/V14 fault-tolerant recovery rolls back from corrupt latest generation 
   assert.equal(snap.files.find((f) => f.fileId === idmlIngest.file.fileId)?.sha256, idmlIngest.file.sha256);
   assert.equal(snap.issuePlans.find((p) => p.planId === plan.planId)?.version, plan.version + 1);
   assert.equal(sha(JSON.stringify(snap.designProfile)), profileSha);
-  await releaseLeasedTestProjectRepository(restoredRepo);
 
   const restoredArtifacts = new LocalArtifactStore(path.join(recovered.destination, 'artifacts-v1'));
   await restoredArtifacts.load();

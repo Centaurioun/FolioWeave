@@ -1,6 +1,6 @@
 import path from 'node:path';
 import os from 'node:os';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import {
   LocalApprovalStore,
@@ -30,6 +30,12 @@ import {
   isProjectWriterAuthorityError,
   type WriterFenceToken,
 } from '../src/server/writer-authority.ts';
+import {
+  inspectRestoreQuarantineMarker,
+  RESTORE_REPROVISION_REQUIRED_MESSAGE,
+  RestoreQuarantineError,
+  type RestoreQuarantineState,
+} from '../src/server/restore-quarantine.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
 import { IssueCompositionService } from '../src/server/issue-composition-service.ts';
 import { validateAndResolveCompiledArticle } from '../src/server/compiled-manuscript-composition.ts';
@@ -46,18 +52,7 @@ import {
   createReadOnlyNativeJobStore,
 } from './read-only-store-facades.ts';
 
-const APPLICATION_RESTORE_STATE = 'application-restore-state-v1.json';
-const RESTORE_MARKER_REQUIRED_KEYS = ['approvalStoreId', 'authorizationResetRequired', 'format', 'schemaVersion'] as const;
-const RESTORE_MARKER_ALLOWED_KEYS = new Set<string>([
-  ...RESTORE_MARKER_REQUIRED_KEYS,
-  'restoredAt',
-  'priorApprovalKeySha256',
-  'priorAuthorityGeneration',
-]);
-const RESTORE_MARKER_UUID_PATTERN = /^[a-f0-9-]{36}$/;
-const RESTORE_MARKER_STRICT_UUID_PATTERN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const RESTORE_MARKER_SHA256_PATTERN = /^[a-f0-9]{64}$/;
-const RESTORE_MARKER_DATETIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+export { inspectRestoreQuarantineMarker, type RestoreQuarantineState };
 
 export function getDefaultDataRoot(): string {
   return path.resolve(process.env.FOLIOWEAVE_DATA_DIR || path.join(os.homedir(), '.local', 'share', 'folioweave'));
@@ -84,98 +79,6 @@ export function resolveDefaultExecutionAuthorityRoot(dataRoot: string): string {
   }
 }
 
-function assertRestoreMarkerSafe(restoreMarker: string): void {
-  const metadata = lstatSync(restoreMarker);
-  if (!metadata.isFile() || metadata.isSymbolicLink()) {
-    throw new Error('Restored application authorization marker is unsafe');
-  }
-  if (metadata.nlink !== 1 || (metadata.mode & 0o077) !== 0) {
-    throw new Error('Restored application authorization marker is unsafe');
-  }
-  if (typeof process.getuid === 'function' && metadata.uid !== process.getuid()) {
-    throw new Error('Restored application authorization marker is unsafe');
-  }
-}
-
-function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function hasAllowedRestoreMarkerKeys(value: Record<string, unknown>): boolean {
-  const keys = Object.keys(value);
-  for (const required of RESTORE_MARKER_REQUIRED_KEYS) {
-    if (!Object.hasOwn(value, required)) return false;
-  }
-  return keys.every((key) => RESTORE_MARKER_ALLOWED_KEYS.has(key));
-}
-
-function isValidIsoTimestamp(value: unknown): boolean {
-  if (typeof value !== 'string' || !RESTORE_MARKER_DATETIME_PATTERN.test(value)) return false;
-  return !Number.isNaN(Date.parse(value));
-}
-
-function isMatchingOptionalString(
-  value: Record<string, unknown>,
-  key: string,
-  pattern: RegExp,
-): boolean {
-  if (!Object.hasOwn(value, key)) return true;
-  const field = value[key];
-  return typeof field === 'string' && pattern.test(field);
-}
-
-function hasValidOptionalMarkerFields(value: Record<string, unknown>): boolean {
-  if (Object.hasOwn(value, 'restoredAt') && !isValidIsoTimestamp(value.restoredAt)) return false;
-  if (!isMatchingOptionalString(value, 'priorApprovalKeySha256', RESTORE_MARKER_SHA256_PATTERN)) return false;
-  return isMatchingOptionalString(value, 'priorAuthorityGeneration', RESTORE_MARKER_STRICT_UUID_PATTERN);
-}
-
-function isRestoreMarkerShapeValid(value: Record<string, unknown>): boolean {
-  if (!hasAllowedRestoreMarkerKeys(value)) return false;
-  if (value.schemaVersion !== 1 || value.format !== 'folioweave-restore-state-v1') return false;
-  if (value.authorizationResetRequired !== true) return false;
-  if (typeof value.approvalStoreId !== 'string' || !RESTORE_MARKER_UUID_PATTERN.test(value.approvalStoreId)) {
-    return false;
-  }
-  return hasValidOptionalMarkerFields(value);
-}
-
-function validateRestoreMarkerPayload(parsed: unknown): string {
-  if (!isPlainObjectRecord(parsed) || !isRestoreMarkerShapeValid(parsed)) {
-    throw new Error('Restored application authorization marker is invalid');
-  }
-  return parsed.approvalStoreId as string;
-}
-
-function readValidatedRestoreMarker(restoreMarker: string): string | null {
-  try {
-    assertRestoreMarkerSafe(restoreMarker);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw error;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(restoreMarker, 'utf8'));
-  } catch {
-    throw new Error('Restored application authorization marker is corrupt');
-  }
-  return validateRestoreMarkerPayload(parsed);
-}
-
-export type RestoreQuarantineState =
-  | { readonly quarantined: false }
-  | { readonly quarantined: true; readonly approvalStoreId: string };
-
-export function inspectRestoreQuarantineMarker(dataRoot: string): RestoreQuarantineState {
-  const root = path.resolve(dataRoot);
-  const restoredId = readValidatedRestoreMarker(path.join(root, APPLICATION_RESTORE_STATE));
-  if (restoredId) {
-    return { quarantined: true, approvalStoreId: restoredId };
-  }
-  return { quarantined: false };
-}
-
 export function resolveStartupRestoreQuarantine(params: {
   dataRoot: string;
   readOnly: boolean;
@@ -183,11 +86,7 @@ export function resolveStartupRestoreQuarantine(params: {
 }): { restoreQuarantine: boolean; executionAuthorityRoot: string } {
   const restoreQuarantine = inspectRestoreQuarantineMarker(params.dataRoot).quarantined;
   if (restoreQuarantine && !params.readOnly) {
-    throw new Error(
-      'RESTORE_REPROVISION_REQUIRED: Restored data root is quarantined pending offline reprovisioning. ' +
-      'Start with readOnly: true to inspect restored projects and jobs, or run ' +
-      '`tools/local-backup.ts reprovision-restored <data-root> [--init-missing]` while the server is stopped.',
-    );
+    throw new RestoreQuarantineError('RESTORE_REPROVISION_REQUIRED', RESTORE_REPROVISION_REQUIRED_MESSAGE);
   }
   const defaultAuthorityRoot = resolveDefaultExecutionAuthorityRoot(params.dataRoot);
   const selectedAuthorityRoot = restoreQuarantine
@@ -281,7 +180,9 @@ export async function initializeAutoModeAuthority(params: {
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<string | undefined> {
-  if (params.restoreQuarantine) return undefined;
+  if (params.restoreQuarantine || inspectRestoreQuarantineMarker(params.dataRoot).quarantined) {
+    return undefined;
+  }
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
     envKey: params.envApprovalHmacKey,
