@@ -1,3 +1,4 @@
+import { proofParagraphs } from '../word-proof.ts';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -24,7 +25,7 @@ import { compileArticleForComposition } from '../../compiled-manuscript-composit
 import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
 import { loadNativeApprovalKey } from '../../native-approval-key.ts';
 import { ProjectRepository } from '../../repository.ts';
-import { getLeaseWriterFenceToken, tryAcquireProjectWriterLease } from '../../writer-authority.ts';
+import { assertWriterFenceToken, getLeaseWriterFenceToken, tryAcquireProjectWriterLease } from '../../writer-authority.ts';
 import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
 import { IssueError } from '../issue.ts';
 import { projectNativeWordStructures } from '../native-word-structures.ts';
@@ -509,10 +510,10 @@ async function runNativeProofRenderStage(
     throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
   }
   const articles = revisionArticles ?? await compileComposeArticlePayloads(ctx);
-  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
-    block.kind === 'table' ? (block.rows ?? []).flat() : [block.text ?? ''])).filter(text => text.trim());
-  const expectedFootnoteParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
-    (block.footnotes ?? []).map(note => note.text)));
+  const expectedTextParagraphs = articles.flatMap(({ blocks }) => blocks.flatMap(proofParagraphs)).filter(text => text.trim());
+  const notes = articles.flatMap(({ blocks }) => blocks.flatMap(block => block.footnotes ?? []));
+  const expectedFootnoteParagraphs = notes.filter(n => !n.kind).map(n => n.text);
+  const expectedEndnoteParagraphs = notes.filter(n => n.kind === 'endnote').map(n => n.text);
   const expectedTextBoxParagraphGroups = articles.flatMap(({ blocks }) => blocks.flatMap(block =>
     (block.textBoxes ?? []).map(box => box.paragraphs.filter(text => text.trim())))).filter(group => group.length);
   if (!expectedTextParagraphs.some(text => text.trim())) {
@@ -568,7 +569,8 @@ async function runNativeProofRenderStage(
     expectedTextParagraphs,
     ...(reopenedContents ? { reopenedContents } : {}),
     ...(expectedTextBoxParagraphGroups.length ? { expectedTextBoxParagraphGroups } : {}),
-    ...(expectedFootnoteParagraphs.length ? {
+    ...(notes.length ? {
+      expectedEndnoteParagraphs,
       expectedFootnoteParagraphs,
       inlineFootnoteAnchors: articles.flatMap(({ blocks }) => blocks.flatMap(block =>
         block.footnotes?.length ? [{ text: block.text ?? '', anchorsUtf16: block.footnotes.map(note => note.anchorUtf16) }] : [])),
@@ -934,59 +936,35 @@ export async function advanceNativeStage(
     if (reason !== null && !skipRevision) throw new IssueError('STEP_CHANGED_RESUME_FIRST');
     const runDir = await ensurePrivateRunDir(root, selection.runRef);
     const { runner, hostIdentity } = await openStageRunner(root, options, ledger, nextStage);
-
+    const fence = getLeaseWriterFenceToken(lease.lease);
+    const fencedRunner: AppleEventScriptRunner = async request => {
+      assertWriterFenceToken(fence);
+      const result = await runner(request);
+      assertWriterFenceToken(fence);
+      return result;
+    };
+    assertWriterFenceToken(fence);
     const coordinated = await runNativeStageInDaemonCoordinator({
-      root,
-      repo,
-      selection,
-      actorId: options.actorId,
-      stage: nextStage,
-      expectedDigest: currentDigest,
-      planId: plan.planId,
-      planVersion: plan.version,
-      compositionId: composition.compositionId,
+      root, repo, selection, actorId: options.actorId, stage: nextStage, expectedDigest: currentDigest,
+      planId: plan.planId, planVersion: plan.version, compositionId: composition.compositionId,
       derivativeSha256: composition.derivativeSha256,
-      idmlSourceFileId: composition.idmlSourceFileId,
-      idmlSourceSha256: composition.idmlSourceSha256,
+      idmlSourceFileId: composition.idmlSourceFileId, idmlSourceSha256: composition.idmlSourceSha256,
       derivativeArtifactId: 'derivativeArtifactId' in composition ? composition.derivativeArtifactId : undefined,
-      runDir,
-      hostIdentity,
-      hostLockPath: options.hostLockPath ?? options.syntheticHostLockPath,
-      fenceToken: getLeaseWriterFenceToken(lease.lease),
+      runDir, hostIdentity, hostLockPath: options.hostLockPath ?? options.syntheticHostLockPath, fenceToken: fence,
       executeStage: ({ executionRunId, jobId, hostIdentity: activeHostIdentity, lock }) =>
         runStageWithRunningAndReconciliationGuards({
-          root,
-          repo,
-          selection,
-          plan,
-          composition,
-          ledger,
-          nextStage,
-          currentDigest,
-          runDir,
-          runner,
-          options,
-          executionRunId,
-          jobId,
-          hostIdentity: activeHostIdentity,
-          lock,
+          root, repo, selection, plan, composition, ledger, nextStage, currentDigest, runDir,
+          runner: fencedRunner, options, executionRunId, jobId, hostIdentity: activeHostIdentity, lock,
         }),
-      writeTerminalLedger: (record) =>
-        writeNativeStageLedger(root, {
-          ...ledger,
-          updatedAt: record.updatedAt,
-          stages: { ...ledger.stages, [nextStage]: record },
-        }),
+      writeTerminalLedger: (record) => writeNativeStageLedger(root, {
+        ...ledger, updatedAt: record.updatedAt, stages: { ...ledger.stages, [nextStage]: record },
+      }),
     });
-
     return {
       ledger: coordinated.ledger,
       stage: nextStage,
       record: coordinated.record,
-      nextStage: resolveNextNativeStageFromLedger({
-        ledger: coordinated.ledger,
-        requiresThreeWayRevision: requiresThreeWay,
-      }),
+      nextStage: resolveNextNativeStageFromLedger({ ledger: coordinated.ledger, requiresThreeWayRevision: requiresThreeWay }),
     };
   } finally {
     await lease.lease.release();

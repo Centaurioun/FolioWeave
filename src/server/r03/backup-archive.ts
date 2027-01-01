@@ -1,3 +1,4 @@
+import {assertBackupReady} from './backup-readiness.ts';
 import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -380,6 +381,7 @@ export async function createApplicationBackup(
   });
   const lease = await acquireLocalDataLease(source);
   try {
+    await assertBackupReady(source);
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
@@ -430,6 +432,7 @@ export async function createApplicationBackup(
       files: normalizedFiles,
     });
     checkTransferCancellation(options);
+    await assertBackupReady(source);
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);
     return {
