@@ -25,7 +25,7 @@ import {
 } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import { analyzeStoryFlows } from '../../../packages/story-flow/src/graph.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
-import { compileArticleForComposition, type CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
+import type { CompiledArticleArtifact } from '../compiled-manuscript-composition.ts';
 import {
   assertThreeWayRemeasurementClean,
   evaluateThreeWayRemeasurement,
@@ -42,6 +42,8 @@ import type { ProjectRepository } from '../repository.ts';
 import { eligibleStories, sourceForPlan, storyRef } from '../agent-layout.ts';
 import { reviewWordTransfer } from '../word-template-transfer.ts';
 import { issue, IssueError } from './issue.ts';
+import { compileValidatedChangePair } from './revision-native-baseline.ts';
+import { planStructuredRevision, requiresStructuredRevision } from './revision-structured-plan.ts';
 import {
   decodeSafeStoryXml,
   hasUnsupportedParagraphFeatures,
@@ -209,25 +211,6 @@ function verifyPatchedParagraphs(
   }
 }
 
-async function compileValidatedChangePair(params: {
-  repo: ProjectRepository;
-  projectId: string;
-  oldArticleId: string;
-  revisedArticleId: string;
-  change: NonNullable<IssuePlan['derivedFrom']>['changes'][number];
-}) {
-  const { repo, projectId, oldArticleId, revisedArticleId, change } = params;
-  const original = sourceForPlan(repo, projectId, oldArticleId);
-  const next = sourceForPlan(repo, projectId, revisedArticleId);
-  if (original.file.sha256 !== change.originalSha256 || next.file.sha256 !== change.replacementSha256) {
-    throwRevisionConflict(change.position, 0);
-  }
-  const before = await compileArticleForComposition({ article: original.article, sourceDocxBytes: original.bytes });
-  const after = await compileArticleForComposition({ article: next.article, sourceDocxBytes: next.bytes });
-  if (before.coverage.requiresReview || after.coverage.requiresReview) throwRevisionConflict(change.position, 0);
-  return { original, next, before, after };
-}
-
 function resolveExpectedParagraphArrays(
   result: { expected: StoryParagraphs | string[] },
   current: StoryParagraphs,
@@ -252,11 +235,25 @@ async function applySingleChangeToStory(ctx: {
   localReview: boolean;
   edits: RetouchEditRecord[];
   preserved: RetouchPreservedRecord[];
+  expectedByPosition?: Map<number, string[]>;
   reviewBytes: number;
 }): Promise<number> {
   const { repo, plan, base, session, eligible, flows, patched, change, localReview, edits, preserved } = ctx;
   const position = change.position;
   const { oldArticle, revisedArticle } = validateChangeArticles(base, plan, position);
+  const compiled = await compileValidatedChangePair({
+    repo,
+    projectId: plan.projectId,
+    oldArticleId: oldArticle.articleId,
+    revisedArticleId: revisedArticle.articleId,
+    change,
+  });
+  if (requiresStructuredRevision(compiled.before) || requiresStructuredRevision(compiled.after)) {
+    if (!ctx.expectedByPosition) throwRevisionConflict(position, 0);
+    return planStructuredRevision({
+      ...ctx, compiled, position, storyId: oldArticle.targetStoryId!, expectedByPosition: ctx.expectedByPosition,
+    });
+  }
   const { filePath, xml } = resolveTargetStoryXml({
     session,
     eligible,
@@ -264,13 +261,6 @@ async function applySingleChangeToStory(ctx: {
     patched,
     targetStoryId: oldArticle.targetStoryId!,
     position,
-  });
-  const compiled = await compileValidatedChangePair({
-    repo,
-    projectId: plan.projectId,
-    oldArticleId: oldArticle.articleId,
-    revisedArticleId: revisedArticle.articleId,
-    change,
   });
   const current = extractStoryParagraphsFromXml(xml);
   const spans = [...xml.matchAll(/<ParagraphStyleRange(?:\s[^<>]*)?>[\s\S]*?<\/ParagraphStyleRange>/g)];
@@ -284,11 +274,14 @@ async function applySingleChangeToStory(ctx: {
     compiled.after,
     position,
   );
-  const result = needsAlignment(beforeBlocks, afterBlocks)
+  const structural = needsAlignment(beforeBlocks, afterBlocks);
+  if (structural && ctx.expectedByPosition) throwRevisionConflict(position, 0);
+  const result = structural
     ? alignStory({ before: beforeBlocks, after: afterBlocks, current, spans, xml, position, localReview, edits, preserved, reviewBytes: ctx.reviewBytes })
     : patchStoryParagraphs({ xml, beforeBlocks, afterBlocks, current, spans, position, localReview, edits, preserved, reviewBytes: ctx.reviewBytes });
   const { expectedMeta, expectedTexts } = resolveExpectedParagraphArrays(result, current);
   verifyPatchedParagraphs(result.xml, expectedMeta, expectedTexts, position);
+  ctx.expectedByPosition?.set(position, expectedTexts);
   patched.set(filePath, Buffer.from(result.xml));
   return result.reviewBytes;
 }
@@ -300,6 +293,7 @@ async function applyAllIdmlChanges(params: {
   session: IdmlSession;
   changes: NonNullable<IssuePlan['derivedFrom']>['changes'];
   localReview: boolean;
+  expectedByPosition?: Map<number, string[]>;
 }) {
   const { repo, plan, base, session, changes, localReview } = params;
   const eligible = eligibleStories(session.report);
@@ -307,8 +301,12 @@ async function applyAllIdmlChanges(params: {
   const patched = new Map<string, Buffer>();
   const edits: RetouchEditRecord[] = [];
   const preserved: RetouchPreservedRecord[] = [];
+  const seen = new Set<string>();
   let reviewBytes = 0;
   for (const change of changes) {
+    const storyId = base.articles.find(article => article.position === change.position)?.targetStoryId;
+    if (!storyId || seen.has(storyId)) throwRevisionConflict(change.position, 0);
+    seen.add(storyId);
     reviewBytes = await applySingleChangeToStory({
       repo,
       plan,
@@ -321,6 +319,7 @@ async function applyAllIdmlChanges(params: {
       localReview,
       edits,
       preserved,
+      expectedByPosition: params.expectedByPosition,
       reviewBytes,
     });
   }
@@ -344,6 +343,28 @@ async function loadValidatedRetouchSession(repo: ProjectRepository, input: z.inf
     throw new IssueError('RETURNED_IDML_UNREADABLE');
   }
   return { plan, base, file, session, changes: origin.changes };
+}
+
+// Private execution input only. The public preview must never return the
+// merged manuscript or accept the live document as the reference text.
+export async function nativeRevisionInput(repo: ProjectRepository, input: z.infer<typeof RetouchSelection>) {
+  const source = await loadValidatedRetouchSession(repo, input);
+  const expectedByPosition = new Map<number, string[]>();
+  const { edits, preserved } = await applyAllIdmlChanges({
+    repo, ...source, localReview: true, expectedByPosition,
+  });
+  if (!edits.length) throw new IssueError('NO_TEXT_EDITS');
+  return { edits, preserved, expectedByPosition };
+}
+
+export async function nativeRevisionPreview(repo: ProjectRepository, input: z.infer<typeof RetouchSelection>) {
+  const { edits, preserved, expectedByPosition } = await nativeRevisionInput(repo, input);
+  return {
+    kind: 'preview' as const,
+    digest: fingerprint([input, edits, preserved, [...expectedByPosition]]),
+    editedPositions: edits.map(({ position, paragraph }) => ({ position, paragraph })),
+    preservedCount: preserved.length,
+  };
 }
 
 export async function retouchedLayout(

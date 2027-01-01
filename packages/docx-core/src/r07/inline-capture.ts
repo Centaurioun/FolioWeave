@@ -12,6 +12,8 @@ import {
   classifyRunProperty,
 } from '../ooxml-property-policy.ts';
 
+export const TEXT_BOX_REVIEW_FLAG = 'textBox(w:txbxContent)';
+
 export interface ParagraphExtraction {
   text: string;
   styleVal: string | null;

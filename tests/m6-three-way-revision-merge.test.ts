@@ -97,6 +97,9 @@ async function compileVmHostFixture() {
   ];
   const story = {
     id: 77,
+    get contents() { return paras.map((paragraph) => paragraph.contents).join(''); },
+    set contents(_value: string) { throw new Error('fixture story must not be replaced'); },
+    characters: { length: 36 },
     overflows: false,
     paragraphs: { length: paras.length, item: (idx: number) => paras[idx]! },
     textContainers: [{ id: 12, visible: true, locked: false, itemLayer: { visible: true, locked: false } }],
@@ -116,8 +119,9 @@ async function compileVmHostFixture() {
   const execR14 = runInNewContext(
     wrapped,
     {
-      app: { documents: [doc] },
+      app: { documents: [doc], scriptPreferences: {} },
       rt,
+      MeasurementUnits: { POINTS: 1 },
       evaluateStoryActiveVisibleCheck: (_d: unknown, id: string) =>
         id === '77' ? { story, check: { checkStatus: 'verified-active' } } : { story: null, check: { checkStatus: 'orphan-or-unplaced' } },
       resolveNamedStyle: () => null,
@@ -258,4 +262,72 @@ test('M6 review fix #1b: formattingHints & property constructs trigger wordForma
   assert.equal(computeThreeWayEditorialMerge({ original: hintOrig, revised: hintChanged, retouched: [{ paragraphIndex: 0, text: 'Sabit' }] }).blocks[0]!.wordFormatChanged, true);
   assert.equal(computeThreeWayEditorialMerge({ original: hintOrig, revised: propChanged, retouched: [{ paragraphIndex: 0, text: 'Sabit' }] }).blocks[0]!.wordFormatChanged, true);
   assert.equal(computeThreeWayEditorialMerge({ original: benignOrig, revised: benignRev, retouched: [{ paragraphIndex: 0, text: 'Sabit' }] }).blocks[0]!.wordFormatChanged, false);
+});
+
+test('native composition refuses a nonrectangular table before writing any story', async () => {
+  const { execR14, paras } = await compileVmHostFixture();
+  const before = paras.map((paragraph) => paragraph.contents);
+  assert.throws(() => execR14('compose-multi-article', {
+    expectedNativeDocumentId: 501,
+    expectedPath: '/tmp/work.indd',
+    articles: [{
+      articleId: 'fixture-article',
+      targetStoryId: '77',
+      blocks: [{ kind: 'table', rows: [['A', 'B'], ['C']] }],
+    }],
+  }, 'heartbeat.json'), /native-table-shape-invalid:0/);
+  assert.deepEqual(paras.map((paragraph) => paragraph.contents), before);
+});
+
+test('native composition refuses a footnote anchor inside a surrogate pair before writing any story', async () => {
+  const { execR14, paras } = await compileVmHostFixture();
+  const before = paras.map((paragraph) => paragraph.contents);
+  assert.throws(() => execR14('compose-multi-article', {
+    expectedNativeDocumentId: 501,
+    expectedPath: '/tmp/work.indd',
+    articles: [{
+      articleId: 'fixture-article',
+      targetStoryId: '77',
+      blocks: [{
+        kind: 'paragraph',
+        text: 'A😀B',
+        footnotes: [{ text: 'Source note', anchorUtf16: 2 }],
+      }],
+    }],
+  }, 'heartbeat.json'), /native-footnote-anchor-invalid:0:0/);
+  assert.deepEqual(paras.map((paragraph) => paragraph.contents), before);
+});
+
+test('native production preserves the composed story and its styles when source text matches', async () => {
+  const { execR14, paras } = await compileVmHostFixture();
+  const before = structuredClone(paras);
+  const outcome = execR14('compose-multi-article', {
+    expectedNativeDocumentId: 501,
+    expectedPath: '/tmp/work.indd',
+    preserveMatchingStoryFormatting: true,
+    articles: [{
+      articleId: 'fixture-article',
+      targetStoryId: '77',
+      blocks: paras.map((paragraph) => ({ text: paragraph.contents.replace(/\r$/, '') })),
+    }],
+  }, 'heartbeat.json');
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(paras, before);
+});
+
+test('native reopened verification rejects changed text in an active story', async () => {
+  const { execR14, paras } = await compileVmHostFixture();
+  const blocks = paras.map((paragraph) => ({ text: paragraph.contents.replace(/\r$/, '') }));
+  const params = {
+    expectedNativeDocumentId: 501,
+    expectedPath: '/tmp/work.indd',
+    allowUnsaved: false,
+    articles: [{ articleId: 'reopen-fixture', targetStoryId: '77', blocks }],
+  };
+  assert.equal(execR14('verify-reopened-article-stories', params, 'heartbeat.json').verified, 1);
+  paras[1]!.contents = 'Farklı cümle.\r';
+  assert.throws(
+    () => execR14('verify-reopened-article-stories', params, 'heartbeat.json'),
+    /native-reopened-story-text-mismatch:1/,
+  );
 });
