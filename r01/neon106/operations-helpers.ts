@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { resolvePackagePath } from '../../src/server/package-root.ts';
 import type express from 'express';
 import {
   NATIVE_AUTHORITY_CONTRACT_ID,
@@ -157,7 +158,7 @@ export async function buildConsumedNativePublishPayload(ctx: {
     throw new Error('NATIVE_PUBLISH_CONSUMED_APPROVAL_SCOPE_MISMATCH');
   }
   const comp = nativeScope.nativeComposition;
-  const outputScope = path.resolve(process.cwd(), '.local', 'artifacts', 'publishing', nativeScope.nativeRunId);
+  const outputScope = resolvePackagePath('.local', 'artifacts', 'publishing', nativeScope.nativeRunId);
   const nativeAuthorityContract = {
     contractId: NATIVE_AUTHORITY_CONTRACT_ID,
     contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,

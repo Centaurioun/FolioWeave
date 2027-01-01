@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import express from 'express';
 import { UxpRuntimeVersionSchema } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 import { isProjectWriterAuthorityError, withProjectWriterOperation } from '../../src/server/writer-authority.ts';
+import { resolvePackagePath } from '../../src/server/package-root.ts';
 import { DISCOVERY_DISABLED, type ServerRouteContext } from '../server-context.ts';
 
 export const REVIEWED_CANDIDATE_HASHES = {
@@ -27,7 +28,7 @@ export function extractBearerToken(authorization: string | undefined): string | 
 }
 
 export async function verifyDiscoveryCandidateInventory(): Promise<boolean> {
-  const candidateRoot = path.resolve(process.cwd(), 'tools/native-inspector/discovery-candidate');
+  const candidateRoot = resolvePackagePath('tools', 'native-inspector', 'discovery-candidate');
   try {
     const [manifest, index, mainJs] = await Promise.all(
       ['manifest.json', 'index.html', 'main.js'].map((file) => readFile(path.join(candidateRoot, file))),
