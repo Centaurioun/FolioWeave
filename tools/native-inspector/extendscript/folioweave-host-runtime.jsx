@@ -1239,18 +1239,6 @@
     };
   }
 
-  function isSupportedImageFileName(name, sha256) {
-    if (typeof name !== "string" || !/^[a-f0-9]{64}$/.test(sha256)) return false;
-    var prefix = "fw-" + sha256 + ".";
-    if (name.indexOf(prefix) !== 0) return false;
-    var ext = name.slice(prefix.length).toLowerCase();
-    return (
-      ext === "png" || ext === "jpg" || ext === "jpeg" ||
-      ext === "pdf" || ext === "ai" || ext === "psd" ||
-      ext === "tif" || ext === "tiff" || ext === "eps"
-    );
-  }
-
   function extractEffectivePpiPair(graphic) {
     try {
       var pair = graphic.effectivePpi;
@@ -1262,244 +1250,6 @@
       return [Math.round(x * 100) / 100, Math.round(y * 100) / 100];
     } catch (_ePpi) {}
     return null;
-  }
-
-  function extractLinkXmpString(link, prop) {
-    try {
-      if (link && link.linkXmp && typeof link.linkXmp[prop] === "string") {
-        var val = link.linkXmp[prop].replace(/^\s+|\s+$/g, "");
-        if (val.length > 0) return val.slice(0, 512);
-      }
-    } catch (_eXmp) {}
-    return null;
-  }
-
-  var IMAGE_ANCHOR_LABEL = "FolioWeave.NativeImageAnchor.v1";
-
-  function validateImageScope(params, docs, unsaved) {
-    if (typeof params.apply !== "boolean") throw new Error("image-scope-invalid");
-    if (unsaved ? params.expectedPath !== null : !params.expectedPath) throw new Error("image-scope-invalid");
-    if (docs.length !== 1 || getModalState() !== false) throw new Error("image-scope-invalid");
-    if (!isArray(params.items) || !params.items.length || params.items.length > 4997) throw new Error("image-scope-invalid");
-  }
-
-  function imageDocumentScope(params) {
-    var docs = app.documents, apply = params.apply === true;
-    var unsaved = apply || params.inspectUnsaved === true;
-    validateImageScope(params, docs, unsaved);
-    var doc = findExactTargetDocument(docs, params.expectedNativeDocumentId, params.expectedPath, unsaved);
-    var wasModified = doc.modified;
-    if (unsaved ? doc.saved !== false : (!doc.saved || wasModified !== false)) throw new Error("image-document-state");
-    if (!apply && typeof wasModified !== "boolean") throw new Error("image-document-state");
-    var dir = new Folder(params.directory);
-    if (!dir.exists || dir.alias || dir.name !== "Links" || dir.fsName !== params.directory) throw new Error("image-directory-invalid");
-    return { docs: docs, doc: doc, dir: dir, apply: apply, unsaved: unsaved, wasModified: wasModified };
-  }
-
-  function onlyGraphic(box) {
-    var graphics = box.allGraphics;
-    if (!graphics || graphics.length !== 1) throw new Error("image-graphic-ambiguous");
-    return typeof graphics.item === "function" ? graphics.item(0) : graphics[0];
-  }
-
-  function indexImageAnchors(doc, budget) {
-    var byAnchor = {}, rects = readCollection(doc.rectangles, "image-anchor", budget);
-    for (var i = 0; i < rects.length; i++) {
-      var token = rects[i].extractLabel(IMAGE_ANCHOR_LABEL);
-      if (!token) continue;
-      if (!/^[a-f0-9]{64}$/.test(token) || byAnchor[token]) throw new Error("image-anchor-ambiguous");
-      byAnchor[token] = rects[i];
-    }
-    return byAnchor;
-  }
-
-  function near(a, b) {
-    return isFiniteNum(a) && isFiniteNum(b) && Math.abs(a - b) <= 0.25;
-  }
-
-  function relativeBounds(frame, page) {
-    var b = roundBounds(frame.geometricBounds), p = roundBounds(page.bounds);
-    if (!b || !p) throw new Error("image-bounds-unavailable");
-    return [b[0]-p[0], b[1]-p[1], b[2]-p[0], b[3]-p[1]];
-  }
-
-  function imageAligned(frame, page, row) {
-    var rect = relativeBounds(frame, page);
-    for (var k = 0; k < 4; k++) {
-      if (!near(rect[k], row.rect[k])) return false;
-    }
-    return true;
-  }
-
-  function validateImageRow(row, page) {
-    if (!page || !isSafeInt(row.pageIndex) || page.documentOffset !== row.pageIndex) throw new Error("image-row-invalid");
-    var rect = row.rect;
-    if (!isArray(rect) || rect.length !== 4 || rect[2] <= rect[0] || rect[3] <= rect[1]) throw new Error("image-row-invalid");
-    if (!isSupportedImageFileName(row.name, row.sha256)) throw new Error("image-row-invalid");
-    if (row.fit !== "cover" && row.fit !== "contain") throw new Error("image-row-invalid");
-  }
-
-  function imageContentMatches(frame, row, apply) {
-    if (apply && row.emptyGraphicRectangle === true) {
-      return row.originalName === "empty-frame" && frame.graphics.length === 0 &&
-        frame.allPageItems.length === 0 && frame.contentType === ContentType.GRAPHIC_TYPE;
-    }
-    if (frame.allGraphics.length !== 1) return false;
-    var link = onlyGraphic(frame).itemLink;
-    return link && link.isValid && link.name === (apply ? row.originalName : row.name);
-  }
-
-  function safeImageFrame(frame, page) {
-    if (frame.locked || !frame.visible || frame.nonprinting) return false;
-    if (!frame.itemLayer.visible || frame.itemLayer.locked || frame.itemLayer.printable === false) return false;
-    return frame.absoluteRotationAngle === 0 && frame.absoluteShearAngle === 0 && frame.parentPage.id === page.id;
-  }
-
-  function selectImageFrame(candidates, page, row, anchor, apply) {
-    var target = null;
-    for (var j = 0; j < candidates.length; j++) {
-      var frame = candidates[j];
-      if (anchor && (frame.id !== anchor.id || frame.extractLabel(IMAGE_ANCHOR_LABEL) !== row.frameAnchor)) continue;
-      if (!imageAligned(frame, page, row)) continue;
-      if (!imageContentMatches(frame, row, apply)) continue;
-      if (target || !safeImageFrame(frame, page)) throw new Error("image-frame-unsafe");
-      target = frame;
-    }
-    if (!target || !numericId(target.id) || !numericId(page.id)) throw new Error("image-frame-ambiguous");
-    return target;
-  }
-
-  function resolveImageAnchor(token, doc, index) {
-    if (typeof token === "undefined") return null;
-    if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) throw new Error("image-anchor-invalid");
-    if (!index.anchors) index.anchors = indexImageAnchors(doc, index.budget);
-    if (!index.anchors[token]) throw new Error("image-anchor-missing");
-    return index.anchors[token];
-  }
-
-  // Resolve the entire batch before the first placement, sharing one collection budget.
-  function prepareImageTasks(scope, items) {
-    var index = { budget: { totalItems: 0 }, anchors: null };
-    var pages = readCollection(scope.doc.pages, "image-page", index.budget);
-    var groups = {}, used = {}, work = [];
-    for (var i = 0; i < items.length; i++) {
-      var row = items[i], page = pages[row.pageIndex];
-      validateImageRow(row, page);
-      var anchor = resolveImageAnchor(row.frameAnchor, scope.doc, index);
-      var file = new File(scope.dir.fsName + "/" + row.name);
-      if (!file.exists || file.alias || file.parent.fsName !== scope.dir.fsName) throw new Error("image-file-unavailable");
-      var key = "p" + row.pageIndex;
-      if (!groups[key]) groups[key] = readCollection(page.rectangles, "image-rectangle", index.budget);
-      var target = selectImageFrame(groups[key], page, row, anchor, scope.apply);
-      if (used["f" + target.id]) throw new Error("image-frame-ambiguous");
-      used["f" + target.id] = true;
-      work.push({ frame: target, frameId: target.id, row: row, page: page, pageId: page.id, file: file });
-    }
-    return work;
-  }
-
-  function sameImageTarget(task) {
-    var box = task.frame, item = task.row;
-    if (box.id !== task.frameId || box.parentPage.id !== task.pageId) return false;
-    if (box.parentPage.documentOffset !== item.pageIndex) return false;
-    return !item.frameAnchor || box.extractLabel(IMAGE_ANCHOR_LABEL) === item.frameAnchor;
-  }
-
-  function checkImageTarget(scope, expectedId, task) {
-    if (scope.docs.length !== 1 || getModalState() !== false) throw new Error("image-target-changed");
-    if (!scope.doc.isValid || String(scope.doc.id) !== String(expectedId)) throw new Error("image-target-changed");
-    if (!imageAligned(task.frame, task.page, task.row) || !sameImageTarget(task)) throw new Error("image-target-changed");
-  }
-
-  function placeImageTask(task) {
-    var box = task.frame, item = task.row;
-    if (item.emptyGraphicRectangle === true) {
-      if (box.allGraphics.length || box.allPageItems.length || box.contentType !== ContentType.GRAPHIC_TYPE)
-        throw new Error("image-frame-occupied");
-      box.place(task.file, false);
-      if (box.allGraphics.length !== 1) throw new Error("image-place-failed");
-    } else onlyGraphic(box).itemLink.relink(task.file);
-    if (onlyGraphic(box).itemLink.status === LinkStatus.LINK_OUT_OF_DATE) onlyGraphic(box).itemLink.update();
-    box.fit(item.fit === "cover" ? FitOptions.FILL_PROPORTIONALLY : FitOptions.PROPORTIONALLY);
-    box.fit(FitOptions.CENTER_CONTENT);
-  }
-
-  function checkImagePlacement(task, graphic, link) {
-    if (!sameImageTarget(task)) throw new Error("image-placement-changed");
-    if (!link.isValid || link.status !== LinkStatus.NORMAL || localLinkFile(link).fsName !== task.file.fsName)
-      throw new Error("image-placement-changed");
-    if (!imageAligned(task.frame, task.page, task.row)) throw new Error("image-placement-changed");
-    if (graphic.absoluteRotationAngle !== 0 || graphic.absoluteShearAngle !== 0) throw new Error("image-placement-changed");
-    if (graphic.absoluteHorizontalScale <= 0 || graphic.absoluteVerticalScale <= 0 ||
-        !near(graphic.absoluteHorizontalScale, graphic.absoluteVerticalScale)) throw new Error("image-placement-changed");
-  }
-
-  function measuredImageCrop(b, g, fit) {
-    var dx = g[3] - g[1] - (b[3] - b[1]), dy = g[2] - g[0] - (b[2] - b[0]);
-    if (!near((b[0]+b[2])/2, (g[0]+g[2])/2) || !near((b[1]+b[3])/2, (g[1]+g[3])/2))
-      throw new Error("image-fit-mismatch");
-    if (!near(dx, 0) && !near(dy, 0)) throw new Error("image-fit-mismatch");
-    if (fit === "cover" ? dx < -0.25 || dy < -0.25 : dx > 0.25 || dy > 0.25) throw new Error("image-fit-mismatch");
-    return {
-      topPt: Math.round((g[0] - b[0]) * 1000) / 1000,
-      leftPt: Math.round((g[1] - b[1]) * 1000) / 1000,
-      bottomPt: Math.round((b[2] - g[2]) * 1000) / 1000,
-      rightPt: Math.round((b[3] - g[3]) * 1000) / 1000
-    };
-  }
-
-  function inspectImageTask(task) {
-    var box = task.frame, item = task.row;
-    var graphic = onlyGraphic(box), current = graphic.itemLink;
-    checkImagePlacement(task, graphic, current);
-    var b = relativeBounds(box, task.page), g = relativeBounds(graphic, task.page);
-    var cropBounds = measuredImageCrop(b, g, item.fit);
-    var ppiPair = extractEffectivePpiPair(graphic);
-    var captionText = extractLinkXmpString(current, "description");
-    var creditText = extractLinkXmpString(current, "author");
-    var frameResult = {
-      frameRef: item.frameRef,
-      sha256: item.sha256,
-      pageIndex: box.parentPage.documentOffset,
-      nativePageId: numericId(box.parentPage.id),
-      nativeFrameId: numericId(box.id),
-      linkedFilePath: localLinkFile(current).fsName,
-      bounds: b,
-      graphic: g,
-      cropBounds: cropBounds
-    };
-    if (item.frameAnchor) frameResult.frameAnchor = box.extractLabel(IMAGE_ANCHOR_LABEL);
-    if (ppiPair) frameResult.measuredEffectivePpi = Math.min(ppiPair[0], ppiPair[1]);
-    if (captionText !== null) frameResult.captionText = captionText;
-    if (creditText !== null) frameResult.creditText = creditText;
-    return frameResult;
-  }
-
-  function runImageTasks(scope, params, heartbeatPath) {
-    var work = prepareImageTasks(scope, params.items), frames = [];
-    for (var n = 0; n < work.length; n++) {
-      checkImageTarget(scope, params.expectedNativeDocumentId, work[n]);
-      if (scope.apply) {
-        writeHeartbeat(heartbeatPath, "placing-image", { index: n });
-        placeImageTask(work[n]);
-      }
-      frames.push(inspectImageTask(work[n]));
-    }
-    return frames;
-  }
-
-  function handleIssueImages(params, heartbeatPath) {
-    var scope = imageDocumentScope(params), doc = scope.doc;
-    var units = app.scriptPreferences.measurementUnit;
-    try {
-      app.scriptPreferences.measurementUnit = MeasurementUnits.POINTS;
-      var frames = runImageTasks(scope, params, heartbeatPath);
-      if (!scope.apply && (doc.modified !== scope.wasModified || doc.saved !== !scope.unsaved))
-        throw new Error("image-inspection-mutated-document");
-      return { ok: true, operation: "issue-images", documentId: numericId(doc.id), applied: scope.apply, frames: frames };
-    } finally {
-      app.scriptPreferences.measurementUnit = units;
-    }
   }
 
   function readUniformTracking(story) {
@@ -2220,14 +1970,13 @@
     return { ok: true, operation: "close-target-document", capturedAt: isoNow(), closedDocumentId: id, remainingDocumentCount: app.documents.length };
   }
 
-  function dispatchR14Operation(op, params, heartbeatPath) {
-    if (typeof __FW_R14_PATH !== "string") {
-      throw new Error("unsupported-operation:" + op);
-    }
-    var r14File = new File(__FW_R14_PATH);
-    if (!r14File.exists) {
-      throw new Error("unsupported-operation:" + op);
-    }
+  function dispatchHostOperation(op, params, heartbeatPath) {
+    var images = op === "issue-images";
+    var path = images ? (typeof __FW_IMAGES_PATH === "string" && __FW_IMAGES_PATH)
+                      : (typeof __FW_R14_PATH === "string" && __FW_R14_PATH);
+    if (!path) throw new Error("unsupported-operation:" + op);
+    var moduleFile = new File(path);
+    if (!moduleFile.exists) throw new Error("unsupported-operation:" + op);
     $.global.__fwRuntime = {
       isSafeInt: isSafeInt,
       isFiniteNum: isFiniteNum,
@@ -2243,6 +1992,7 @@
       findExactTargetDocument: findExactTargetDocument,
       resolveDocumentFilePaths: resolveDocumentFilePaths,
       localLinkFile: localLinkFile,
+      extractEffectivePpiPair: extractEffectivePpiPair,
       fsPathOf: fsPathOf,
       isWithinFolder: isWithinFolder,
       readCollection: readCollection,
@@ -2250,7 +2000,8 @@
       safeNum: safeNum,
       withLiteralText: withLiteralText
     };
-    $.evalFile(r14File);
+    $.evalFile(moduleFile);
+    if (images) return $.global.__fwRuntime.handleIssueImages(params, heartbeatPath);
     var res = $.global.__fwRuntime.dispatchR14(op, params, heartbeatPath);
     if (res === null) {
       throw new Error("unsupported-operation:" + op);
@@ -2277,7 +2028,6 @@
         if (getModalState() !== false) throw new Error("host-in-modal-state-or-unknown");
         if (op === "create-synthetic-fixture") return handleCreateSyntheticFixture(params, heartbeatPath);
         if (op === "inspect-target-document") return handleInspectTargetDocument(params);
-        if (op === "issue-images") return handleIssueImages(params, heartbeatPath);
         if (op === "paragraph-flow") return handleParagraphFlow(params);
         if (op === "fit-overset-tracking") return handleBoundedTracking(params);
         if (op === "inspect-composed-document") return handleInspectComposedDocument(params);
@@ -2287,7 +2037,7 @@
         if (op === "export-pdf-proof") return handleExportPdfProof(params, heartbeatPath);
         if (op === "open-target-document") return handleOpenTargetDocument(params);
         if (op === "close-target-document") return handleCloseTargetDocument(params);
-        return dispatchR14Operation(op, params, heartbeatPath);
+        return dispatchHostOperation(op, params, heartbeatPath);
       });
 
       writeUtf8File(__FW_RESULT_PATH, jsonStringify(result));

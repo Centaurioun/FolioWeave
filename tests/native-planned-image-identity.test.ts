@@ -80,6 +80,7 @@ test('the selected IDML rectangle carries its plan-bound identity into the deriv
 
 async function simulatedHost(item: ImageInstruction) {
   const script = await readFile(new URL('../tools/native-inspector/extendscript/folioweave-host-runtime.jsx', import.meta.url), 'utf8');
+  const imageScript = await readFile(new URL('../tools/native-inspector/extendscript/folioweave-issue-images.jsx', import.meta.url), 'utf8');
   const writes: string[] = [];
   const link = {
     name: item.originalName, filePath: '/source/' + item.originalName, status: 'normal', isValid: true,
@@ -105,14 +106,20 @@ async function simulatedHost(item: ImageInstruction) {
     id: 42, isValid: true, modified: true, saved: false, fullName: '', pages: [page], rectangles: page.rectangles,
   };
   const app = {modalState: false, documents: {length: 1, item: () => document}, scriptPreferences: {measurementUnit: 'mm'}};
-  const invoke = runInNewContext(script.replace('return main();', 'return handleIssueImages;'), {
+  const context = {
+    __FW_IMAGES_PATH: '/synthetic/folioweave-issue-images.jsx',
+    $: { global: {}, evalFile(file: { fsName: string }) {
+      assert.equal(file.fsName, context.__FW_IMAGES_PATH);
+      runInNewContext(imageScript, context);
+    } },
     app, MeasurementUnits: {POINTS: 'pt'}, LinkStatus: {NORMAL: 'normal', LINK_OUT_OF_DATE: 'changed'},
     FitOptions: {FILL_PROPORTIONALLY: 1, CENTER_CONTENT: 2},
     File: class { exists = true; parent: {fsName: string}; constructor(public fsName: string) { this.parent = {fsName: dirname(fsName)}; } },
     Folder: class { exists = true; name = 'Links'; constructor(public fsName: string) {} },
-  });
+  };
+  const invoke = runInNewContext(script.replace('return main();', 'return dispatchHostOperation;'), context);
   const runner: AppleEventScriptRunner = async ({params}) => {
-    const parsedResult = invoke(params, null);
+    const parsedResult = invoke('issue-images', params, null);
     return { parsedResult, stdout: '', resultJson: JSON.stringify(parsedResult), durationMs: 1,
       paramsPath: '', resultPath: '', bootstrapPath: '', heartbeatPath: '' };
   };

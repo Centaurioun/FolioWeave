@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mkdir, realpath, open } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from '../../../packages/native-bridge/src/appleevent-runner.ts';
 import { inspectExportedPdfFile } from '../../../packages/native-bridge/src/r05/pdf-inspector.ts';
@@ -12,26 +13,49 @@ export function fixedPageName(sha256: string) {
   return 'fw-fixed-' + sha256 + '.pdf';
 }
 
+type FixedPageAsset = NonNullable<FixedPageSelection['fixedPageAssets']>[number];
+
+function selectedPdf(repo: ProjectRepository, projectId: string, row: FixedPageAsset) {
+  const file = repo.getFile(row.fileId);
+  const matches = file?.kind === 'pdf' && file.projectId === projectId && file.sha256 === row.sourceSha256;
+  if (!matches) throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
+  return file;
+}
+
+function readFixedPageSource(repo: ProjectRepository, projectId: string, row: FixedPageAsset) {
+  const file = selectedPdf(repo, projectId, row);
+  const bytes = repo.getFileBuffer(row.fileId);
+  if (!bytes || bytes.length !== file.sizeBytes) throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
+  if (createHash('sha256').update(bytes).digest('hex') !== row.sourceSha256) {
+    throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
+  }
+  return { row: { ...row }, bytes };
+}
+
 export function resolveFixedPageAssets(repo: ProjectRepository, projectId: string, selection: FixedPageSelection) {
   if (!validFixedPageReservations(selection)) throw new IssueError('FIXED_PAGE_RESERVATION_INVALID');
-  const assets = (selection.fixedPageAssets ?? []).map(row => {
-    const file = repo.getFile(row.fileId);
-    const bytes = repo.getFileBuffer(row.fileId);
-    if (file?.projectId !== projectId || file.kind !== 'pdf' || file.sha256 !== row.sourceSha256 ||
-        !bytes || bytes.length !== file.sizeBytes ||
-        createHash('sha256').update(bytes).digest('hex') !== row.sourceSha256) {
-      throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
-    }
-    return { row: { ...row }, bytes };
-  });
   return {
-    assets,
+    assets: (selection.fixedPageAssets ?? []).map(row => readFixedPageSource(repo, projectId, row)),
     reservedPages: [...selection.reservedPages],
     fixedStarts: selection.fixedStarts?.map(start => ({ ...start })),
   };
 }
 
-async function writeNewPage(target: string, bytes: Buffer) {
+interface FixedPageLink {
+  readonly target: string;
+  readonly sha256: string;
+}
+
+function fixedPageLink(folder: string, row: FixedPageAsset): FixedPageLink {
+  return { target: path.join(folder, fixedPageName(row.sourceSha256)), sha256: row.sourceSha256 };
+}
+
+async function verifyFixedPageLink({ target, sha256 }: FixedPageLink) {
+  const file = await verifyAndHashRegularFile(target);
+  if (file.canonicalPath !== target || file.sha256 !== sha256) throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
+}
+
+async function writeNewPage({ target }: FixedPageLink, bytes: Buffer) {
   const handle = await open(target, 'wx', 0o400).catch(error => {
     if (error.code === 'EEXIST') return null;
     throw error;
@@ -53,14 +77,12 @@ export async function stageFixedPageAssets(
   if (await realpath(folder) !== folder) throw new IssueError('FIXED_PAGE_LINK_DIRECTORY_UNSAFE');
   const verified = new Set<string>();
   for (const { row, bytes } of selection.assets) {
-    const name = fixedPageName(row.sourceSha256);
-    if (verified.has(name)) continue;
-    const target = path.join(folder, name);
-    if (mode === 'stage') await writeNewPage(target, bytes);
-    const file = await verifyAndHashRegularFile(target);
-    if (file.canonicalPath !== target || file.sha256 !== row.sourceSha256) throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
-    if ((await inspectExportedPdfFile(target)).pageCount !== 1) throw new IssueError('FIXED_PAGE_PDF_MUST_BE_SINGLE_PAGE');
-    verified.add(name);
+    if (verified.has(row.sourceSha256)) continue;
+    const link = fixedPageLink(folder, row);
+    if (mode === 'stage') await writeNewPage(link, bytes);
+    await verifyFixedPageLink(link);
+    if ((await inspectExportedPdfFile(link.target)).pageCount !== 1) throw new IssueError('FIXED_PAGE_PDF_MUST_BE_SINGLE_PAGE');
+    verified.add(link.sha256);
   }
   return {
     folder,
@@ -79,38 +101,55 @@ const receiptSchema = z.object({
   sourceSha256s: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(500),
 });
 
-async function verifyFixedPageLinks(folder: string, rows: readonly { sourceSha256: string }[]) {
-  for (const sha256 of new Set(rows.map(row => row.sourceSha256))) {
-    const target = path.join(folder, fixedPageName(sha256));
-    const file = await verifyAndHashRegularFile(target);
-    if (file.canonicalPath !== target || file.sha256 !== sha256) throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
-  }
+async function verifyFixedPageLinks(links: Iterable<FixedPageLink>) {
+  for (const link of links) await verifyFixedPageLink(link);
 }
 
-export async function applyOrVerifyFixedPageAssets(input: {
+interface FixedPageOperation {
   runDir: string;
   staged: Awaited<ReturnType<typeof stageFixedPageAssets>>;
   target: { id: string | number; filePath: string | null };
   physicalPages: number;
   apply: boolean;
   runner: AppleEventScriptRunner;
-}) {
+}
+
+function validateReopenTarget({ runDir, target }: FixedPageOperation) {
+  const { filePath } = target;
+  if (!filePath) throw new IssueError('FIXED_PAGE_REOPEN_TARGET_INVALID');
+  const localIndd = path.dirname(filePath) === runDir && path.extname(filePath).toLowerCase() === '.indd';
+  if (!localIndd) throw new IssueError('FIXED_PAGE_REOPEN_TARGET_INVALID');
+}
+
+function resolvePlacementRows(input: FixedPageOperation) {
   if (input.staged.folder !== path.join(input.runDir, 'Links') || !input.staged.fixedPageAssets.length) {
     throw new IssueError('FIXED_PAGE_SCOPE_INVALID');
   }
-  if (!input.apply && (!input.target.filePath || path.dirname(input.target.filePath) !== input.runDir ||
-      path.extname(input.target.filePath).toLowerCase() !== '.indd')) {
-    throw new IssueError('FIXED_PAGE_REOPEN_TARGET_INVALID');
-  }
-  let resolved: ReturnType<typeof resolveFinalFixedPages>;
+  if (!input.apply) validateReopenTarget(input);
   try {
-    resolved = resolveFinalFixedPages(input.staged, input.physicalPages);
+    return resolveFinalFixedPages(input.staged, input.physicalPages).rows;
   } catch (error) {
     throw new IssueError(error instanceof Error ? error.message : 'FIXED_PAGE_RESERVATION_INVALID');
   }
-  const { rows } = resolved;
-  await verifyFixedPageLinks(input.staged.folder, rows);
-  const response = await input.runner({
+}
+
+function verifyPlacementReceipt(result: unknown, input: FixedPageOperation, rows: readonly FixedPageAsset[]) {
+  const receipt = receiptSchema.safeParse(result);
+  const expected: z.infer<typeof receiptSchema> = {
+    ok: true,
+    operation: 'fixed-page-assets',
+    documentId: String(input.target.id),
+    physicalPages: input.physicalPages,
+    pages: rows.map(row => row.page),
+    sourceSha256s: rows.map(row => row.sourceSha256),
+  };
+  if (!receipt.success || !isDeepStrictEqual(receipt.data, expected)) {
+    throw new IssueError('FIXED_PAGE_RECEIPT_MISMATCH');
+  }
+}
+
+function placementRequest(input: FixedPageOperation, rows: readonly FixedPageAsset[]) {
+  return {
     runDir: input.runDir,
     stepName: input.apply ? 'place-fixed-pages' : 'verify-fixed-pages',
     timeoutMs: 60_000,
@@ -124,13 +163,14 @@ export async function applyOrVerifyFixedPageAssets(input: {
       expectedPhysicalPages: input.physicalPages,
       rows: rows.map(({ page, sourceSha256 }) => ({ page, sourceSha256, name: fixedPageName(sourceSha256) })),
     },
-  });
-  const receipt = receiptSchema.safeParse(response.parsedResult);
-  if (!receipt.success || receipt.data.documentId !== String(input.target.id) ||
-      receipt.data.physicalPages !== input.physicalPages ||
-      receipt.data.pages.length !== rows.length || receipt.data.sourceSha256s.length !== rows.length ||
-      rows.some((row, i) => receipt.data.pages[i] !== row.page || receipt.data.sourceSha256s[i] !== row.sourceSha256)) {
-    throw new IssueError('FIXED_PAGE_RECEIPT_MISMATCH');
-  }
-  await verifyFixedPageLinks(input.staged.folder, rows);
+  };
+}
+
+export async function applyOrVerifyFixedPageAssets(input: FixedPageOperation) {
+  const rows = resolvePlacementRows(input);
+  const links = new Map(rows.map(row => [row.sourceSha256, fixedPageLink(input.staged.folder, row)]));
+  await verifyFixedPageLinks(links.values());
+  const response = await input.runner(placementRequest(input, rows));
+  verifyPlacementReceipt(response.parsedResult, input, rows);
+  await verifyFixedPageLinks(links.values());
 }

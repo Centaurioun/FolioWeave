@@ -10,6 +10,29 @@ import { validateRunnerPreflight } from '../packages/native-bridge/src/r04/param
 import { stageRunnerIpcArtifacts } from '../packages/native-bridge/src/r04/subprocess-lifecycle.ts';
 import { guardStageDispatch } from '../src/server/production/neon106/native-stage-dispatch.ts';
 
+test('image dispatch requires the verified companion from the host script directory', async t => {
+  const runDir = await realpath(await mkdtemp(join(tmpdir(), 'fw-image-bootstrap-')));
+  t.after(() => rm(runDir, { recursive: true, force: true }));
+  const host = join(runDir, 'folioweave-host-runtime.jsx');
+  const modulePath = join(runDir, 'folioweave-issue-images.jsx');
+  await writeFile(host, '// host', { mode: 0o600 });
+  const config = {
+    rawAppName: 'synthetic', rawHostRuntimeJsxPath: host, rawAllowedScriptRoot: runDir,
+    rawExecutablePath: process.execPath, rawAllowedBinaries: [process.execPath], skipDefaultBinaryDiskCheck: true,
+    maxStdoutBytes: 1024, maxStderrBytes: 1024, durableLock: undefined,
+  };
+  const check = (operation: string) => validateRunnerPreflight(config,
+    { runDir, stepName: operation, params: { operation } }, undefined);
+  const unrelated = await check('preflight-host');
+  assert.equal(unrelated.verifiedImageJsx, undefined);
+  await assert.rejects(check('issue-images'), { code: 'RUNNER_INVALID_PATH' });
+  await writeFile(modulePath, '// images', { mode: 0o600 });
+  const verified = await check('issue-images');
+  assert.equal(verified.verifiedImageJsx?.canonicalPath, modulePath);
+  const files = await stageRunnerIpcArtifacts(verified);
+  assert.ok((await readFile(files.bootstrapPath, 'utf8')).includes('var __FW_IMAGES_PATH = ' + JSON.stringify(modulePath) + ';'));
+});
+
 test('repeated stages and multiple Story edits keep distinct exclusive IPC files and exact lock receipts', async t => {
   const runDir = await realpath(await mkdtemp(join(tmpdir(), 'fw-dispatch-')));
   t.after(() => rm(runDir, { recursive: true, force: true }));
