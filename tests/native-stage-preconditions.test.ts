@@ -10,6 +10,7 @@ import { buildIssueDraft, proposalBaseline } from '../src/server/agent-proposal-
 import { claimProposal, enqueueProposal } from '../src/server/agent-proposal-store.ts';
 import { readNativeStageLedger } from '../src/server/production/neon106/native-run-stages.ts';
 import { advanceNativeStage, inspectNativeStages, nextRunStep, Recipe, saveRecipe } from '../src/server/production/run.ts';
+import { startHostMcpIpc } from '../src/server/mcp/host-ipc.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { callManualNativeStage } from './helpers/m7-manual-stage.ts';
 import { createMockNativeRunner } from './helpers/m7-native-mock.ts';
@@ -107,7 +108,13 @@ test('a pending or interrupted proposal invalidates a previously inspected stage
 });
 
 test('explicit MCP native execution requires the digest returned by inspection', async t => {
-  const { root, start } = await boundTemplate(t);
+  const { root, repo, start } = await boundTemplate(t);
+  const hostIpc = await startHostMcpIpc({
+    dataRoot: root,
+    repository: repo,
+    agentProposalsEnabled: true,
+  });
+  t.after(() => hostIpc.close());
   const selection = await start({});
   const reply = await callManualNativeStage(root, { ...selection, stage: 'native_compose' });
   assert.equal(reply.isError, true);
