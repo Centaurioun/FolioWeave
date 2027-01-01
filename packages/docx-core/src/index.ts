@@ -9,14 +9,13 @@ import {
   scanArchiveXmlEntries,
   ZipSecurityLimits,
 } from '../../idml-core/src/index.ts';
-import { parseSafeDocxXml } from './safe-xml-parser.ts';
+import { parseDocxDocumentBody } from './document-body.ts';
 import { hasParagraphContent } from './paragraph-projection.ts';
 import {
   getChildren,
   getTagName,
   matchesTag,
   parseRelationships,
-  type OrderedXmlNode,
 } from './ooxml-traversal.ts';
 import { createEmptyParagraphExtraction } from './r07/inline-capture.ts';
 import {
@@ -220,8 +219,6 @@ export async function parseDocxBuffer(
     }
   }
 
-  const docXmlText = decodedXmlEntries.get('word/document.xml')!;
-
   // Parse relationship map if present using canonical case-insensitive OOXML relationship parser
   const relEntries = parseRelationships(entries, 'word/document.xml', decodedXmlEntries);
 
@@ -229,7 +226,7 @@ export async function parseDocxBuffer(
   const footnoteDataById = loadNoteMap(entries, 'word/footnotes.xml', 'footnote', decodedXmlEntries);
   const endnoteDataById = loadNoteMap(entries, 'word/endnotes.xml', 'endnote', decodedXmlEntries);
 
-  const docTree = parseSafeDocxXml<OrderedXmlNode[]>(docXmlText, 'word/document.xml', { prevalidated: true });
+  const docTree = parseDocxDocumentBody(decodedXmlEntries, { prevalidated: true });
   const bodyChildren = extractDocumentBodyChildren(docTree);
 
   const state = createDocxAccountingState(relEntries, footnoteDataById, endnoteDataById);
