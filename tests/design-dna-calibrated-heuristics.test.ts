@@ -334,7 +334,7 @@ test('extractStoryThreading uses usableFrameBounds, scales with typography, and 
     unsupportedConstructs: [],
   };
 
-  // Null bounds -> 0 capacity (no 50-word floor)
+  // Null bounds -> null capacity (no 50-word floor)
   const nullBoundsResult = extractStoryThreading([story] as never, [
     {
       frameId: 'tf-1',
@@ -348,10 +348,10 @@ test('extractStoryThreading uses usableFrameBounds, scales with typography, and 
       bounds: null,
     },
   ] as never);
-  assert.equal(nullBoundsResult[0]!.estimatedWordCapacity, 0);
-  assert.equal(nullBoundsResult[0]!.estimatedCharacterCapacity, 0);
+  assert.equal(nullBoundsResult[0]!.estimatedWordCapacity, null);
+  assert.equal(nullBoundsResult[0]!.estimatedCharacterCapacity, null);
 
-  // Ambiguous resolutionConfidence frame -> usableFrameBounds returns null -> 0 capacity
+  // Ambiguous resolutionConfidence frame -> usableFrameBounds returns null -> null capacity
   const ambiguousResult = extractStoryThreading([story] as never, [
     {
       frameId: 'tf-1',
@@ -366,7 +366,7 @@ test('extractStoryThreading uses usableFrameBounds, scales with typography, and 
       bounds: { top: 0, left: 0, bottom: 500, right: 400 },
     },
   ] as never);
-  assert.equal(ambiguousResult[0]!.estimatedWordCapacity, 0);
+  assert.equal(ambiguousResult[0]!.estimatedWordCapacity, null);
 
   // Valid frame scales inversely with (bodyPointSizePt * bodyLeadingPt)
   const validFrame = [
@@ -396,8 +396,14 @@ test('extractStoryThreading uses usableFrameBounds, scales with typography, and 
   })[0]!.estimatedWordCapacity;
 
   assert.equal(baseCap, 420);
-  assert.ok(smallTextCap > baseCap, `8pt/10pt capacity (${smallTextCap}) must exceed 10pt/14pt (${baseCap})`);
-  assert.ok(largeTextCap < baseCap, `12pt/18pt capacity (${largeTextCap}) must be less than 10pt/14pt (${baseCap})`);
+  assert.ok(
+    smallTextCap !== null && baseCap !== null && smallTextCap > baseCap,
+    `8pt/10pt capacity (${smallTextCap}) must exceed 10pt/14pt (${baseCap})`
+  );
+  assert.ok(
+    largeTextCap !== null && baseCap !== null && largeTextCap < baseCap,
+    `12pt/18pt capacity (${largeTextCap}) must be less than 10pt/14pt (${baseCap})`
+  );
 });
 
 test('deriveArchetypeFromSpread emits all observed structural slots, derives table/footnote support, and fixes interview rule', () => {

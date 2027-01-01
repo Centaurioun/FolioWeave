@@ -91,9 +91,11 @@ function computeStoryAreaPt2(orderedFrames: readonly IdmlTextFrameRecord[]): num
   for (const frame of orderedFrames) {
     const bounds = usableFrameBounds(frame);
     if (!bounds) continue;
-    const width = Math.max(0, bounds.right - bounds.left);
-    const height = Math.max(0, bounds.bottom - bounds.top);
-    totalAreaPt2 += width * height;
+    const width = bounds.right - bounds.left;
+    const height = bounds.bottom - bounds.top;
+    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+      totalAreaPt2 += width * height;
+    }
   }
   return totalAreaPt2;
 }
@@ -114,6 +116,33 @@ function resolveContinuationType(
   return { continuationType, pageSpanCount: Math.max(1, pagesTouched.size) };
 }
 
+export function estimateFrameCapacity(
+  frames: readonly IdmlTextFrameRecord[],
+  typography?: ThreadingTypographyInput | null,
+): { wordCapacity: number | null; characterCapacity: number | null } {
+  const measuredAreaPt2 = computeStoryAreaPt2(frames);
+  if (measuredAreaPt2 <= 0) {
+    return {
+      wordCapacity: null,
+      characterCapacity: null,
+    };
+  }
+
+  const wordsPerPt2 = computeWordsPerPt2(typography);
+  const wordCapacity = Math.round(measuredAreaPt2 * wordsPerPt2);
+  if (wordCapacity <= 0) {
+    return {
+      wordCapacity: null,
+      characterCapacity: null,
+    };
+  }
+
+  return {
+    wordCapacity,
+    characterCapacity: wordCapacity * 6,
+  };
+}
+
 export function extractStoryThreading(
   stories: IdmlStoryRecord[],
   textFrames: IdmlTextFrameRecord[],
@@ -128,7 +157,6 @@ export function extractStoryThreading(
     framesByStoryId.set(frame.parentStoryId, bucket);
   }
 
-  const wordsPerPt2 = computeWordsPerPt2(typography);
   const results: ExtractedStoryThreading[] = [];
 
   for (const story of stories) {
@@ -138,8 +166,10 @@ export function extractStoryThreading(
 
     const { orderedFrames, hasCycle, isReciprocal } = traverseStoryThread(storyFrames, frameMap);
     const { continuationType, pageSpanCount } = resolveContinuationType(orderedFrames);
-    const totalAreaPt2 = computeStoryAreaPt2(orderedFrames);
-    const estimatedWordCapacity = totalAreaPt2 > 0 ? Math.round(totalAreaPt2 * wordsPerPt2) : 0;
+    const {
+      wordCapacity: estimatedWordCapacity,
+      characterCapacity: estimatedCharacterCapacity,
+    } = estimateFrameCapacity(orderedFrames, typography);
 
     results.push({
       storyId: story.storyId,
@@ -152,7 +182,7 @@ export function extractStoryThreading(
       hasCycle,
       isReciprocal,
       estimatedWordCapacity,
-      estimatedCharacterCapacity: estimatedWordCapacity * 6,
+      estimatedCharacterCapacity,
     });
   }
 
