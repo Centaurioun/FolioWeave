@@ -185,10 +185,7 @@ function isTypeOnlyNamedClause(clause: string): boolean {
   return items.every((item) => /^type\s+/.test(item));
 }
 
-export function extractStaticRuntimeRelativeImports(source: string): string[] {
-  const clean = stripCommentsForImportScan(source);
-  const specifiers = new Set<string>();
-
+function collectFromStatementRelativeImports(clean: string, specifiers: Set<string>): void {
   FROM_STATEMENT_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = FROM_STATEMENT_RE.exec(clean)) !== null) {
@@ -199,13 +196,22 @@ export function extractStaticRuntimeRelativeImports(source: string): string[] {
     if (isTypeOnlyNamedClause(clause)) continue;
     specifiers.add(specifier);
   }
+}
 
+function collectSideEffectRelativeImports(clean: string, specifiers: Set<string>): void {
   SIDE_EFFECT_IMPORT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
   while ((match = SIDE_EFFECT_IMPORT_RE.exec(clean)) !== null) {
     const specifier = match[1];
     if (specifier.startsWith('.')) specifiers.add(specifier);
   }
+}
 
+export function extractStaticRuntimeRelativeImports(source: string): string[] {
+  const clean = stripCommentsForImportScan(source);
+  const specifiers = new Set<string>();
+  collectFromStatementRelativeImports(clean, specifiers);
+  collectSideEffectRelativeImports(clean, specifiers);
   return [...specifiers].sort();
 }
 
@@ -397,11 +403,38 @@ function evaluateActiveCycle(
   };
 }
 
+function collectActiveCycleIssues(
+  activeCycles: readonly string[][],
+  entries: readonly BaselineEntrySets[],
+  matchedBaselineIds: Set<string>,
+): RuntimeImportCycleIssue[] {
+  const issues: RuntimeImportCycleIssue[] = [];
+  for (const cycle of activeCycles) {
+    const issue = evaluateActiveCycle(cycle, entries, matchedBaselineIds);
+    if (issue) issues.push(issue);
+  }
+  return issues;
+}
+
+function collectStaleBaselineIssues(
+  entries: readonly BaselineEntrySets[],
+  matchedBaselineIds: ReadonlySet<string>,
+): RuntimeImportCycleIssue[] {
+  const issues: RuntimeImportCycleIssue[] = [];
+  for (const entry of entries) {
+    if (matchedBaselineIds.has(entry.id)) continue;
+    issues.push({
+      invariant: 'runtime-import-cycle-budget',
+      message: `Stale runtime import cycle baseline "${entry.id}" (${entry.members.length} modules) no longer matches any active cycle; remove it to tighten the budget.`,
+    });
+  }
+  return issues;
+}
+
 export function checkRuntimeImportCycleBudget(
   repositoryRoot: string,
   baseline: RuntimeImportCycleBaseline = RUNTIME_IMPORT_CYCLE_BASELINE,
 ): RuntimeImportCycleIssue[] {
-  const issues: RuntimeImportCycleIssue[] = [];
   const activeCycles = findRuntimeImportCycles(repositoryRoot);
   const entries: BaselineEntrySets[] = Object.entries(baseline).map(([id, members]) => ({
     id,
@@ -410,18 +443,8 @@ export function checkRuntimeImportCycleBudget(
   }));
   const matchedBaselineIds = new Set<string>();
 
-  for (const cycle of activeCycles) {
-    const issue = evaluateActiveCycle(cycle, entries, matchedBaselineIds);
-    if (issue) issues.push(issue);
-  }
-
-  for (const entry of entries) {
-    if (matchedBaselineIds.has(entry.id)) continue;
-    issues.push({
-      invariant: 'runtime-import-cycle-budget',
-      message: `Stale runtime import cycle baseline "${entry.id}" (${entry.members.length} modules) no longer matches any active cycle; remove it to tighten the budget.`,
-    });
-  }
-
-  return issues;
+  return [
+    ...collectActiveCycleIssues(activeCycles, entries, matchedBaselineIds),
+    ...collectStaleBaselineIssues(entries, matchedBaselineIds),
+  ];
 }
