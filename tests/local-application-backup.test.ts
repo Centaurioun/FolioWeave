@@ -14,6 +14,10 @@ import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { NativeDiscoverySessionStore } from '../src/server/native-discovery-session.ts';
 import { buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
+import { createEmptyNativeStageLedger, writeNativeStageLedger } from '../src/server/production/neon106/native-run-stages.ts';
+import { NATIVE_RUN_STEPS } from '../src/server/production/neon106/run-steps.ts';
+import { Recipe, saveRecipe } from '../src/server/production/run.ts';
+import { PRODUCTION_RECOVERY } from '../src/server/r03/backup-contracts.ts';
 import { resolveApprovalStorePath } from '../server.ts';
 
 const hash = (letter: string) => letter.repeat(64);
@@ -1876,5 +1880,136 @@ test('restoreApplicationBackup seals application-restore-state-v1.json, rejects 
     assert.equal(caught.published, true);
     assert.match(caught.message, /post-rename verification failed/i);
     assert.ok((await lstat(target)).isDirectory());
+  }
+});
+
+test('application backup deduplicates identical production draft .blob entries across stages and pages', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'folioweave-app-dup-draft-blob-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataRoot = path.join(root, 'data');
+  const bundle = path.join(root, 'bundle');
+  const restored = path.join(root, 'restored');
+  await mkdir(dataRoot, { mode: 0o700 });
+
+  const sha = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+  const fencePolicy = { mode: 'explicit-unfenced', reason: 'unit-test' } as const;
+  const { repository, project } = await workspace(dataRoot);
+  const { file } = await repository.ingestBuffer(project.projectId, 'template.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
+  await repository.ingestBuffer(project.projectId, 'text.docx', await buildSyntheticDocxBuffer('simple-article'), false);
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const recipe = Recipe.parse({
+    requestKey: randomUUID(),
+    nativeWordStructures: true,
+    source: { kind: 'existing', projectId: project.projectId, planId: plan.planId, expectedVersion: plan.version },
+    layout: { layoutFileId: file.fileId, layoutSha256: file.sha256 },
+  });
+  const { runRef } = await saveRecipe(dataRoot, repository, recipe, fencePolicy);
+  await new LocalArtifactStore(path.join(dataRoot, 'artifacts-v1')).load();
+  await new NativeJobStore(path.join(dataRoot, 'native-jobs-v1')).load();
+
+  const ledger = createEmptyNativeStageLedger({
+    projectId: project.projectId,
+    runRef,
+    planId: plan.planId,
+    planVersion: plan.version,
+    compositionId: `native-word-${sha('synthetic-layout')}`,
+    derivativeSha256: file.sha256,
+  });
+
+  const runDir = path.join(dataRoot, '.local', 'artifacts', 'publishing', `run-${runRef.slice(0, 16)}`);
+  const attempt1 = `${runRef.slice(0, 12)}-${randomUUID()}`;
+  const attempt2 = `${runRef.slice(0, 12)}-${randomUUID()}`;
+  const indd1 = path.join(runDir, `derivative-${attempt1}.indd`);
+  const pdf1 = path.join(runDir, `proof-${attempt1}.pdf`);
+  const pages1 = path.join(runDir, `proof-pages-${attempt1}`);
+  const page1a = path.join(pages1, 'page-001.png');
+  const page1b = path.join(pages1, 'page-002.png');
+
+  const indd2 = path.join(runDir, `revised-${attempt2}.indd`);
+  const pdf2 = path.join(runDir, `proof-${attempt2}.pdf`);
+  const pages2 = path.join(runDir, `proof-pages-${attempt2}`);
+  const page2a = path.join(pages2, 'page-001.png');
+
+  await mkdir(pages1, { mode: 0o700, recursive: true });
+  await mkdir(pages2, { mode: 0o700, recursive: true });
+
+  const sharedPdfBytes = Buffer.from('synthetic-shared-proof-pdf-bytes');
+  const sharedPageBytes = Buffer.from('synthetic-shared-proof-page-bytes');
+  const indd1Bytes = Buffer.from('synthetic-derivative-indd-bytes');
+  const indd2Bytes = Buffer.from('synthetic-revised-indd-bytes');
+
+  await writeFile(indd1, indd1Bytes, { mode: 0o644 });
+  await writeFile(pdf1, sharedPdfBytes, { mode: 0o644 });
+  await writeFile(page1a, sharedPageBytes, { mode: 0o644 });
+  await writeFile(page1b, sharedPageBytes, { mode: 0o644 });
+  await writeFile(indd2, indd2Bytes, { mode: 0o644 });
+  await writeFile(pdf2, sharedPdfBytes, { mode: 0o644 });
+  await writeFile(page2a, sharedPageBytes, { mode: 0o644 });
+
+  const session = randomUUID();
+  for (const stage of NATIVE_RUN_STEPS) {
+    ledger.stages[stage] = {
+      stage,
+      digest: sha(stage),
+      status: 'completed',
+      updatedAt: ledger.updatedAt,
+      executionRunId: session,
+      hostIdentity: 'Synthetic Host',
+      documentId: 'synthetic-document',
+    };
+  }
+  Object.assign(ledger.stages.native_proof_render!, {
+    derivativeInddPath: indd1,
+    derivativeInddSha256: sha(indd1Bytes),
+    pdfProofPath: pdf1,
+    pdfProofSha256: sha(sharedPdfBytes),
+    workingDocumentPath: indd1,
+    pageCount: 2,
+    proofPages: [
+      { pageNumber: 1, pageLabel: null, pngArtifactId: 'page-001', pngSha256: sha(sharedPageBytes), widthPx: 1, heightPx: 1, dpi: 150 },
+      { pageNumber: 2, pageLabel: null, pngArtifactId: 'page-002', pngSha256: sha(sharedPageBytes), widthPx: 1, heightPx: 1, dpi: 150 },
+    ],
+  });
+  Object.assign(ledger.stages.three_way_revision!, {
+    derivativeInddPath: indd2,
+    derivativeInddSha256: sha(indd2Bytes),
+    pdfProofPath: pdf2,
+    pdfProofSha256: sha(sharedPdfBytes),
+    workingDocumentPath: indd2,
+    pageCount: 1,
+    proofPages: [
+      { pageNumber: 1, pageLabel: null, pngArtifactId: 'page-001', pngSha256: sha(sharedPageBytes), widthPx: 1, heightPx: 1, dpi: 150 },
+    ],
+  });
+  await writeNativeStageLedger(dataRoot, ledger, fencePolicy);
+
+  const transferDraftBlobs: string[] = [];
+  const backup = await createApplicationBackup(dataRoot, bundle, {
+    onFileHashed: (event) => {
+      if (event.phase === 'transfer' && event.path.startsWith(`${PRODUCTION_RECOVERY}/`) && event.path.endsWith('.blob')) {
+        transferDraftBlobs.push(event.path);
+      }
+    },
+  });
+
+  // 7 draft files across 2 stages collapse into 4 unique content-addressed .blob entries
+  const expectedBlobDigests = [sha(indd1Bytes), sha(indd2Bytes), sha(sharedPdfBytes), sha(sharedPageBytes)].sort();
+  assert.equal(backup.productionRecovery?.draftBlobs, 4);
+  assert.deepEqual(
+    transferDraftBlobs.sort(),
+    expectedBlobDigests.map((digestHex) => `${PRODUCTION_RECOVERY}/${digestHex}.blob`),
+  );
+
+  const restoreResult = await restoreApplicationBackup(bundle, restored);
+  assert.equal(restoreResult.productionRecovery?.draftBlobs, 4);
+  for (const [bytes, digestHex] of [
+    [indd1Bytes, sha(indd1Bytes)],
+    [indd2Bytes, sha(indd2Bytes)],
+    [sharedPdfBytes, sha(sharedPdfBytes)],
+    [sharedPageBytes, sha(sharedPageBytes)],
+  ] as const) {
+    const restoredBlob = path.join(restored, PRODUCTION_RECOVERY, `${digestHex}.blob`);
+    assert.equal((await lstat(restoredBlob)).mode & 0o777, 0o600);
+    assert.deepEqual(await readFile(restoredBlob), bytes);
   }
 });
