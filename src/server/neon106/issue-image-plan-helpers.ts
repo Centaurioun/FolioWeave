@@ -195,6 +195,10 @@ export function applyImageAssignmentChange(params: {
     file,
     fit: row.fit,
   });
+  if (previous?.sourceSha256 === row.sourceSha256 && previous.editorial && !row.editorial) {
+    throw new Error('IMAGE_EDITORIAL_BINDING_REQUIRED');
+  }
+  if (row.editorial) next.editorial = row.editorial;
   if (previous && fingerprint(previous) === fingerprint(next)) throw new Error('UNCHANGED_IMAGE_ASSIGNMENT');
   byFrame.set(row.frameRef, next);
 
