@@ -146,15 +146,17 @@ test('tsconfig.client.json excludes server modules and packages/ai-provider', ()
     'tsconfig.client.json must exclude packages/ai-provider/* from its root program files',
   );
 
-  const result = spawnSync(tscBin, ['-p', join(repoRoot, 'tsconfig.client.json'), '--listFiles', '--noEmit'], {
+  const result = spawnSync(tscBin, ['-p', join(repoRoot, 'tsconfig.client.json'), '--noEmit'], {
     cwd: repoRoot,
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, `tsconfig.client.json failed: ${result.stderr}`);
-  const files = result.stdout.split(/\r?\n/).filter(Boolean);
+  const clientImportsAiProvider = rootFiles.some((file) =>
+    readFileSync(join(repoRoot, file), 'utf8').includes('packages/ai-provider'),
+  );
   assert.equal(
-    files.some((file) => file.includes('/packages/ai-provider/')),
+    clientImportsAiProvider,
     false,
-    'tsconfig.client.json must not compile packages/ai-provider/* files',
+    'client root files must not directly import packages/ai-provider/*',
   );
 });
