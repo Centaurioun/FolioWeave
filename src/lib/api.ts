@@ -1,5 +1,7 @@
+import { z } from 'zod';
 import {
   AIArticleProposal,
+  AIArticleProposalSchema,
   AlternativeIssuePlanProposal,
   BudgetValidationAndOptimizationReport,
   CompiledManuscriptCompositionContract,
@@ -262,6 +264,34 @@ async function handleJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+const disclosureText = z.string().trim().min(1);
+const aiDisclosureSchema = z.object({
+  provider: disclosureText,
+  purpose: disclosureText,
+  scope: disclosureText,
+  retention: disclosureText,
+  disclosureVersion: z.literal('gemini-minimized-v1'),
+});
+const aiGrantSchema = z.object({ grant: z.string().regex(/^\S+$/), expiresInMs: z.number().int().positive() });
+const aiSuggestionSchema = z.object({ proposal: AIArticleProposalSchema });
+
+function fetchAIJson<T>(
+  input: string,
+  schema: z.ZodType<T>,
+  init: RequestInit = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<T> {
+  return fetchWithTimeout(input, init, async response => {
+    const result = schema.safeParse(await handleJson<unknown>(response));
+    if (!result.success) throw new Error('Gemini isteği için geçersiz yanıt alındı. İşlem durduruldu.');
+    return result.data;
+  }, {
+    ...options,
+    defaultTimeoutMs: DEFAULT_AI_FETCH_TIMEOUT_MS,
+    timeoutErrorCode: 'AI_REQUEST_TIMEOUT',
+  });
+}
+
 export const api = {
   getHealth(signal?: AbortSignal): Promise<HealthResponse> {
     return apiFetch('/api/health', { signal }).then((r) => handleJson<HealthResponse>(r));
@@ -514,31 +544,22 @@ export const api = {
     },
     options: { timeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<{ proposal: AIArticleProposal }> {
-    return fetchWithTimeout(
-      '/api/ai/suggest-article',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      },
-      (response) => handleJson<{ proposal: AIArticleProposal }>(response),
-      {
-        timeoutMs: options.timeoutMs,
-        defaultTimeoutMs: DEFAULT_AI_FETCH_TIMEOUT_MS,
-        signal: options.signal,
-        timeoutErrorCode: 'AI_REQUEST_TIMEOUT',
-      },
-    );
+    return fetchAIJson('/api/ai/suggest-article', aiSuggestionSchema, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, options);
   },
 
   async consentToAISuggestion(payload: { projectId: string; articleId: string }): Promise<{ grant: string; expiresInMs: number }> {
-    const disclosure = await apiFetch('/api/ai/disclosure').then((r) => handleJson<{ provider: string; purpose: string; scope: string; retention: string; disclosureVersion: string }>(r));
+    const disclosure = await fetchAIJson('/api/ai/disclosure', aiDisclosureSchema);
+    // The editor's decision has no deadline. Each network exchange has its own timer.
     const approved = window.confirm(`${disclosure.provider} — açık onay\n\nAmaç: ${disclosure.purpose}\n\nGönderilecek veri: ${disclosure.scope}\n\nSaklama ve kullanım: ${disclosure.retention}\n\nDevam ederseniz bu makale için iki dakika içinde tek kullanımlık onay verilir.`);
     if (!approved) throw new Error('AI_CONSENT_CANCELLED');
-    return apiFetch('/api/ai/consent', {
+    return fetchAIJson('/api/ai/consent', aiGrantSchema, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, confirmed: true, disclosureVersion: disclosure.disclosureVersion }),
-    }).then((r) => handleJson<{ grant: string; expiresInMs: number }>(r));
+    });
   },
 
   getDesignDna(
