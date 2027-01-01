@@ -220,6 +220,14 @@ export function runDiscoveredTests(
     return 0;
   }
 
+  // Matrix jobs have independent filesystems. Only the browser contract shard needs Chromium.
+  if (process.env.GITHUB_ACTIONS === 'true' && launch === runTestProcess &&
+      selectedFiles.some(file => file.endsWith('file-download-security.test.ts'))) {
+    const cli = join(repositoryRoot, 'node_modules', '@playwright', 'test', 'cli.js');
+    const status = launch(process.execPath, [cli, 'install', '--with-deps', 'chromium'], repositoryRoot);
+    if (status !== 0) return status;
+  }
+
   return launch(
     process.execPath,
     [

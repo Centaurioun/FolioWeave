@@ -609,8 +609,9 @@ test('keeps navigation, proof panes, filenames, and focus usable at required wid
 test('announces upload errors and passes axe checks on empty and comparison states', async ({ page }) => {
   test.setTimeout(60_000);
   const checkA11y = async (contextLabel: string) => {
+    await expect(page.locator('#main-content')).toBeVisible();
     await page.mouse.move(0, 0);
-    await page.waitForTimeout(150);
+    await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))));
     const results = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
       .analyze();
@@ -636,6 +637,7 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await page.getByRole('button', { name: 'Projeyi Oluştur ve Geçiş Yap' }).click();
   await expect(page.getByRole('heading', { name: 'G2 A11y Empty Project' })).toBeVisible();
   await page.getByRole('button', { name: 'Kapat' }).click();
+  await expect(page.getByRole('button', { name: 'Kapat' })).toBeHidden();
 
   for (const section of allSections) {
     await openSection(page, section.pattern);
@@ -650,8 +652,13 @@ test('announces upload errors and passes axe checks on empty and comparison stat
   await openSyntheticProject(page);
   for (const section of allSections) {
     await openSection(page, section.pattern);
+    if (section.label === '05 Sayı Planlayıcı') {
+      await expect(page.getByRole('group', { name: 'Sayı Planlayıcı', exact: true }).getByText('05. Sayı Planlayıcı', { exact: true })).toBeVisible();
+    }
     if (section.label === '06 Mizanpaj Çalışma Alanı') {
       await page.getByRole('button', { name: 'Yan Yana Karşılaştır' }).click();
+      await expect(page.locator('[aria-label="Kaynak PDF provası"]')).toBeVisible();
+      await expect(page.locator('[aria-label="Yaklaşık yapısal IDML önizlemesi"]')).toBeVisible();
     }
     await checkA11y(`populated project :: ${section.label}`);
   }
