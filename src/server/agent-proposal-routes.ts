@@ -47,6 +47,7 @@ export interface ProposalRouteContext {
   archive: ArchiveSource;
   composition: IssueCompositionService;
   actor: ProposalActor;
+  manualOnly?: true;
 }
 
 export function createProposalRouteContext(input: ProposalRouteContext): ProposalRouteContext {
@@ -165,7 +166,7 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     if (hasExistingIssuePlan(ctx.repo, action.projectId, plan)) {
       return res.status(409).json({ error: 'ISSUE_EXISTS' });
     }
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action, manualOnly: ctx.manualOnly });
     if (CLOSED_STATES.has(result.state)) return res.status(409).json({ error: 'REVIEW_CLOSED' });
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_CHANGED' });
     const unchanged = await isPendingBaselineUnchanged(ctx, req, {
@@ -195,6 +196,7 @@ async function enqueueAndVerifyPendingDigest(
   const result = await enqueueProposal(ctx.root, {
     version: 1,
     requestKey: input.requestKey,
+    manualOnly: ctx.manualOnly,
     before,
     action: input.action,
     created: Date.now(),
@@ -266,7 +268,7 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     const { digest, review } = prepareImagePlan(ctx.repo, draft);
     const action = { ...draft, digest, kind: 'plan_images' as const };
     const before = proposalBaseline(ctx.repo, action);
-    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action });
+    const result = await enqueueProposal(ctx.root, { version: 1, requestKey, created: Date.now(), before, action, manualOnly: ctx.manualOnly });
     if (result.state !== 'pending') return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     const proposal = await loadProposal(ctx.root, result.requestId);
     if (!isImageProposalStable(ctx, req, { actorId: auth.actorId, before, digest, proposal, action })) {
@@ -476,6 +478,7 @@ async function processProposalDecision(
 ) {
   const { requestId, decision: choice, typographyDigest } = input.decision;
   const pending = await loadProposal(ctx.root, requestId);
+  if (pending.manualOnly && !ctx.manualOnly) return res.status(409).json({ error: 'MANUAL_REVIEW_REQUIRED' });
   const typography = resolveRequiredTypographyDigest(pending);
   if (choice === 'accept' && typographyDigest !== typography) {
     return res.status(409).json({ error: 'EXPLICIT_TYPOGRAPHY_DECISION_REQUIRED' });
@@ -547,7 +550,10 @@ export function registerProposalRoutes(
   composition: IssueCompositionService,
   actor: ProposalActor,
 ) {
-  const ctx: ProposalRouteContext = { repo, root, inbox, archive, composition, actor };
+  const ctx: ProposalRouteContext = {
+    repo, root, inbox, archive, composition, actor,
+    manualOnly: app.locals.automaticLocal ? undefined : true,
+  };
   if (app.locals.automaticLocal) {
     app.get('/api/editor-proposals/:id/status', async (req, res) => {
       if (!actor(req)) return res.sendStatus(401);
@@ -632,6 +638,10 @@ async function runDrainLocalDraftQueue(
   const entries = await pendingProposals(ctx.root);
   for (const { requestId, proposal } of entries) {
     if (options.shouldStop?.()) break;
+    if (proposal.manualOnly) {
+      summary.skipped += 1;
+      continue;
+    }
     const isExplicitResume =
       options.resumeImport === requestId && proposal.action.kind === 'import_files';
     const retireStale =

@@ -2,7 +2,7 @@
 
 Campaign: `FW-STITCH-PR-PORTFOLIO-01`
 Protocol: Adaptive Engineering Governance v2
-Status date: 2026-12-27
+Status date: 2026-12-31
 
 This directory is the durable campaign record for portfolio discovery, candidate decisions, qualification receipts, integration blockers, and current handoff. It supplements the repository's existing security and architectural records; it does not replace them. Historical decisions remain in their original records and are superseded only by dated entries here.
 
@@ -25,6 +25,10 @@ The `Current authority and boundaries` section in this README is the stable oper
 Authority provenance: Owner directive `FW-STITCH-R15` / `FW-STITCH-EXCHANGE-0026`, restore and governance review `FW-STITCH-R18` / `FW-STITCH-EXCHANGE-0032`, CLI integration authorization `FW-STITCH-R19` / `FW-STITCH-EXCHANGE-0033`, later dated amendments, and current `FW-STITCH-R42` / `FW-STITCH-EXCHANGE-0070` in the [authorized FolioWeave campaign conversation](https://chatgpt.com/g/g-p-6b1696ea49ac819181dbb531720c1528-folioweave/c/6b2dc095-4758-83ed-8242-76a33d663fef). These records are authority inputs; this repository ledger is evidence and a handoff, not an independent source of Owner authority.
 
 ## Current checkpoint
+
+**FW-STITCH-R121 / Exchange 0223.** The [portfolio ledger](portfolio-ledger.md) records the 2026-12-31 decisions on `48bd3ee345315eed7e1799e3860b95279713326a`. The [qualification register](qualification-register.md) records the supporting evidence and limits. R117 / Exchange 0216 used `62f055b3dd90f3494f576d8fb706ca323d2901f0`. Earlier counts, acceptance decisions and open items below describe their own dates.
+
+Apply the [current product architecture](../../product/ARCHITECTURE_DECISIONS.md) and [teamwork plan](../../product/TEAMWORK.md) when assessing an older candidate. R121 permits an individually evaluated manual merge of #347 or #348 only after the R68/R105 gates and independent review. Do not enable automatic merging or bypass any required review.
 
 The complete paginated inventory query `gh pr list --state all --limit 500` at 2026-12-26T03:34Z returned 184 PRs: 103 open, 78 merged, and 3 closed. It found 71 open Stitch-authored PRs, 32 other open PRs, and 26 open drafts. The original Stitch cohort is #112–#178 (67 PRs); later discoveries are recorded in dated amendments. #46 is an issue in GitHub's shared issue/PR number sequence, not an omitted pull request. These totals are dated observations, not a permanent portfolio boundary.
 

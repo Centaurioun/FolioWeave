@@ -6,6 +6,7 @@ import { storyXmlBuilder, storyXmlParser } from './r10/story-xml-guards.ts';
 import type { OrderedXmlNode } from './r10/types.ts';
 
 const anchorKey = 'FolioWeave.NativeStoryAnchor.v1';
+const imageAnchorKey = 'FolioWeave.NativeImageAnchor.v1';
 
 function findOrAppend(node: OrderedXmlNode[], name: string): OrderedXmlNode[] {
   const child = node.find((item) => Object.hasOwn(item, name));
@@ -18,35 +19,43 @@ function findOrAppend(node: OrderedXmlNode[], name: string): OrderedXmlNode[] {
   return children;
 }
 
-function addAnchor(nodes: OrderedXmlNode[], token: string) {
+function addAnchor(nodes: OrderedXmlNode[], token: string, key: string) {
   const label = findOrAppend(findOrAppend(nodes, 'Properties'), 'Label');
-  if (label.some((item) => item[':@']?.['@_Key'] === anchorKey)) {
+  if (label.some((item) => item[':@']?.['@_Key'] === key)) {
     throw new Error('RESERVED_NATIVE_STORY_ANCHOR_PRESENT');
   }
-  label.push({ KeyValuePair: [], ':@': { '@_Key': anchorKey, '@_Value': token } });
+  label.push({ KeyValuePair: [], ':@': { '@_Key': key, '@_Value': token } });
 }
 
-function stampFrame(node: OrderedXmlNode, targets: ReadonlyMap<string, string>, stamped: Set<string>) {
-  if (!Array.isArray(node.TextFrame)) return;
+type AnchorTargets = {
+  element: 'TextFrame' | 'Rectangle';
+  key: string;
+  tokens: ReadonlyMap<string, string>;
+  stamped: Set<string>;
+};
+
+function stampFrame(node: OrderedXmlNode, target: AnchorTargets) {
+  const contents = node[target.element];
+  if (!Array.isArray(contents)) return;
   const frameId = node[':@']?.['@_Self'];
   if (!frameId) return;
-  const token = targets.get(frameId);
+  const token = target.tokens.get(frameId);
   if (!token) return;
-  if (stamped.has(frameId)) throw new Error('DUPLICATE_NATIVE_ANCHOR_FRAME');
-  addAnchor(node.TextFrame as OrderedXmlNode[], token);
-  stamped.add(frameId);
+  if (target.stamped.has(frameId)) throw new Error('DUPLICATE_NATIVE_ANCHOR_FRAME');
+  addAnchor(contents, token, target.key);
+  target.stamped.add(frameId);
 }
 
-function stampFrames(
-  nodes: OrderedXmlNode[],
-  targets: ReadonlyMap<string, string>,
-  stamped: Set<string>,
-): void {
+function stampFrames(nodes: OrderedXmlNode[], stories: AnchorTargets, images: AnchorTargets): void {
   for (const node of nodes) {
-    stampFrame(node, targets, stamped);
-    for (const child of Object.values(node).filter(Array.isArray)) {
-      stampFrames(child, targets, stamped);
+    if (images.tokens.size && node[':@']?.['@_Key'] === imageAnchorKey) {
+      throw new Error('RESERVED_NATIVE_IMAGE_ANCHOR_PRESENT');
     }
+    for (const child of Object.values(node).filter(Array.isArray)) {
+      stampFrames(child, stories, images);
+    }
+    stampFrame(node, stories);
+    if (images.tokens.size) stampFrame(node, images);
   }
 }
 
@@ -67,26 +76,40 @@ function buildAnchorPlan(report: IdmlInspectionReport, sourceDigest: string, sto
   return { anchors, frameTokens };
 }
 
-function rewriteAnchoredSpreads(entries: ValidatedArchiveSession['entries'], frameTokens: ReadonlyMap<string, string>) {
+function rewriteAnchoredSpreads(
+  entries: ValidatedArchiveSession['entries'],
+  frameTokens: ReadonlyMap<string, string>,
+  imageFrameTokens: ReadonlyMap<string, string>,
+) {
   const replacements = new Map<string, Buffer>();
-  const stamped = new Set<string>();
+  const stories: AnchorTargets = { element: 'TextFrame', key: anchorKey, tokens: frameTokens, stamped: new Set() };
+  const images: AnchorTargets = { element: 'Rectangle', key: imageAnchorKey, tokens: imageFrameTokens, stamped: new Set() };
   for (const [name, entry] of entries) {
     if (!/^Spreads\/[^/]+\.xml$/.test(name)) continue;
     const xml = entry.buffer.toString('utf8');
     const nodes = storyXmlParser.parse<OrderedXmlNode[]>(xml, name);
-    const count = stamped.size;
-    stampFrames(nodes, frameTokens, stamped);
-    if (stamped.size !== count) replacements.set(name, Buffer.from(storyXmlBuilder.build(nodes)));
+    const count = stories.stamped.size + images.stamped.size;
+    stampFrames(nodes, stories, images);
+    if (stories.stamped.size + images.stamped.size !== count) replacements.set(name, Buffer.from(storyXmlBuilder.build(nodes)));
   }
-  if (stamped.size !== frameTokens.size) throw new Error('NATIVE_ANCHOR_FRAME_NOT_STAMPED');
+  if (stories.stamped.size !== frameTokens.size) throw new Error('NATIVE_ANCHOR_FRAME_NOT_STAMPED');
+  if (images.stamped.size !== imageFrameTokens.size) throw new Error('NATIVE_IMAGE_FRAME_NOT_STAMPED');
   return replacements;
 }
 
-export async function stampNativeStoryAnchors(bytes: Buffer, storyIds: readonly string[]) {
+export async function stampNativeStoryAnchors(
+  bytes: Buffer,
+  storyIds: readonly string[],
+  imageFrameTokens: ReadonlyMap<string, string> = new Map(),
+) {
+  const tokens = new Set(imageFrameTokens.values());
+  if (tokens.size !== imageFrameTokens.size || [...tokens].some(token => !/^[a-f0-9]{64}$/.test(token))) {
+    throw new Error('INVALID_NATIVE_IMAGE_ANCHOR');
+  }
   const { report, entries } = await inspectIdmlArchiveSession(bytes, { fileId: 'native-anchors', fileName: 'native.idml' });
   if (report.status !== 'parsed') throw new Error('NATIVE_ANCHOR_LAYOUT_UNREADABLE');
   const sourceDigest = createHash('sha256').update(bytes).digest('hex');
   const { anchors, frameTokens } = buildAnchorPlan(report, sourceDigest, storyIds);
-  const replacements = rewriteAnchoredSpreads(entries, frameTokens);
+  const replacements = rewriteAnchoredSpreads(entries, frameTokens, imageFrameTokens);
   return { bytes: await emitDeterministicIdmlArchive(entries, replacements), anchors };
 }

@@ -176,3 +176,46 @@ test('neutral Word run direction is accounted for without changing Latin text', 
   await assert.rejects(review('<w:rtl w:val="1"/>'), /WORD_TEMPLATE_TRANSFER/);
   await assert.rejects(review('<w:rtl w:val="0"/>', '<w:pPr><w:bidi/></w:pPr>'), /WORD_TEMPLATE_TRANSFER/);
 });
+
+test('a strictly matched body cursor end does not become an authored block', async () => {
+  const { inspectInboxManuscript } = await import('../src/server/manuscript-readiness.ts');
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('simple-article'));
+  const [start, end] = point.match(/<[^>]+>/g)!;
+  zip.file('word/document.xml', '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+    '<w:body><w:p>' + start + '<w:r><w:t>İlk</w:t></w:r></w:p>' + end +
+    '<w:p><w:r><w:t>İkinci</w:t></w:r></w:p></w:body></w:document>');
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(bytes, { fileName: 'source.docx', articleId: 'a', sourceFileId: 'f' });
+  const inspection = await inspectInboxManuscript('f', article.sourceSha256, article, bytes);
+  assert.deepEqual(article.segments.map(segment => segment.text), ['İlk', 'İkinci']);
+  assert.equal(inspection.sourceBlocks, 2);
+  assert.equal(inspection.templatePreview.state, 'preview-only');
+
+  zip.file('word/settings.xml', '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+    '<w:docVar w:name="reference" w:val="&#95;GoBack"/></w:settings>');
+  const referencedBytes = await zip.generateAsync({ type: 'nodebuffer' });
+  const referenced = await parseDocxBuffer(referencedBytes, { fileName: 'source.docx', articleId: 'a', sourceFileId: 'f' });
+  const referencedInspection = await inspectInboxManuscript('f', referenced.sourceSha256, referenced, referencedBytes);
+  assert.equal(referencedInspection.templatePreview.state, 'held');
+});
+
+test('only a referenced Word margin with no authored content can be ignored', async () => {
+  const { inspectInboxManuscript } = await import('../src/server/manuscript-readiness.ts');
+  const zip = await JSZip.loadAsync(await buildSyntheticDocxBuffer('plain-article'));
+  const word = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  zip.file('word/document.xml', '<w:document xmlns:w="' + word + '" xmlns:r="' + rel + '">' +
+    '<w:body><w:p><w:r><w:t>İçerik</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rId9"/>' +
+    '</w:sectPr></w:body></w:document>');
+  zip.file('word/_rels/document.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId9" Type="' + rel + '/header" Target="header1.xml"/></Relationships>');
+  async function preview(content: string) {
+    zip.file('word/header1.xml', '<w:hdr xmlns:w="' + word + '">' + content + '</w:hdr>');
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    const article = await parseDocxBuffer(bytes, { fileName: 'source.docx', articleId: 'a', sourceFileId: 'f' });
+    return inspectInboxManuscript('f', article.sourceSha256, article, bytes);
+  }
+  assert.equal((await preview('<w:p><w:pPr><w:pStyle w:val="Header"/></w:pPr></w:p>')).templatePreview.state, 'preview-only');
+  assert.equal((await preview('<w:p><w:r><w:t>Künye</w:t></w:r></w:p>')).templatePreview.state, 'held');
+  assert.equal((await preview('<w:p><w:r><w:fldSimple w:instr="PAGE"/></w:r></w:p>')).templatePreview.state, 'held');
+});
