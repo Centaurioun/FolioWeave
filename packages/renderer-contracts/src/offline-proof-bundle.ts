@@ -416,6 +416,29 @@ function verifySingleManifestEntry(
   return actualSha;
 }
 
+function recordVerifiedArtifactEntry(
+  entry: OfflineArtifactManifestEntry,
+  artifactMap: ReadonlyMap<string, Buffer>,
+  actualShaByPath: Map<string, string>,
+  blockers: string[],
+): void {
+  const actualSha = verifySingleManifestEntry(entry, artifactMap.get(entry.path), blockers);
+  if (actualSha !== undefined) {
+    actualShaByPath.set(entry.path, actualSha);
+  }
+}
+
+function collectUnexpectedArtifactBlockers(
+  declaredPaths: ReadonlySet<string>,
+  artifactPaths: Iterable<string>,
+  blockers: string[],
+): void {
+  const unexpectedPaths = Array.from(artifactPaths).filter((path) => !declaredPaths.has(path));
+  for (const actualPath of unexpectedPaths) {
+    blockers.push(`Unexpected extra artifact not declared in manifest: ${actualPath}`);
+  }
+}
+
 function collectArtifactManifestBlockers(
   declaredArtifacts: readonly OfflineArtifactManifestEntry[],
   artifactMap: ReadonlyMap<string, Buffer>,
@@ -425,18 +448,10 @@ function collectArtifactManifestBlockers(
   const actualShaByPath = new Map<string, string>();
   for (const entry of declaredArtifacts) {
     declaredPaths.add(entry.path);
-    const actualSha = verifySingleManifestEntry(entry, artifactMap.get(entry.path), blockers);
-    if (actualSha !== undefined) {
-      actualShaByPath.set(entry.path, actualSha);
-    }
+    recordVerifiedArtifactEntry(entry, artifactMap, actualShaByPath, blockers);
   }
 
-  for (const actualPath of artifactMap.keys()) {
-    if (!declaredPaths.has(actualPath)) {
-      blockers.push(`Unexpected extra artifact not declared in manifest: ${actualPath}`);
-    }
-  }
-
+  collectUnexpectedArtifactBlockers(declaredPaths, artifactMap.keys(), blockers);
   return actualShaByPath;
 }
 
