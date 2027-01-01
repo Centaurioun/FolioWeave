@@ -760,8 +760,11 @@
   function insertTableIntoStory(story, block, addLeadingBreak) {
     if (addLeadingBreak) story.insertionPoints.item(-1).contents = "\r";
     var rows = block.rows;
-    var tbl = story.insertionPoints.item(-1).tables.add({ bodyRowCount: rows.length, columnCount: rows[0].length });
+    var tbl = story.insertionPoints.item(-1).tables.add({ bodyRowCount: rows.length - (block.headerRows || 0), headerRowCount: block.headerRows || 0, columnCount: rows[0].length });
     for (var row = 0; row < rows.length; row++) populateTableRow(tbl, row, rows[row]);
+    if (block.headerRows) {
+      if (tbl.headerRowCount !== block.headerRows || tbl.rows.length !== rows.length) throw new Error("native-table-header-mismatch");
+    }
     wordTableEmphasis(tbl, block, true);
   }
 
@@ -1017,6 +1020,8 @@
     if (!isTableBlockReady(block) || !boundedArray(block.rows[0], 1, Infinity)) {
       throw new Error("native-table-shape-invalid:" + index);
     }
+    var count = block.headerRows;
+    if (typeof count !== "undefined" && (typeof count !== "number" || count !== Math.floor(count) || count < 1 || count >= block.rows.length)) throw new Error("native-table-header-invalid");
     var width = block.rows[0].length;
     for (var row = 0; row < block.rows.length; row++) assertTableRowShape(block.rows[row], width, index, row);
   }
@@ -1471,6 +1476,7 @@
   function verifyReopenedTable(table, block, anchor) {
     var rows = block.rows;
     if (!table || table.storyOffset.index !== anchor) throw new Error("native-reopened-table-shape-mismatch");
+    if (table.headerRowCount !== (block.headerRows || 0)) throw new Error("native-reopened-header-mismatch");
     if (table.rows.length !== rows.length || table.columns.length !== rows[0].length) throw new Error("native-reopened-table-shape-mismatch");
     for (var r = 0; r < rows.length; r++) verifyReopenedTableRow(table.rows.item(r), rows[r], r);
     wordTableEmphasis(table, block, false);

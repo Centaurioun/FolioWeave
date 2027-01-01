@@ -201,7 +201,7 @@ function buildStoryChecksFromReport(
   return plan.articles.map((article) => checkSingleArticleStory(article, report, ctx));
 }
 
-async function resolveStageRunner(ctx: {
+export async function resolveStageRunner(ctx: {
   continuing?: boolean;
   root: string;
   options: NativeStageExecutionOptions;

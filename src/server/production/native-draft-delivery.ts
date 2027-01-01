@@ -17,7 +17,7 @@ const artifact = z.object({
 const linkEntry = artifact.extend({ mtimeMs: z.number().int().refine(isValidLinkMtimeMs) });
 const plannedLink = ({ name, sha256 }: { name: string; sha256: string }) =>
   name === `Links/fw-fixed-${sha256}.pdf` ||
-  name === `Links/fw-${sha256}.png` || name === `Links/fw-${sha256}.jpg`;
+  ['png','jpg','tif','psd','ai','eps'].some(ext=>name===`Links/fw-${sha256}.${ext}`);
 const expectedLink = linkEntry.refine(plannedLink);
 export type NativeDraftLink = z.infer<typeof expectedLink>;
 
