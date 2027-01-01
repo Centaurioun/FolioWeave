@@ -326,7 +326,7 @@ function walkXmlNode(state: CoverageState, node: OrderedXmlNode, target: WalkTar
   if (!tag) return;
   checkNodeNamespace(state, node, target);
   recordFeatureForTag(state, node, tag, target);
-  if (tag === 'w:t') {
+  if (tag === 'w:t' || tag === 'm:t') {
     handleTextNodeTag(state, node, target);
     return;
   }

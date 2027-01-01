@@ -29,6 +29,7 @@ const NativeIdSchema = z.union([
 ]);
 
 export interface ExportIdmlFromInddInput {
+  readonly recovery?: {placements:readonly string[];sourceSha256:string};
   readonly runDir: string;
   readonly sourceInddPath: string;
   readonly destinationIdmlPath: string;
@@ -38,6 +39,7 @@ export interface ExportIdmlFromInddInput {
 }
 
 export interface ExportIdmlFromInddReceipt {
+  readonly recoveryVerified?: boolean;
   readonly ok: true;
   readonly sourceInddSha256: string;
   readonly exportedIdmlPath: string;
@@ -52,6 +54,7 @@ export interface ExportIdmlFromInddReceipt {
 
 const ExportIdmlReplySchema = z.object({
   ok: z.literal(true),
+  recoveryVerified: z.literal(true).optional(),
   operation: z.literal('export-idml-from-indd'),
   documentId: NativeIdSchema.nullable().optional(),
   exportedIdmlPath: z.string().min(1),
@@ -67,6 +70,7 @@ const ExportIdmlReplySchema = z.object({
 
 export async function exportIdmlFromIndd(input: ExportIdmlFromInddInput): Promise<ExportIdmlFromInddReceipt> {
   const sourceBefore = await verifyAndHashRegularFile(input.sourceInddPath);
+  if(input.recovery && sourceBefore.sha256 !== input.recovery.sourceSha256) throw Error('RESTORE_ITEM_CHANGED');
   const workingCopyPath = path.join(input.runDir, `export-src-${sourceBefore.sha256.slice(0, 12)}.indd`);
   await copyFile(sourceBefore.canonicalPath, workingCopyPath);
   const workingStat = await verifyAndHashRegularFile(workingCopyPath);
@@ -79,6 +83,7 @@ export async function exportIdmlFromIndd(input: ExportIdmlFromInddInput): Promis
     stepName: input.stepName ?? 'export-idml-from-indd',
     params: {
       operation: 'export-idml-from-indd',
+      ...(input.recovery && {recoveryPlacements:input.recovery.placements}),
       sourceInddPath: workingStat.canonicalPath,
       allowedSourceDir: input.runDir,
       expectedOutputDir: input.runDir,
@@ -101,6 +106,7 @@ export async function exportIdmlFromIndd(input: ExportIdmlFromInddInput): Promis
   return {
     ok: true,
     sourceInddSha256: sourceBefore.sha256,
+    ...(parsed.recoveryVerified && {recoveryVerified:true}),
     exportedIdmlPath: idmlStat.canonicalPath,
     exportedIdmlSha256: idmlStat.sha256,
     exportedIdmlSizeBytes: idmlStat.sizeBytes,
@@ -114,6 +120,8 @@ export async function exportIdmlFromIndd(input: ExportIdmlFromInddInput): Promis
 
 /** UTF-16 offsets refer to the source text before native object markers are inserted. */
 export interface NativeWordEmphasis {
+  readonly hyperlink?: string;
+  readonly style?: string;
   readonly startUtf16: number;
   readonly endUtf16: number;
   readonly bold?: boolean;
@@ -125,6 +133,13 @@ export interface NativeWordEmphasis {
 export interface ComposeMultiArticleBlockInput {
   readonly emphasis?: readonly NativeWordEmphasis[];
   readonly headerRows?: number;
+  readonly merges?: ReadonlyArray<{row:number; column:number; width:number; height:number}>;
+  readonly nested?: ReadonlyArray<{
+    readonly row: number;
+    readonly column: number;
+    readonly anchorUtf16: number;
+    readonly table: ComposeMultiArticleBlockInput;
+  }>;
   readonly cellEmphasis?: ReadonlyArray<{
     readonly row: number;
     readonly column: number;
@@ -159,6 +174,7 @@ export interface ComposeMultiArticleBlockInput {
     };
   }>;
   readonly footnotes?: ReadonlyArray<{
+    readonly kind?: 'endnote';
     readonly emphasis?: readonly NativeWordEmphasis[];
     readonly text: string;
     readonly anchorUtf16: number;
