@@ -150,6 +150,7 @@ test('workspace semantic edit validation binds sourceArticleId to the target sto
     plan: multiPlan,
   });
   assert.equal(opUnbound.sourceArticleId, undefined);
+  assert.equal(opUnbound.bindingState, 'inferred');
 
   const opAmbiguous = buildWorkspaceTestEditOperation({
     report: multiStoryReport,
@@ -160,6 +161,7 @@ test('workspace semantic edit validation binds sourceArticleId to the target sto
     plan: multiPlan,
   });
   assert.equal(opAmbiguous.sourceArticleId, undefined);
+  assert.equal(opAmbiguous.bindingState, 'inferred');
 
   const opOrphan = buildWorkspaceTestEditOperation({
     report: multiStoryReport,
@@ -170,7 +172,48 @@ test('workspace semantic edit validation binds sourceArticleId to the target sto
     plan: multiPlan,
   });
   assert.equal(opOrphan.sourceArticleId, undefined);
+  assert.equal(opOrphan.bindingState, 'inferred');
+  assert.equal(opOrphan.target.frameId, undefined);
   assert.deepEqual(opOrphan.preserve, []);
+});
+
+test('semantic preflight only uses confirmation from the matching planned article', () => {
+  const currentReport = report('frame-syn');
+  const target = { articleId: 'article-syn', targetIssueFileId: currentReport.fileId, targetStoryId: 'story-syn' };
+  const operation = (bindingStatus: 'inferred' | 'confirmed', bindingConfirmed: boolean) => buildWorkspaceTestEditOperation({
+    report: currentReport, targetStoryId: target.targetStoryId, selectedFrameId: 'frame-syn', bindingConfirmed,
+    plan: { articles: [{ ...target, targetStoryId: 'other', bindingStatus: 'confirmed' }, { ...target, bindingStatus }] } as never,
+  });
+  assert.equal(operation('inferred', true).bindingState, 'inferred');
+  assert.equal(operation('confirmed', false).bindingState, 'inferred');
+  assert.equal(operation('confirmed', true).bindingState, 'confirmed');
+  const staleFrame = buildWorkspaceTestEditOperation({
+    report: currentReport, targetStoryId: target.targetStoryId, selectedFrameId: 'deleted-frame', bindingConfirmed: true,
+    plan: { articles: [{ ...target, bindingStatus: 'confirmed' }] } as never,
+  });
+  assert.equal(staleFrame.sourceArticleId, undefined);
+  assert.equal(staleFrame.bindingState, 'inferred');
+});
+
+test('a stale active flag cannot substitute for a visible document frame', () => {
+  const stale = report('frame-syn');
+  stale.textFrames[0]!.isVisible = false;
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', stale.fileId, 'story-syn', linkedPlan, stale), undefined);
+  stale.textFrames[0]!.isVisible = true;
+  stale.spreads = [];
+  assert.equal(resolveSupportedWorkspaceArticleId('article-syn', stale.fileId, 'story-syn', linkedPlan, stale), undefined);
+});
+
+test('an unbound story is never pre-checked as confirmed', () => {
+  const html = renderToStaticMarkup(React.createElement(LayoutWorkspaceView, {
+    projectId: 'project-syn', files: [{ fileId: 'synthetic-idml', originalName: 'synthetic.idml', kind: 'idml', isSampleData: true }],
+    idmlReports: { 'synthetic-idml': report('frame-syn') }, articles: [], onValidateOperation: async () => ({ valid: false }),
+    onRequestAISuggestion: async () => {}, aiAvailable: false, isBusy: false,
+  } as never));
+  const checkbox = html.match(/<input type="checkbox"[^>]*>[^<]*<span>Bağlantı durumu onaylandı/)?.[0];
+  assert.ok(checkbox);
+  assert.match(checkbox, /disabled=""/);
+  assert.doesNotMatch(checkbox, /checked=""/);
 });
 
 test('quality findings expose a route only when the target resolves to an existing object', () => {
