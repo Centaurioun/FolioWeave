@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
-import { mkdir, realpath, open, lstat } from 'node:fs/promises';
+import { mkdir, realpath, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -8,6 +8,7 @@ import {
   SUPPORTED_NON_FONT_LINK_EXTENSIONS,
 } from '../../contracts/src/r14/native-composition-delivery.ts';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from './appleevent-runner.ts';
+import { stageReadOnlyFileAtomic } from './atomic-stage-file.ts';
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const ImageInstruction = z.object({
@@ -55,25 +56,37 @@ function validatedInstructions(images: NativeImages, purpose: 'stage' | 'dispatc
   return items;
 }
 
+async function ensurePrivateLinksDirectory(dir: string) {
+  await mkdir(dir, { mode: 0o700, recursive: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
+  const info = await lstat(dir);
+  const owned = typeof process.getuid !== 'function' || info.uid === process.getuid();
+  if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o077) !== 0 || !owned || await realpath(dir) !== dir) {
+    throw new Error('UNSAFE_IMAGE_DIRECTORY');
+  }
+}
+
 export async function stageImages(runDir: string, images: NativeImages) {
   const items = validatedInstructions(images, 'stage');
   const dir = join(runDir, 'Links');
-  await mkdir(dir, { mode: 0o700 });
-  if (await realpath(dir) !== dir) throw new Error('UNSAFE_IMAGE_DIRECTORY');
+  await ensurePrivateLinksDirectory(dir);
   const written = new Set<string>();
   for (const row of items) {
     const name = imageName(row);
     if (written.has(name)) continue;
     const bytes = images.assets.get(row.sha256);
     if (!bytes || createHash('sha256').update(bytes).digest('hex') !== row.sha256) throw new Error('IMAGE_BYTES_CHANGED');
-    const target = await open(join(dir, name), 'wx', 0o400);
-    try {
-      await target.writeFile(bytes);
-      // ZIP timestamps have two-second precision. Align the new copy before InDesign sees it.
-      const time = new Date(Math.floor(Date.now() / 2000) * 2000);
-      await target.utimes(time, time);
-    } finally {
-      await target.close();
+    const targetPath = join(dir, name);
+    await stageReadOnlyFileAtomic({
+      targetPath,
+      tempPrefix: 'fw-' + row.sha256.slice(0, 12),
+      bytes,
+      alignZipMtime: true,
+    });
+    const verified = await verifyAndHashRegularFile(targetPath);
+    if (verified.canonicalPath !== targetPath || verified.sha256 !== row.sha256) {
+      throw new Error('IMAGE_BYTES_CHANGED');
     }
     written.add(name);
   }
