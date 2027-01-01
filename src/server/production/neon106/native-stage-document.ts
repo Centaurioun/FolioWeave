@@ -1,3 +1,4 @@
+import { stampNativeStoryAnchors } from '../../../../packages/idml-core/src/composer/native-story-anchors.ts';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -6,15 +7,16 @@ import { z } from 'zod';
 import {
   SUPPORTED_NON_FONT_LINK_EXTENSIONS,
   type NativeFontReconciliationEntry,
+  type NativeStoryTargetCheck,
+  type UploadedFileRecord,
 } from '../../../../packages/contracts/src/index.ts';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from '../../../../packages/native-bridge/src/appleevent-runner.ts';
 import { inspectComposedNativeDocument } from '../../../../packages/native-bridge/src/r12/document-lineage-observation.ts';
 import type { NativeComposedInspectionReport } from '../../../../packages/native-bridge/src/r12/native-verification-contracts.ts';
-import {
-  applySelectiveStoryRevision,
-  saveAndVerifyReopenInddDerivative,
-} from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
+import { applySelectiveStoryRevision } from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
+import { extractRetouchedParagraphsFromNativeStory } from '../../editorial-reconciliation.ts';
 import { LocalArtifactStore } from '../../artifact-store.ts';
+import { nativeImageFrameAnchors } from '../../native-image-selection.ts';
 import { IssueError } from '../issue.ts';
 import type { RetouchEditRecord } from './retouched-layout-helpers.ts';
 import type { NativeStageContext } from './native-stage-executor.ts';
@@ -33,6 +35,7 @@ const OpenTargetDocumentReplySchema = z.object({
 export interface TargetDocumentHandle {
   readonly nativeDocumentId: string;
   readonly filePath: string | null;
+  readonly storyAnchors?: ReadonlyMap<string, string>;
 }
 
 function sha256Hex(bytes: Buffer): string {
@@ -40,17 +43,18 @@ function sha256Hex(bytes: Buffer): string {
 }
 
 async function ensureMaterializedDerivativeIdml(
-  root: string,
+  bytes: Buffer,
   runDir: string,
-  artifactId: string,
   expectedSha256: string,
-): Promise<string> {
-  const reader = await LocalArtifactStore.openProductionReader(path.join(root, 'artifacts-v1'));
-  const bytes = await reader.read(artifactId);
+  storyIds: readonly string[],
+  imageAnchors: ReadonlyMap<string, string>,
+): Promise<{ filePath: string; storyAnchors: ReadonlyMap<string, string> }> {
   if (sha256Hex(bytes) !== expectedSha256) {
     throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
   }
-  const destPath = path.join(runDir, `composed-${expectedSha256.slice(0, 12)}.idml`);
+  const anchored = await stampNativeStoryAnchors(bytes, storyIds, imageAnchors);
+  const workingSha256 = sha256Hex(anchored.bytes);
+  const destPath = path.join(runDir, `composed-${workingSha256.slice(0, 12)}.idml`);
   try {
     const handle = await open(
       destPath,
@@ -58,7 +62,7 @@ async function ensureMaterializedDerivativeIdml(
       0o400,
     );
     try {
-      await handle.writeFile(bytes);
+      await handle.writeFile(anchored.bytes);
       await handle.sync();
     } finally {
       await handle.close();
@@ -66,15 +70,15 @@ async function ensureMaterializedDerivativeIdml(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     const existingStat = await verifyAndHashRegularFile(destPath);
-    if (existingStat.sha256 !== expectedSha256) {
+    if (existingStat.sha256 !== workingSha256) {
       throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
     }
   }
   const verified = await verifyAndHashRegularFile(destPath);
-  if (verified.sha256 !== expectedSha256) {
+  if (verified.sha256 !== workingSha256) {
     throw new IssueError('COMPOSITION_DERIVATIVE_CORRUPT');
   }
-  return verified.canonicalPath;
+  return { filePath: verified.canonicalPath, storyAnchors: anchored.anchors };
 }
 
 async function openTargetDocumentInNativeHost(params: {
@@ -93,7 +97,8 @@ async function openTargetDocumentInNativeHost(params: {
       allowedFolder: params.runDir,
       allowUnsaved: params.allowUnsaved,
     },
-    timeoutMs: 30_000,
+    // IDML conversion can outlast 30 seconds on a busy host.
+    timeoutMs: 60_000,
   });
   const parsed = OpenTargetDocumentReplySchema.safeParse(dispatch.parsedResult);
   if (!parsed.success) {
@@ -105,8 +110,20 @@ async function openTargetDocumentInNativeHost(params: {
   };
 }
 
+async function readNativeComposeInput(ctx: NativeStageContext): Promise<Buffer> {
+  if (ctx.composition.inputKind === 'bound-template') {
+    const bytes = ctx.repo.getFileBuffer(ctx.composition.idmlSourceFileId);
+    if (!bytes) throw new IssueError('NATIVE_WORD_LAYOUT_SOURCE_CHANGED');
+    return bytes;
+  }
+  if (!ctx.composition.derivativeArtifactId) throw new IssueError('COMPOSITION_DERIVATIVE_MISSING');
+  const reader = await LocalArtifactStore.openProductionReader(path.join(ctx.root, 'artifacts-v1'));
+  return reader.read(ctx.composition.derivativeArtifactId);
+}
+
 export async function resolveOrOpenComposeTargetDocument(
   ctx: NativeStageContext,
+  storyIds: readonly string[],
 ): Promise<TargetDocumentHandle> {
   if (ctx.options.nativeDocumentId !== undefined) {
     const filePath = ctx.options.nativeDocumentPath;
@@ -119,22 +136,19 @@ export async function resolveOrOpenComposeTargetDocument(
       filePath: filePath ?? ctx.ledger.stages.native_compose?.workingDocumentPath ?? null,
     };
   }
-  if (!ctx.composition.derivativeArtifactId) {
-    throw new IssueError('COMPOSITION_DERIVATIVE_MISSING');
-  }
-  const workingIdmlPath = await ensureMaterializedDerivativeIdml(
-    ctx.root,
-    ctx.runDir,
-    ctx.composition.derivativeArtifactId,
-    ctx.composition.derivativeSha256,
+  const bytes = await readNativeComposeInput(ctx);
+  const { filePath, storyAnchors } = await ensureMaterializedDerivativeIdml(
+    bytes, ctx.runDir, ctx.composition.derivativeSha256, storyIds,
+    nativeImageFrameAnchors(ctx.repo, ctx.plan, ctx.composition.idmlSourceFileId),
   );
-  return openTargetDocumentInNativeHost({
+  const target = await openTargetDocumentInNativeHost({
     runDir: ctx.runDir,
     runner: ctx.runner,
-    filePath: workingIdmlPath,
+    filePath,
     allowUnsaved: true,
     stepName: 'open-composed-idml',
   });
+  return { ...target, storyAnchors };
 }
 
 export async function resolveTargetDocumentForStage(
@@ -147,24 +161,17 @@ export async function resolveTargetDocumentForStage(
     ctx.options.nativeDocumentPath !== undefined
       ? ctx.options.nativeDocumentPath
       : (prevProof?.derivativeInddPath ?? prevCompose?.workingDocumentPath ?? null);
-  if (docId !== undefined && docId !== null && String(docId).trim().length > 0) {
-    if (docPath) {
-      const checked = await verifyAndHashRegularFile(docPath);
-      return { nativeDocumentId: String(docId), filePath: checked.canonicalPath };
-    }
-    return { nativeDocumentId: String(docId), filePath: null };
-  }
-  if (docPath) {
-    const checked = await verifyAndHashRegularFile(docPath);
-    return openTargetDocumentInNativeHost({
-      runDir: ctx.runDir,
-      runner: ctx.runner,
-      filePath: checked.canonicalPath,
-      allowUnsaved: true,
-      stepName: 'open-resumed-native-document',
-    });
-  }
-  throw new IssueError('NATIVE_TARGET_DOCUMENT_REQUIRED');
+  const nativeDocumentId = String(docId ?? '');
+  const filePath = docPath ? (await verifyAndHashRegularFile(docPath)).canonicalPath : null;
+  if (nativeDocumentId.trim()) return { nativeDocumentId, filePath };
+  if (!filePath) throw new IssueError('NATIVE_TARGET_DOCUMENT_REQUIRED');
+  return openTargetDocumentInNativeHost({
+    runDir: ctx.runDir,
+    runner: ctx.runner,
+    filePath,
+    allowUnsaved: true,
+    stepName: 'open-resumed-native-document',
+  });
 }
 
 function classifyFontReconciliationStatus(
@@ -241,22 +248,36 @@ function buildFontReconciliationEntries(
   return entries;
 }
 
+function isPlannedRaster(file: UploadedFileRecord | undefined, ext: string): boolean {
+  return file?.mimeType === 'image/jpeg' || file?.mimeType === 'image/png' ||
+    ['jpg', 'jpeg', 'png', 'tif', 'tiff', 'psd'].includes(ext);
+}
+
+function matchesPlannedImage(
+  file: UploadedFileRecord | undefined, bytes: Buffer | undefined, projectId: string, sourceSha256: string,
+): boolean {
+  if (!file || !bytes) return false;
+  return file.projectId === projectId && file.sha256 === sourceSha256 && sha256Hex(bytes) === sourceSha256;
+}
+
 function inspectPlannedImageLinks(ctx: NativeStageContext) {
   const planned = ctx.plan.plannedImages ?? [];
   const supportedExts = new Set<string>(SUPPORTED_NON_FONT_LINK_EXTENSIONS);
   const warnings: string[] = [];
-  let brokenLinks = 0;
+  let brokenLinks = 0, plannedRasters = 0;
   for (const image of planned) {
     const file = ctx.repo.getFile(image.fileId);
     const ext = file ? path.extname(file.sanitizedName).slice(1).toLowerCase() : '';
-    if (!file || !ctx.repo.getFileBuffer(image.fileId)) {
+    if (isPlannedRaster(file, ext)) plannedRasters++;
+    const bytes = ctx.repo.getFileBuffer(image.fileId);
+    if (!matchesPlannedImage(file, bytes, ctx.plan.projectId, image.sourceSha256)) {
       brokenLinks += 1;
       warnings.push(`MISSING_LINK:${image.fileId}`);
     } else if (ext && !supportedExts.has(ext)) {
       warnings.push(`UNSUPPORTED_EXTENSION:${ext}`);
     }
   }
-  return { totalImages: planned.length, brokenLinks, warnings };
+  return { totalImages: planned.length, plannedRasters, brokenLinks, warnings };
 }
 
 function measureGraphicPpiWarnings(
@@ -284,6 +305,7 @@ export async function evaluateNativeImageAndLinkQc(
   ctx: NativeStageContext,
   targetDoc: TargetDocumentHandle,
   minimumPpi: number,
+  allowDraftFontWarnings = false,
 ): Promise<{
   status: 'completed' | 'failed';
   fontReconciliation: NativeFontReconciliationEntry[];
@@ -308,7 +330,13 @@ export async function evaluateNativeImageAndLinkQc(
   const brokenLinks = localLinks.brokenLinks + nativeMissing;
   const warnings = [...localLinks.warnings, ...ppiCheck.warnings];
 
-  const missingNativeInventory = localLinks.totalImages > 0 && !summary;
+  const missingNativeInventory = localLinks.totalImages > 0 && (!summary || summary.normal < localLinks.totalImages ||
+    summary.unknown > 0 || summary.total !== summary.normal + summary.embedded + summary.missing + summary.modified + summary.unknown);
+  // A placed PDF or vector may not expose a raster resolution. Only require
+  // measured raster evidence for the planned raster placements.
+  const measured = nativeReport.graphicMeasurements?.filter(graphic => graphic.effectivePpi).length ?? 0;
+  const missingRasterEvidence = measured < localLinks.plannedRasters;
+  if (missingRasterEvidence) warnings.push('NATIVE_RASTER_PPI_UNAVAILABLE');
   if (missingNativeInventory) {
     warnings.push('NATIVE_LINK_INVENTORY_UNAVAILABLE');
   }
@@ -324,9 +352,10 @@ export async function evaluateNativeImageAndLinkQc(
     warnings.push(`UNVERIFIED_FONTS:${unverifiedFonts.map((f) => f.fullName).slice(0, 6).join(',') || 'missing'}`);
   }
 
-  const failed = [brokenLinks, outsideRootLinks, ppiCheck.belowMinimumPpi].some(n => n > 0) || hasFontFailure || missingNativeInventory;
+  const fontFailureBlocksDraft = hasFontFailure && !allowDraftFontWarnings;
+  const failed = [brokenLinks, outsideRootLinks, ppiCheck.belowMinimumPpi].some(n => n > 0) || fontFailureBlocksDraft || missingNativeInventory || missingRasterEvidence;
   const errorCode = failed
-    ? (hasFontFailure ? 'NATIVE_FONT_VERIFICATION_FAILED' : 'NATIVE_IMAGE_QC_FAILED')
+    ? (fontFailureBlocksDraft ? 'NATIVE_FONT_VERIFICATION_FAILED' : 'NATIVE_IMAGE_QC_FAILED')
     : undefined;
   const reason = failed ? warnings.slice(0, 4).join('; ') : undefined;
 
@@ -360,15 +389,164 @@ function groupEditsByPosition(edits: readonly RetouchEditRecord[]): Map<number, 
   return grouped;
 }
 
-function verifyStoryTextPresence(
-  storyContents: string | null,
-  expectedTexts: readonly string[],
-  errorCode: string,
-): void {
-  if (storyContents === null) return;
-  for (const text of expectedTexts) {
-    if (text.length > 0 && !storyContents.includes(text)) {
-      throw new IssueError(errorCode);
+interface RevisionTarget {
+  storyId: string;
+  expected: readonly string[];
+  edits: readonly RetouchEditRecord[];
+}
+
+function hasVisibleStoryContainer(
+  report: NativeComposedInspectionReport,
+  story: NativeComposedInspectionReport['stories'][number],
+): boolean {
+  return report.textFrames.some(frame =>
+    frame.storyId === story.id && frame.visible === true && frame.pageId && story.containerFrameIds.includes(frame.id));
+}
+
+function readRevisionStory(report: NativeComposedInspectionReport, storyId: string) {
+  const matches = report.stories.filter(story => story.id === storyId);
+  const story = matches[0];
+  if (matches.length !== 1 || story.context !== 'document-active') {
+    throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
+  }
+  if (!hasVisibleStoryContainer(report, story)) throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
+  try {
+    return { story, texts: extractRetouchedParagraphsFromNativeStory(story).map(p => p.text) };
+  } catch {
+    throw new IssueError('NATIVE_REVISION_LIVE_TEXT_MISMATCH');
+  }
+}
+
+function prepareParagraphReplacement(edit: RetouchEditRecord, expected: readonly string[], seen: Set<number>) {
+  const paragraphIndex = edit.paragraph - 1;
+  if (edit.fromParagraph !== undefined) throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
+  const { previousText, revisedText } = edit;
+  if (typeof previousText !== 'string' || typeof revisedText !== 'string') {
+    throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
+  }
+  if (expected[paragraphIndex] !== revisedText || seen.has(paragraphIndex)) {
+    throw new IssueError('NATIVE_REVISION_UNSUPPORTED_EDIT');
+  }
+  seen.add(paragraphIndex);
+  return { paragraphIndex, expectedCurrentText: previousText, replacementText: revisedText };
+}
+
+function paragraphsMatch(texts: readonly string[], expected: readonly string[]) {
+  return texts.length === expected.length && texts.every((text, i) => text === expected[i]);
+}
+
+function prepareSelectiveEdits(report: NativeComposedInspectionReport, target: RevisionTarget) {
+  const { story, texts } = readRevisionStory(report, target.storyId);
+  if (texts.length !== target.expected.length) throw new IssueError('NATIVE_REVISION_LIVE_TEXT_MISMATCH');
+  const seen = new Set<number>();
+  const pending: ReturnType<typeof prepareParagraphReplacement>[] = [];
+  for (const edit of target.edits) {
+    const replacement = prepareParagraphReplacement(edit, target.expected, seen);
+    const { paragraphIndex, expectedCurrentText, replacementText } = replacement;
+    // Composition may already have placed this exact revised paragraph.
+    if (texts[paragraphIndex] === replacementText) continue;
+    if (texts[paragraphIndex] !== expectedCurrentText) throw new IssueError('NATIVE_REVISION_LIVE_TEXT_MISMATCH');
+    pending.push(replacement);
+    texts[paragraphIndex] = replacementText;
+  }
+  // Check untouched paragraphs, including the editor's preserved retouches.
+  if (!paragraphsMatch(texts, target.expected)) throw new IssueError('NATIVE_REVISION_LIVE_TEXT_MISMATCH');
+  return { storyId: story.id, expectedParagraphCount: texts.length, edits: pending };
+}
+
+async function inspectRevisionDocument(
+  ctx: NativeStageContext,
+  targetDoc: TargetDocumentHandle,
+  stepName: 'three-way-pre-inspect' | 'three-way-post-inspect',
+  editedBlocks = 0,
+) {
+  // JSX rejects modified documents in strict mode. Our edits remain pending until proof save.
+  const allowModified = stepName === 'three-way-post-inspect' && editedBlocks > 0;
+  const report = await inspectComposedNativeDocument({
+    runDir: ctx.runDir, stepName, targetDocument: targetDoc, allowUnsaved: allowModified,
+    includeStoryContents: true, runner: ctx.runner,
+  });
+  const { document } = report;
+  if (document.id !== targetDoc.nativeDocumentId || document.filePath !== targetDoc.filePath ||
+      !document.saved || (!allowModified && document.modified)) {
+    throw new IssueError('NATIVE_TARGET_DOCUMENT_CHANGED');
+  }
+  return report;
+}
+
+function verifiedRevisionStoryId(check: NativeStoryTargetCheck | undefined) {
+  const active = check?.storyId && check.checkStatus === 'verified-active' && check.isActiveVisible;
+  if (!active) throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
+  return check.storyId;
+}
+
+function resolveRevisionTargets(
+  ctx: NativeStageContext,
+  targetDoc: TargetDocumentHandle,
+  edits: readonly RetouchEditRecord[],
+  expectedByPosition: ReadonlyMap<number, readonly string[]>,
+): RevisionTarget[] {
+  const articles = [...ctx.plan.articles].sort((a, b) => a.position - b.position);
+  const checks = ctx.ledger.stages.native_compose?.storyChecks ?? [];
+  const grouped = groupEditsByPosition(edits);
+  if (!edits.length || !targetDoc.filePath) throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
+  if (checks.length !== articles.length || [...grouped.keys()].some(position => !expectedByPosition.has(position))) {
+    throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
+  }
+  const targets = [...expectedByPosition].map(([position, expected]) => {
+    const check = checks[articles.findIndex(article => article.position === position)];
+    return { storyId: verifiedRevisionStoryId(check), expected, edits: grouped.get(position) ?? [] };
+  });
+  if (new Set(targets.map(t => t.storyId)).size !== targets.length) throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
+  return targets;
+}
+
+type PreparedRevision = ReturnType<typeof prepareSelectiveEdits>;
+
+function updatedParagraphsMatch(target: PreparedRevision, indices: readonly number[]) {
+  return indices.length === target.edits.length &&
+    target.edits.every((edit, i) => edit.paragraphIndex === indices[i]);
+}
+
+function verifyRevisionReceipt(
+  documentId: string,
+  target: PreparedRevision,
+  result: Awaited<ReturnType<typeof applySelectiveStoryRevision>>,
+) {
+  if (result.documentId !== documentId || result.targetStoryId !== target.storyId) {
+    throw new IssueError('NATIVE_REVISION_RECEIPT_MISMATCH');
+  }
+  const expectedPreserved = target.expectedParagraphCount - target.edits.length;
+  if (result.paragraphCountAfter !== target.expectedParagraphCount || result.preservedParagraphCount !== expectedPreserved) {
+    throw new IssueError('NATIVE_REVISION_RECEIPT_MISMATCH');
+  }
+  if (!updatedParagraphsMatch(target, result.updatedParagraphIndices)) throw new IssueError('NATIVE_REVISION_RECEIPT_MISMATCH');
+  if (result.overflows) throw new IssueError('NATIVE_REVISION_OVERSET');
+}
+
+async function applyPreparedRevisions(
+  ctx: NativeStageContext,
+  targetDoc: TargetDocumentHandle,
+  prepared: readonly PreparedRevision[],
+) {
+  let editedBlocks = 0;
+  for (const target of prepared) {
+    if (!target.edits.length) continue;
+    const result = await applySelectiveStoryRevision({
+      runDir: ctx.runDir, targetDocument: targetDoc, allowUnsaved: false, targetStoryId: target.storyId,
+      expectedParagraphCount: target.expectedParagraphCount, edits: target.edits, runner: ctx.runner,
+    });
+    verifyRevisionReceipt(targetDoc.nativeDocumentId, target, result);
+    editedBlocks += target.edits.length;
+  }
+  return editedBlocks;
+}
+
+function verifyRevisedStories(after: NativeComposedInspectionReport, targets: readonly RevisionTarget[]) {
+  for (const target of targets) {
+    const { story, texts } = readRevisionStory(after, target.storyId);
+    if (story.overset !== false || !paragraphsMatch(texts, target.expected)) {
+      throw new IssueError('NATIVE_REVISION_POST_VERIFY_FAILED');
     }
   }
 }
@@ -377,120 +555,15 @@ export async function executeAllSelectiveRevisions(
   ctx: NativeStageContext,
   targetDoc: TargetDocumentHandle,
   edits: readonly RetouchEditRecord[],
-): Promise<{
-  editedBlocks: number;
-  remeasuredOverset: boolean;
-  revisedInddPath: string;
-  revisedInddSha256: string;
-  reopenVerified: boolean;
-  documentId: string;
-}> {
-  const preReport = await inspectComposedNativeDocument({
-    runDir: ctx.runDir,
-    stepName: 'three-way-pre-inspect',
-    targetDocument: targetDoc,
-    allowUnsaved: true,
-    includeStoryContents: true,
-    runner: ctx.runner,
-  });
-
-  const revisions = await applyArticleEdits(ctx, targetDoc, edits, preReport);
-  const postOverset = await verifyAppliedArticleEdits(ctx, targetDoc, revisions.verifiedPostTargets);
-  const remeasuredOverset = revisions.remeasuredOverset || postOverset;
-
-  const numDocId = Number(targetDoc.nativeDocumentId);
-  if (!Number.isSafeInteger(numDocId) || numDocId <= 0) {
-    throw new IssueError('NATIVE_TARGET_DOCUMENT_INVALID');
-  }
-  const revisedInddPath = path.join(ctx.runDir, `revised-${ctx.selection.runRef.slice(0, 12)}.indd`);
-  const revisedIndd = await saveAndVerifyReopenInddDerivative({
-    runDir: ctx.runDir,
-    targetDocument: { nativeDocumentId: numDocId, filePath: targetDoc.filePath },
-    allowUnsavedTarget: targetDoc.filePath === null,
-    destinationInddPath: revisedInddPath,
-    sourceFilesToProtect: [],
-    runner: ctx.runner,
-  });
-
-  return {
-    editedBlocks: edits.length,
-    remeasuredOverset,
-    revisedInddPath: revisedIndd.derivativeInddPath,
-    revisedInddSha256: revisedIndd.derivativeSha256,
-    reopenVerified: revisedIndd.reopenVerified,
-    documentId: String(revisedIndd.reopenedNativeDocumentId ?? numDocId),
-  };
-}
-
-async function applyArticleEdits(
-  ctx: NativeStageContext,
-  targetDoc: TargetDocumentHandle,
-  edits: readonly RetouchEditRecord[],
-  preReport: Awaited<ReturnType<typeof inspectComposedNativeDocument>>,
-) {
-  const grouped = groupEditsByPosition(edits);
-  const verifiedPostTargets: Array<{ storyId: string; expectedParagraphCount: number; revisedTexts: string[] }> = [];
-  let remeasuredOverset = false;
-
-  for (const [position, positionEdits] of grouped.entries()) {
-    const targetArticle = ctx.plan.articles.find((a) => a.position === position);
-    if (!targetArticle?.targetStoryId) {
-      throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
-    }
-    const liveStory = preReport.stories.find((s) => s.id === targetArticle.targetStoryId);
-    if (!liveStory) {
-      throw new IssueError('NATIVE_REVISION_TARGET_STORY_MISSING');
-    }
-    verifyStoryTextPresence(
-      liveStory.contents,
-      positionEdits.map((e) => e.previousText ?? ''),
-      'NATIVE_REVISION_LIVE_TEXT_MISMATCH',
-    );
-    const rev = await applySelectiveStoryRevision({
-      runDir: ctx.runDir,
-      targetDocument: targetDoc,
-      targetStoryId: targetArticle.targetStoryId,
-      expectedParagraphCount: liveStory.paragraphCount,
-      edits: positionEdits.map((edit) => ({
-        paragraphIndex: edit.paragraph - 1,
-        expectedCurrentText: edit.previousText ?? '',
-        replacementText: edit.revisedText ?? '',
-      })),
-      runner: ctx.runner,
-    });
-    remeasuredOverset ||= rev.overflows;
-    verifiedPostTargets.push({
-      storyId: targetArticle.targetStoryId,
-      expectedParagraphCount: liveStory.paragraphCount,
-      revisedTexts: positionEdits.map((e) => e.revisedText ?? ''),
-    });
-  }
-
-  return { verifiedPostTargets, remeasuredOverset };
-}
-
-async function verifyAppliedArticleEdits(
-  ctx: NativeStageContext,
-  targetDoc: TargetDocumentHandle,
-  verifiedPostTargets: Awaited<ReturnType<typeof applyArticleEdits>>['verifiedPostTargets'],
-) {
-  let remeasuredOverset = false;
-  const postReport = await inspectComposedNativeDocument({
-    runDir: ctx.runDir,
-    stepName: 'three-way-post-inspect',
-    targetDocument: targetDoc,
-    allowUnsaved: true,
-    includeStoryContents: true,
-    runner: ctx.runner,
-  });
-  for (const target of verifiedPostTargets) {
-    const postStory = postReport.stories.find((s) => s.id === target.storyId);
-    if (!postStory || postStory.paragraphCount !== target.expectedParagraphCount) {
-      throw new IssueError('NATIVE_REVISION_POST_VERIFY_FAILED');
-    }
-    remeasuredOverset ||= postStory.overset === true;
-    verifyStoryTextPresence(postStory.contents, target.revisedTexts, 'NATIVE_REVISION_POST_VERIFY_FAILED');
-  }
-
-  return remeasuredOverset;
+  expectedByPosition: ReadonlyMap<number, readonly string[]>,
+): Promise<number> {
+  const targets = resolveRevisionTargets(ctx, targetDoc, edits, expectedByPosition);
+  // Resolve every article before the first write so a bad second target cannot
+  // leave an earlier story partially revised.
+  const before = await inspectRevisionDocument(ctx, targetDoc, 'three-way-pre-inspect');
+  const prepared = targets.map(target => prepareSelectiveEdits(before, target));
+  const editedBlocks = await applyPreparedRevisions(ctx, targetDoc, prepared);
+  const after = await inspectRevisionDocument(ctx, targetDoc, 'three-way-post-inspect', editedBlocks);
+  verifyRevisedStories(after, targets);
+  return editedBlocks;
 }

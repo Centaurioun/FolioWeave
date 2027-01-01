@@ -4,6 +4,7 @@ import { IssueError, Window, windowOf } from '../production/issue.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { ProposalHash, ProposalId } from '../../../packages/contracts/src/agent-proposals.ts';
+import { NativeRunControls } from './neon106/native-stage-input.ts';
 import { RUN_STEPS } from '../production/neon106/run-storage.ts';
 import {
   listRuns,
@@ -28,12 +29,29 @@ import {
   validateImportedImageDispositions,
 } from './neon106/production-runs-helpers.ts';
 
-function registerStyleAndImportTools(
-  server: McpServer,
-  read: () => Promise<ProjectRepository>,
-  root: string,
-  verifyLease: ProposalLeaseVerifier,
-): void {
+// Derive the persisted options from the same schema exposed to import callers.
+// Intake and source identity always come from the verified receipts below.
+const importedRecipeOptions = Recipe.omit({ source: true, intake: true, parentRunRef: true }).strip();
+
+interface RunTools {
+  server: McpServer;
+  read: () => Promise<ProjectRepository>;
+  root: string;
+  verifyLease: ProposalLeaseVerifier;
+}
+
+interface ExecutionTools extends RunTools {
+  submit: ReturnType<typeof registerAgentProposals>;
+  env: NodeJS.ProcessEnv;
+}
+
+async function readProject(read: RunTools['read'], projectId: string) {
+  const repo = await read();
+  if (repo.getProject(projectId)?.isSampleData !== false) throw new IssueError('REAL_PROJECT_REQUIRED');
+  return repo;
+}
+
+function registerStyleHistory({ server, read, root }: RunTools): void {
   server.registerTool(
     'preview_issue_style_history',
     {
@@ -49,8 +67,7 @@ function registerStyleAndImportTools(
     },
     async ({ styleHistory, recentIssues, overrides, offset, expectedSnapshot, conflictsOnly, ...selection }) => {
       try {
-        const repo=await read();
-        if (repo.getProject(selection.projectId)?.isSampleData!==false) throw new IssueError('REAL_PROJECT_REQUIRED');
+        const repo = await readProject(read, selection.projectId);
         if (offset && !styleHistory) throw new IssueError('PIN_STYLE_HISTORY_FOR_PAGINATION');
         const history=styleHistory ?? await discoverStyleHistory(root,selection,recentIssues);
         const result = await styleConsensus(root, repo, selection, history, overrides);
@@ -72,7 +89,9 @@ function registerStyleAndImportTools(
       }
     }
   );
+}
 
+function registerImportedIssuePreview({ server, read, root }: RunTools): void {
   server.registerTool(
     'preview_imported_issue',
     {
@@ -110,7 +129,9 @@ function registerStyleAndImportTools(
       }
     }
   );
+}
 
+function registerImportedIssueStart({ server, read, root, verifyLease }: RunTools): void {
   server.registerTool(
     'start_imported_issue',
     {
@@ -118,7 +139,7 @@ function registerStyleAndImportTools(
         'Save a resumable recipe from the complete reviewed inbox selection. Creates no document. Use resume_issue_run before advancing.',
       annotations: proposalHints,
       inputSchema: ImportedIssueSchema.extend({
-        ...Recipe.omit({ source: true, intake: true, parentRunRef: true }).shape,
+        ...importedRecipeOptions.shape,
         expectedDigest: ProposalHash,
         deferredImages: z
           .array(
@@ -155,23 +176,13 @@ function registerStyleAndImportTools(
           importedImages: assets,
           manuscriptCount: draft.manuscripts.length,
         });
-        const { requestKey, layout, references, policy, images, styleHistory, excludedStories, overrides } =
-          input;
         const parsed = Recipe.parse({
-          requestKey,
-          layout,
-          references,
-          policy,
-          images,
-          styleHistory,
-          styleProfile:input.styleProfile,
-          excludedStories,
+          ...importedRecipeOptions.parse(input),
           intake: {
             receipts: input.importRequests,
             digest: expectedDigest,
             deferredImages: input.deferredImages,
           },
-          overrides,
           source: { ...draft, kind: 'new' },
         });
         return bounded(await saveRecipe(root, repo, parsed));
@@ -182,12 +193,7 @@ function registerStyleAndImportTools(
   );
 }
 
-function registerRunInspectionTools(
-  server: McpServer,
-  read: () => Promise<ProjectRepository>,
-  root: string,
-  verifyLease: ProposalLeaseVerifier,
-): void {
+function registerRunHistoryAndStart({ server, read, root, verifyLease }: RunTools): void {
   server.registerTool(
     'start_issue_run',
     {
@@ -217,9 +223,7 @@ function registerRunInspectionTools(
     },
     async (input) => {
       try {
-        if ((await read()).getProject(input.projectId)?.isSampleData !== false) {
-          throw new IssueError('REAL_PROJECT_REQUIRED');
-        }
+        await readProject(read, input.projectId);
         return bounded(await listRuns(root, input.projectId, input.cursor));
       } catch (e) {
         return failure(e);
@@ -237,16 +241,16 @@ function registerRunInspectionTools(
     },
     async (selection) => {
       try {
-        if ((await read()).getProject(selection.projectId)?.isSampleData !== false) {
-          throw new IssueError('REAL_PROJECT_REQUIRED');
-        }
+        await readProject(read, selection.projectId);
         return bounded(await runHistory(root, selection));
       } catch (e) {
         return failure(e);
       }
     }
   );
+}
 
+function registerRecipeInspection({ server, read, root }: RunTools): void {
   server.registerTool(
     'inspect_issue_run',
     {
@@ -260,10 +264,7 @@ function registerRunInspectionTools(
     },
     async ({ category, offset, ...selection }) => {
       try {
-        const repo = await read();
-        if (repo.getProject(selection.projectId)?.isSampleData !== false) {
-          throw new IssueError('REAL_PROJECT_REQUIRED');
-        }
+        await readProject(read, selection.projectId);
         const r = await savedRecipe(root, selection);
         const items = buildInspectCategoryItems(r, category);
         return bounded({
@@ -272,6 +273,8 @@ function registerRunInspectionTools(
           styleHistory: r.styleHistory,
           parentRunRef: r.parentRunRef,
           source: r.source.kind,
+          nativeWordStructures: r.nativeWordStructures === true,
+          allowDraftFontWarnings: r.allowDraftFontWarnings === true,
           importDigest: r.intake?.digest,
           budget: r.source.kind === 'new' ? r.source.targetPageBudget : undefined,
           scenario: r.policy?.scenario ?? 'conservative',
@@ -291,13 +294,7 @@ function registerRunInspectionTools(
   );
 }
 
-function registerRunAdvancementTools(
-  server: McpServer,
-  read: () => Promise<ProjectRepository>,
-  root: string,
-  submit: ReturnType<typeof registerAgentProposals>,
-  verifyLease: ProposalLeaseVerifier,
-): void {
+function registerRunAdjustments({ server, read, root, verifyLease }: RunTools): void {
   server.registerTool(
     'preview_issue_adjustment',
     {
@@ -342,15 +339,18 @@ function registerRunAdvancementTools(
       }
     }
   );
+}
 
+function registerControlledRun({ server, read, root, submit, env, verifyLease }: ExecutionTools): void {
   const activeRuns = new Set<string>();
   server.registerTool(
     'run_controlled_issue',
     {
       description:
-        'Continue a saved issue through paired editor decisions. Submit only explicitly permitted proposal types. Stop at any unknown outcome, changed version, unsupported content or missing choice. Does not start Adobe or approve publication.',
+        'Advance only allowed stages of a saved issue. Automatic local mode may execute native stages under the writer lease. allowLaunch defaults to false. Manual proposals require paired editor approval. Stop on uncertainty or changed scope. Never approves publication.',
       annotations: proposalHints,
       inputSchema: RunSelection.extend({
+        ...NativeRunControls.shape,
         expectedFirstDigest: ProposalHash.optional(),
         allowedStages: z
           .array(z.enum(RUN_STEPS))
@@ -360,9 +360,11 @@ function registerRunAdvancementTools(
         maxProposals: z.number().int().positive().max(RUN_STEPS.length).default(1),
       }),
     },
-    async ({ allowedStages, waitSeconds, maxProposals, expectedFirstDigest, ...selection }, extra) => {
+    async (input, extra) => {
       const lease = await verifyLease();
       if (!lease.ok) return proposalReply(lease.code, true);
+      const { projectId, runRef, allowedStages, waitSeconds, maxProposals, expectedFirstDigest } = input;
+      const selection = { projectId, runRef };
       if (activeRuns.has(selection.projectId)) {
         return proposalReply('PROJECT_ALREADY_ADVANCING', true);
       }
@@ -373,6 +375,8 @@ function registerRunAdvancementTools(
           read,
           submit,
           selection,
+          env,
+          nativeControls: NativeRunControls.parse(input),
           allowedStages,
           expectedFirstDigest,
           waitSeconds,
@@ -386,18 +390,20 @@ function registerRunAdvancementTools(
       }
     }
   );
+}
 
+function registerSingleStepTools({ server, read, root, submit, env, verifyLease }: ExecutionTools): void {
   server.registerTool(
     'resume_issue_run',
     {
       description:
-        'Read the next action from saved versions, proposal receipts and source hashes. Pass the returned expectedDigest to advance_issue_run only for the intended next step.',
+        'Read the next action from saved versions, proposal receipts and source hashes. Pin expectedDigest to advance_issue_run for proposals, advance_native_stage for native work or expectedFirstDigest in run_controlled_issue.',
       annotations: readHints,
       inputSchema: RunSelection,
     },
     async (input) => {
       try {
-        return bounded((await nextRunStep(root, await read(), input)).view);
+        return bounded((await nextRunStep(root, await read(), input, env)).view);
       } catch (e) {
         return failure(e);
       }
@@ -416,7 +422,7 @@ function registerRunAdvancementTools(
       try {
         const lease = await verifyLease();
         if (!lease.ok) return proposalReply(lease.code, true);
-        const { view, proposal } = await nextRunStep(root, await read(), input);
+        const { view, proposal } = await nextRunStep(root, await read(), input, env);
         if (!proposal) return bounded(view);
         if (proposal.expectedDigest !== expectedDigest) {
           return proposalReply('STEP_CHANGED_RESUME_FIRST', true);
@@ -434,9 +440,16 @@ export function registerProductionRuns(
   read: () => Promise<ProjectRepository>,
   root: string,
   submit: ReturnType<typeof registerAgentProposals>,
-  verifyLease: ProposalLeaseVerifier = submit.verifyLease ?? (() => verifyProposalSessionLease(root)),
+  env: NodeJS.ProcessEnv = process.env,
 ) {
-  registerStyleAndImportTools(server, read, root, verifyLease);
-  registerRunInspectionTools(server, read, root, verifyLease);
-  registerRunAdvancementTools(server, read, root, submit, verifyLease);
+  const verifyLease: ProposalLeaseVerifier = submit.verifyLease ?? (() => verifyProposalSessionLease(root));
+  const tools = { server, read, root, submit, env, verifyLease };
+  registerStyleHistory(tools);
+  registerImportedIssuePreview(tools);
+  registerImportedIssueStart(tools);
+  registerRunHistoryAndStart(tools);
+  registerRecipeInspection(tools);
+  registerRunAdjustments(tools);
+  registerControlledRun(tools);
+  registerSingleStepTools(tools);
 }

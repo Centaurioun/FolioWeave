@@ -1947,6 +1947,8 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   );
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await savePlanResponse).status()).toBe(200);
+  // The planner refreshes the workspace after PATCH before it clears the unsaved draft guard.
+  await expect(page.getByRole('status').filter({ hasText: /Sayı planı doğrulandı ve v\d+ olarak kaydedildi/ })).toBeVisible();
 
   await openSection(page, /Mizanpaj Çalışma Alanı/);
   const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
@@ -2009,3 +2011,14 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   await expect(detail).toHaveCount(0);
 });
 
+
+test('shows source fingerprints only after opening source file details', async ({ page }) => {
+  await openSyntheticProject(page);
+  const details = page.getByText(/Kaynak dosya ayrıntıları/);
+  const fingerprintColumn = page.getByRole('columnheader', { name: 'Boyut / SHA-256' });
+  await expect(details).toBeVisible();
+  await expect(fingerprintColumn).toBeHidden();
+  await details.focus();
+  await page.keyboard.press('Enter');
+  await expect(fingerprintColumn).toBeVisible();
+});

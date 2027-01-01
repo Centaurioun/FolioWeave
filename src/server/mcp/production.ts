@@ -44,7 +44,7 @@ import { PagePolicy, planPages } from '../production/pages.ts';
 import { ProofGrant, requestProof } from '../production/proof-channel.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { proposalReply, type registerAgentProposals } from './agent-proposals.ts';
-import { verifyProposalSessionLease, type ProposalLeaseVerifier } from './proposal-lease.ts';
+import { verifyProposalSessionLease } from './proposal-lease.ts';
 import { registerProductionDrafts } from './production-drafts.ts';
 import { bounded, failure, readHints } from './production-responses.ts';
 import {
@@ -92,12 +92,12 @@ function resolveDoctorNextStep(hasRepo: boolean, settings: Settings, leaseActive
   return settings.inbox ? 'next_issue_step' : 'configure-inbox';
 }
 
-async function handleProductionDoctor(read: RepoReader, settings: Settings) {
+async function handleProductionDoctor(read: RepoReader, settings: Settings, env: NodeJS.ProcessEnv) {
   const repo = await read().catch(() => null);
   const { proposalLease, leaseActive } = await resolveDoctorLeaseState(settings);
   const authorityStorage = inspectAuthorityStorage(join(settings.root, 'execution-authority-v1'));
   const automaticLocal =
-    (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode(process.env);
+    (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode(env);
   const approvalKeyConfigured = Boolean(await loadNativeApprovalKey({ dataRoot: settings.root }));
   const hostInventory = await inspectLocalInDesignHost(createMacOSHostInventorySource()).catch(() => null);
   const authorizationVerified = authorityStorage === 'present' && approvalKeyConfigured;
@@ -237,7 +237,8 @@ async function handleGetPagePreview(
 function registerDoctorAndBriefTools(
   server: McpServer,
   read: RepoReader,
-  settings: Settings
+  settings: Settings,
+  env: NodeJS.ProcessEnv,
 ): void {
   server.registerTool(
     'production_doctor',
@@ -247,7 +248,7 @@ function registerDoctorAndBriefTools(
       annotations: readHints,
       inputSchema: z.object({}).strict(),
     },
-    async () => handleProductionDoctor(read, settings)
+    async () => handleProductionDoctor(read, settings, env)
   );
 
   for (const name of ['prepare_issue', 'get_issue_progress', 'inspect_production_readiness']) {
@@ -677,12 +678,12 @@ export function registerProduction(
   read: RepoReader,
   settings: Settings,
   submit?: ProposalSubmitter,
-  verifyLease?: ProposalLeaseVerifier,
+  env: NodeJS.ProcessEnv = process.env,
 ) {
   registerProductionGuide(server, settings);
   registerProductionDrafts(server, read, submit);
-  if (submit) registerProductionRuns(server, read, settings.root, submit, verifyLease);
-  registerDoctorAndBriefTools(server, read, settings);
+  if (submit) registerProductionRuns(server, read, settings.root, submit, env);
+  registerDoctorAndBriefTools(server, read, settings, env);
   registerManuscriptAndTailTools(server, read, settings);
   registerMediaAndLedgerTools(server, read, settings);
   registerPendingDecisionsTool(server, read, settings);
@@ -712,6 +713,8 @@ export function registerProduction(
   registerProofComparisonTools(server, read, settings, proof, submit);
   registerProofReviewAndSpreadTools(server, proof);
   registerProofStatusAndPageTools(server, proof);
-  registerNativeStageInspectionTools(server, read, settings);
-  if (submit) registerNativeStageExecutionTools(server, read, settings, verifyLease ?? submit.verifyLease);
+  registerNativeStageInspectionTools(server, read, settings, env);
+  if (submit) {
+    registerNativeStageExecutionTools(server, read, settings, { env, verifyLease: submit.verifyLease });
+  }
 }
