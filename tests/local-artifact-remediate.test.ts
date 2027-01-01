@@ -10,6 +10,8 @@ import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { verifyAndNormalizeApplicationPayload } from '../src/server/backup-verifier.ts';
 import { observeLocalArtifactRoot } from '../src/server/local-artifact-observation.ts';
 import { acquireLocalDataLease, quarantineOrphanArtifacts } from '../src/server/local-backup.ts';
+import { copyOrphanBlobToStaging, type CandidateOrphanBlob } from '../src/server/r03/artifact-quarantine.ts';
+import { APPLICATION_RESTORE_STATE } from '../src/server/r03/backup-contracts.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
@@ -212,4 +214,149 @@ test('orphan quarantine refuses symlinked/hardlinked orphan blobs and unexpected
 
   await writeFile(path.join(dataRoot, 'artifacts-v1', 'objects', 'report', 'unexpected.txt'), 'x', { mode: 0o600 });
   await assert.rejects(quarantineOrphanArtifacts(dataRoot, path.join(root, 'q-unexp')), /Unexpected non-blob/i);
+});
+
+async function seedTwoOrphans(dataRoot: string) {
+  const orphanA = `art_${randomUUID()}`;
+  const orphanB = `art_${randomUUID()}`;
+  const bytesA = Buffer.from('orphan-a-payload');
+  const bytesB = Buffer.from('orphan-b-payload');
+  const pathA = path.join(dataRoot, 'artifacts-v1', 'objects', 'source', `${orphanA}.blob`);
+  const pathB = path.join(dataRoot, 'artifacts-v1', 'objects', 'report', `${orphanB}.blob`);
+  await writeFile(pathA, bytesA, { mode: 0o600 });
+  await writeFile(pathB, bytesB, { mode: 0o600 });
+  return { orphanA, orphanB, bytesA, bytesB, pathA, pathB };
+}
+
+async function listStagingEntries(parentDir: string): Promise<string[]> {
+  return (await readdir(parentDir)).filter((name) => name.startsWith('.quarantine-staging-'));
+}
+
+test('simulated mid-run copy failure leaves all source blobs intact and removes staging directory', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-quarantine-enospc-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+  const { bytesA, bytesB, pathA, pathB } = await seedTwoOrphans(dataRoot);
+  const quarantineDest = path.join(root, 'quarantine-enospc');
+
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, quarantineDest, {
+      fault: (event) => {
+        if (event.point === 'before-copy-blob' && event.candidateIndex === 1) {
+          throw Object.assign(new Error('Simulated ENOSPC during copy'), { code: 'ENOSPC' });
+        }
+      },
+    }),
+    /Simulated ENOSPC/i,
+  );
+
+  assert.deepEqual(await readFile(pathA), bytesA);
+  assert.deepEqual(await readFile(pathB), bytesB);
+  await assert.rejects(lstat(quarantineDest), { code: 'ENOENT' });
+  assert.deepEqual(await listStagingEntries(root), []);
+});
+
+test('copyOrphanBlobToStaging unlinks partial destination file on EXDEV integrity or identity mismatch', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-quarantine-mismatch-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const artifactId = `art_${randomUUID()}`;
+  const sourcePath = path.join(root, `${artifactId}.blob`);
+  const bytes = Buffer.from('expected-orphan-bytes');
+  await writeFile(sourcePath, bytes, { mode: 0o600 });
+  const stat = await lstat(sourcePath);
+
+  const candidate: CandidateOrphanBlob = {
+    artifactId,
+    kind: 'source',
+    sourcePath,
+    relativePath: `objects/source/${artifactId}.blob`,
+    sizeBytes: bytes.length,
+    sha256: sha256(bytes),
+    dev: stat.dev,
+    ino: stat.ino,
+  };
+
+  // Case 1: Integrity (SHA-256) mismatch unlinks destination immediately
+  const destIntegrity = path.join(root, 'dest-integrity.blob');
+  await assert.rejects(
+    copyOrphanBlobToStaging({
+      candidate,
+      destPath: destIntegrity,
+      maxBytes: 1024,
+      copyBlobFile: async (_src, dst) => {
+        await writeFile(dst, Buffer.from('corrupt-bytes'), { mode: 0o600 });
+        return { sizeBytes: bytes.length, sha256: '0'.repeat(64), dev: stat.dev, ino: stat.ino };
+      },
+    }),
+    /integrity check failed/i,
+  );
+  await assert.rejects(lstat(destIntegrity), { code: 'ENOENT' });
+
+  // Case 2: Post-copy source (dev, ino) identity mismatch unlinks destination immediately
+  const destIdentity = path.join(root, 'dest-identity.blob');
+  await assert.rejects(
+    copyOrphanBlobToStaging({
+      candidate,
+      destPath: destIdentity,
+      maxBytes: 1024,
+      fault: async (event) => {
+        if (event.point === 'after-copy-before-verify') {
+          await rm(sourcePath);
+          await writeFile(sourcePath, bytes, { mode: 0o600 });
+        }
+      },
+    }),
+    /changed during quarantine copy/i,
+  );
+  await assert.rejects(lstat(destIdentity), { code: 'ENOENT' });
+});
+
+test('mutating artifact-manifest-v1.json before commit aborts quarantine without unlinking source blobs', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-quarantine-pin-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+  const { bytesA, bytesB, pathA, pathB } = await seedTwoOrphans(dataRoot);
+  const quarantineDest = path.join(root, 'quarantine-manifest-changed');
+
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, quarantineDest, {
+      fault: async (event) => {
+        if (event.point === 'before-commit') {
+          const original = await readFile(event.manifestPath, 'utf8');
+          await writeFile(event.manifestPath, `${original}\n`, { mode: 0o600 });
+        }
+      },
+    }),
+    /manifest changed during orphan quarantine/i,
+  );
+
+  assert.deepEqual(await readFile(pathA), bytesA);
+  assert.deepEqual(await readFile(pathB), bytesB);
+  await assert.rejects(lstat(quarantineDest), { code: 'ENOENT' });
+  assert.deepEqual(await listStagingEntries(root), []);
+});
+
+test('presence of application-restore-state-v1.json blocks quarantine before any filesystem writes occur', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-quarantine-restore-gate-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+  const { bytesA, bytesB, pathA, pathB } = await seedTwoOrphans(dataRoot);
+  await writeFile(
+    path.join(dataRoot, APPLICATION_RESTORE_STATE),
+    JSON.stringify({ schemaVersion: 1, pending: true }),
+    { mode: 0o600 },
+  );
+
+  const quarantineParent = path.join(root, 'out');
+  await mkdir(quarantineParent, { mode: 0o700 });
+  const quarantineDest = path.join(quarantineParent, 'quarantine-blocked-restore');
+
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, quarantineDest),
+    /application-restore-state-v1\.json/i,
+  );
+
+  assert.deepEqual(await readdir(quarantineParent), []);
+  assert.deepEqual(await readFile(pathA), bytesA);
+  assert.deepEqual(await readFile(pathB), bytesB);
 });
