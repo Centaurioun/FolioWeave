@@ -181,6 +181,7 @@ export async function createContainedMcpHostSession(
       readRepo,
       { root: options.dataRoot, proposals: Boolean(submit), inbox: Boolean(options.inboxDir) },
       submit,
+      options.env as NodeJS.ProcessEnv | undefined,
     ),
   );
   runSuite('composition_read', () => registerComposition(gatedServer, readRepo, submit));

@@ -2,6 +2,7 @@ import { copyFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
+  NativeArticleStartSchema,
   NativeFolioMismatchSchema,
   NativeReflowAdjustmentRecordSchema,
   NativeStoryTargetCheckSchema,
@@ -110,7 +111,23 @@ export async function exportIdmlFromIndd(input: ExportIdmlFromInddInput): Promis
   };
 }
 
+/** UTF-16 offsets refer to the source text before native object markers are inserted. */
+export interface NativeWordEmphasis {
+  readonly startUtf16: number;
+  readonly endUtf16: number;
+  readonly bold?: boolean;
+  readonly italic?: boolean;
+  readonly underline?: boolean;
+  readonly position?: 'superscript' | 'subscript';
+}
+
 export interface ComposeMultiArticleBlockInput {
+  readonly emphasis?: readonly NativeWordEmphasis[];
+  readonly cellEmphasis?: ReadonlyArray<{
+    readonly row: number;
+    readonly column: number;
+    readonly emphasis: readonly NativeWordEmphasis[];
+  }>;
   readonly kind?: 'paragraph' | 'table';
   readonly text?: string;
   readonly styleRole?: 'heading' | 'kicker' | 'byline' | 'body' | 'spot' | 'poetry' | 'caption' | 'credit';
@@ -121,19 +138,43 @@ export interface ComposeMultiArticleBlockInput {
     readonly styleName?: string;
   }>;
   readonly rows?: ReadonlyArray<readonly string[]>;
-  readonly footnotes?: ReadonlyArray<{ readonly text: string }>;
+  readonly textBoxes?: ReadonlyArray<{
+    readonly emphasis?: readonly NativeWordEmphasis[];
+    readonly anchorUtf16: number;
+    readonly widthPt: number;
+    readonly heightPt: number;
+    readonly paragraphs: readonly string[];
+    readonly decoration?: {
+      readonly insetPt: readonly [number, number, number, number];
+      readonly fillRgb: string;
+      readonly strokeRgb: string;
+      readonly strokeWidthPt: number;
+    };
+    readonly placement?: {
+      readonly kind: 'column-leading-offset';
+      readonly xPt: number;
+      readonly yPt: number;
+    };
+  }>;
+  readonly footnotes?: ReadonlyArray<{
+    readonly emphasis?: readonly NativeWordEmphasis[];
+    readonly text: string;
+    readonly anchorUtf16: number;
+  }>;
 }
 
 export interface ComposeMultiArticleInput {
   readonly runDir: string;
   readonly targetDocument: { readonly nativeDocumentId: number | string; readonly filePath?: string | null };
   readonly allowUnsaved?: boolean;
+  readonly preserveMatchingStoryFormatting?: boolean;
   readonly allowContinuationPages?: boolean;
   readonly maxContinuationPages?: number;
   readonly articles: ReadonlyArray<{
     readonly articleId: string;
     readonly targetStoryId: string;
     readonly targetStoryAnchor?: string;
+    readonly requireExactParagraphStyles?: boolean;
     readonly paragraphStyleMap?: Readonly<Record<string, string>>;
     readonly characterStyleMap?: Readonly<Record<string, string>>;
     readonly blocks: readonly ComposeMultiArticleBlockInput[];
@@ -141,6 +182,35 @@ export interface ComposeMultiArticleInput {
   readonly runner: AppleEventScriptRunner;
   readonly timeoutMs?: number;
   readonly stepName?: string;
+}
+
+export async function verifyReopenedArticleStories(input: {
+  readonly runDir: string;
+  readonly targetDocument: { readonly nativeDocumentId: number | string; readonly filePath: string };
+  readonly articles: ComposeMultiArticleInput['articles'];
+  readonly runner: AppleEventScriptRunner;
+}): Promise<void> {
+  const reply = await input.runner({
+    runDir: input.runDir,
+    stepName: 'verify-reopened-article-stories',
+    params: {
+      operation: 'verify-reopened-article-stories',
+      expectedNativeDocumentId: input.targetDocument.nativeDocumentId,
+      expectedPath: input.targetDocument.filePath,
+      allowUnsaved: false,
+      articles: input.articles,
+    },
+    timeoutMs: 60_000,
+  });
+  const result = z.object({
+    ok: z.literal(true),
+    operation: z.literal('verify-reopened-article-stories'),
+    documentId: NativeIdSchema,
+    verified: z.number().int().positive(),
+  }).parse(reply.parsedResult);
+  if (result.documentId !== String(input.targetDocument.nativeDocumentId) || result.verified !== input.articles.length) {
+    throw new Error('NATIVE_REOPENED_ARTICLE_RECEIPT_MISMATCH');
+  }
 }
 
 const ComposeMultiArticleReplySchema = z.object({
@@ -184,6 +254,7 @@ export async function composeMultiArticle(input: ComposeMultiArticleInput): Prom
       ...(input.targetDocument.filePath !== undefined ? { expectedPath: input.targetDocument.filePath } : {}),
       allowUnsaved: input.allowUnsaved ?? true,
       allowContinuationPages: input.allowContinuationPages ?? true,
+      ...(input.preserveMatchingStoryFormatting ? { preserveMatchingStoryFormatting: true } : {}),
       maxContinuationPages: input.maxContinuationPages ?? 8,
       articles: input.articles,
     },
@@ -230,12 +301,14 @@ export async function adjustStoryFit(input: {
   readonly rollbackReason?: string;
   readonly adjustments: readonly NativeReflowAdjustmentRecord[];
 }> {
+  const nativeDocumentId = Number(input.targetDocument.nativeDocumentId);
+  if (!Number.isSafeInteger(nativeDocumentId) || nativeDocumentId < 1) throw new Error('ADJUST_STORY_FIT_DOCUMENT_ID_INVALID');
   const dispatch = await input.runner({
     runDir: input.runDir,
     stepName: input.stepName ?? 'adjust-story-fit',
     params: {
       operation: 'adjust-story-fit',
-      expectedNativeDocumentId: input.targetDocument.nativeDocumentId,
+      expectedNativeDocumentId: nativeDocumentId,
       ...(input.targetDocument.filePath !== undefined ? { expectedPath: input.targetDocument.filePath } : {}),
       targets: input.targets,
       ...(input.maxTrackingReduction !== undefined ? { maxTrackingReduction: input.maxTrackingReduction } : {}),
@@ -245,6 +318,7 @@ export async function adjustStoryFit(input: {
     timeoutMs: input.timeoutMs ?? 60_000,
   });
   const parsed = AdjustStoryFitReplySchema.parse(dispatch.parsedResult);
+  if (parsed.documentId !== String(nativeDocumentId)) throw new Error('ADJUST_STORY_FIT_DOCUMENT_MISMATCH');
   return {
     documentId: parsed.documentId,
     rolledBack: parsed.rolledBack,
@@ -258,9 +332,12 @@ const UpdateTocReplySchema = z.object({
   operation: z.literal('update-toc-and-folios'),
   documentId: NativeIdSchema,
   converged: z.boolean(),
+  layoutConverged: z.boolean().optional(),
+  tocContentVerified: z.boolean().optional(),
   iterations: z.number().int().nonnegative(),
   maxIterations: z.number().int().positive(),
   tocEntriesCount: z.number().int().nonnegative(),
+  articleStarts: z.array(NativeArticleStartSchema).max(500).optional(),
   tocEntries: z.array(z.string()).default([]),
   pages: z.array(z.object({
     pageIndex: z.number().int().nonnegative(),
@@ -272,6 +349,18 @@ const UpdateTocReplySchema = z.object({
   blankUnexpectedPages: z.array(z.number().int().positive()).default([]),
 });
 
+function verifyArticleStarts(ids: readonly string[], reply: z.infer<typeof UpdateTocReplySchema>) {
+  const starts = reply.articleStarts ?? [];
+  if (starts.length !== ids.length || new Set(ids).size !== ids.length) throw new Error('ARTICLE_START_COUNT_MISMATCH');
+  for (const [index, start] of starts.entries()) {
+    const page = reply.pages[start.pageIndex];
+    if (start.storyId !== ids[index] || !page || page.pageIndex !== start.pageIndex ||
+        page.pageNumber !== start.pageIndex + 1 || page.pageLabel !== start.pageLabel) {
+      throw new Error('ARTICLE_START_IDENTITY_MISMATCH');
+    }
+  }
+}
+
 export async function updateTocAndFolios(input: {
   readonly runDir: string;
   readonly targetDocument: { readonly nativeDocumentId: number | string; readonly filePath?: string | null };
@@ -279,6 +368,7 @@ export async function updateTocAndFolios(input: {
   readonly maxIterations?: number;
   readonly tocStyleName?: string;
   readonly tocStoryId?: string;
+  readonly articleStoryIds?: readonly string[];
   readonly expectedEntries?: ReadonlyArray<{ readonly label: string; readonly expectedPage?: string; readonly pageIndex?: number }>;
   readonly runner: AppleEventScriptRunner;
   readonly timeoutMs?: number;
@@ -300,15 +390,29 @@ export async function updateTocAndFolios(input: {
       maxIterations: input.maxIterations ?? 3,
       ...(input.tocStyleName ? { tocStyleName: input.tocStyleName } : {}),
       ...(input.tocStoryId ? { tocStoryId: input.tocStoryId } : {}),
+      ...(input.articleStoryIds ? { articleStoryIds: input.articleStoryIds } : {}),
       ...(input.expectedEntries ? { expectedEntries: input.expectedEntries } : {}),
     },
     timeoutMs: input.timeoutMs ?? 45_000,
   });
   const parsed = UpdateTocReplySchema.parse(dispatch.parsedResult);
+  if (parsed.documentId !== String(input.targetDocument.nativeDocumentId)) throw new Error('TOC_DOCUMENT_MISMATCH');
+  verifyArticleStarts(input.articleStoryIds ?? [], parsed);
+  if (parsed.tocEntriesCount !== parsed.tocEntries.length) throw new Error('TOC_ENTRY_COUNT_MISMATCH');
+  const expected = input.expectedEntries ?? [];
+  const requiresContent = expected.some(entry => entry.expectedPage !== undefined || entry.pageIndex !== undefined);
+  if (parsed.tocContentVerified && (!input.tocStoryId || !expected.length || expected.some(entry => !entry.expectedPage)
+    || parsed.tocEntries.length < expected.length || parsed.mismatchedFolios.length)) {
+    throw new Error('TOC_CONTENT_EVIDENCE_MISMATCH');
+  }
   return {
     documentId: parsed.documentId,
     convergence: {
-      converged: parsed.converged,
+      converged: parsed.converged && parsed.layoutConverged !== false && !parsed.mismatchedFolios.length
+        && (!requiresContent || parsed.tocContentVerified === true),
+      ...(parsed.layoutConverged !== undefined ? { layoutConverged: parsed.layoutConverged } : {}),
+      ...(input.articleStoryIds && { articleStarts: parsed.articleStarts }),
+      ...(parsed.tocContentVerified !== undefined ? { tocContentVerified: parsed.tocContentVerified } : {}),
       iterations: parsed.iterations,
       maxIterations: parsed.maxIterations,
       tocEntriesCount: parsed.tocEntriesCount,

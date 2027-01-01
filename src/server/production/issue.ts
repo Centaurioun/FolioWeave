@@ -9,7 +9,7 @@ import {
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { fingerprint, localDraftWriterRunning, pendingProposals, lifetime } from '../agent-proposal-store.ts';
 import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
-import { readNativeStageLedger } from './neon106/native-run-stages.ts';
+import { currentNativeOverset, hasVerifiedNativeLayout, readNativeStageLedger } from './neon106/native-run-stages.ts';
 import { sourceForPlan, loadLayout } from '../agent-layout.ts';
 import { imagePlanState, imageTargets, plannedImageSource } from '../issue-image-plan.ts';
 import { reviewSectionPages } from '../section-page-review.ts';
@@ -335,7 +335,8 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
         derivativeSha256: output.derivativeSha256,
       }).catch(() => null)
     : null;
-  const nativeLayoutVerified = Boolean(nativeLedger?.stages.native_proof_render?.status === 'completed');
+  const requiresRevision = plan.derivedFrom?.purpose === 'manuscript-revision';
+  const nativeLayoutVerified = hasVerifiedNativeLayout(nativeLedger, requiresRevision);
   return {
     ...key, sourceDigest, layout, selection, next,
     localMode: automaticLocal ? 'auto' : 'manual',
@@ -356,9 +357,7 @@ export async function productionBrief(repo: ProjectRepository, input: z.infer<ty
       : {}),
     scope: 'source-identity-and-structural-records', textEquivalenceVerified: false,
     nativeLayoutVerified,
-    overset: nativeLedger?.stages.native_reflow
-      ? (nativeLedger.stages.native_reflow.oversetAfter ? 'overset-remaining' : 'measured-clear')
-      : 'not-measured',
+    overset: currentNativeOverset(nativeLedger, requiresRevision),
     printReady: false, publicationApproved: false,
   };
 }

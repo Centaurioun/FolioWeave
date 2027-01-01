@@ -123,8 +123,8 @@ test('startStdioMcpServer and tools/folioweave.ts connect through listenReadIpc 
   );
 });
 
-test('all 20 proposal and recipe tools fail closed when host lacks proposal capability or agentProposalsEnabled is false', async (t) => {
-  assert.equal(PROPOSAL_WRITE_TOOLS.size, 20);
+test('all 22 proposal and recipe tools fail closed when host lacks proposal capability or agentProposalsEnabled is false', async (t) => {
+  assert.equal(PROPOSAL_WRITE_TOOLS.size, 22);
 
   const dataDir = makePrivateDir(t, 'fw-ipc-prop-gate-');
   const inboxDir = makePrivateDir(t, 'fw-ipc-inbox-');
