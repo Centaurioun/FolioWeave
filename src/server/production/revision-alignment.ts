@@ -198,13 +198,44 @@ function validateSpanBoundary(params: {
   if (xml.slice(prev.index! + prev[0].length, span.index).trim()) conflict(index);
 }
 
+interface AlignedTemplateSummary {
+  readonly firstIndex: number;
+  readonly paragraphStyleId: string | null | undefined;
+  readonly characterStyleId: string | null | undefined;
+  mixed: boolean;
+}
+
+function recordTemplateDonor<T extends Observed>(
+  templates: Map<string, AlignedTemplateSummary>,
+  formatKey: string,
+  index: number,
+  observed: T,
+): void {
+  const existing = templates.get(formatKey);
+  if (!existing) {
+    templates.set(formatKey, {
+      firstIndex: index,
+      paragraphStyleId: observed.paragraphStyleId,
+      characterStyleId: observed.characterStyleId,
+      mixed: false,
+    });
+    return;
+  }
+  if (
+    observed.paragraphStyleId !== existing.paragraphStyleId ||
+    observed.characterStyleId !== existing.characterStyleId
+  ) {
+    existing.mixed = true;
+  }
+}
+
 function selectAlignedDonor<T extends Observed>(params: {
   p: Paragraph;
   i: number;
   original: number | undefined;
   before: readonly Paragraph[];
   current: readonly T[];
-  templates: ReadonlyMap<string, number[]>;
+  templates: ReadonlyMap<string, AlignedTemplateSummary>;
   record: (i: number, oldText: string, newText: string, from?: number) => void;
   conflict: (i: number) => never;
 }): number {
@@ -214,15 +245,10 @@ function selectAlignedDonor<T extends Observed>(params: {
     if (original !== i) record(i, current[original].text, current[original].text, original);
     return original;
   }
-  const candidates = templates.get(format(p));
-  if (!candidates?.length) return conflict(i);
-  const first = current[candidates[0]];
-  const mixed = candidates.some(
-    (j) => current[j].paragraphStyleId !== first.paragraphStyleId || current[j].characterStyleId !== first.characterStyleId,
-  );
-  if (mixed) return conflict(i);
+  const summary = templates.get(format(p));
+  if (!summary || summary.mixed) return conflict(i);
   record(i, '', p.text);
-  return candidates[0];
+  return summary.firstIndex;
 }
 
 export function alignStory<T extends Observed>(ctx: {
@@ -247,7 +273,7 @@ export function alignStory<T extends Observed>(ctx: {
   const spacers = spacerOrigins(before, after, conflict);
   const index = new Map(before.map((p, i) => [p.text, i]));
   const retained = new Set(after.map((p) => p.text));
-  const templates = new Map<string, number[]>();
+  const templates = new Map<string, AlignedTemplateSummary>();
   const breaks = spans.map((span) => /<Br\s*\/>/.test(span[0]));
   let reviewBytes = ctx.reviewBytes;
 
@@ -277,9 +303,7 @@ export function alignStory<T extends Observed>(ctx: {
       record(i, p.text, '');
       return;
     }
-    const group = templates.get(format(p)) ?? [];
-    group.push(i);
-    templates.set(format(p), group);
+    recordTemplateDonor(templates, format(p), i, current[i]);
   });
   if (!templates.size) conflict(-1);
 
@@ -469,15 +493,29 @@ function hasExpectedMismatch(
   return Boolean(expected && Object.hasOwn(expected, key) && (actual ?? null) !== (expected[key] ?? null));
 }
 
-function detectLayoutStyleRetouch(
-  input: ThreeWayMergeInput,
-  sourceBlockId: string,
-  origOrderIndex: number,
-  retouched: ThreeWayRetouchedParagraph | null,
-): boolean {
+function indexBaselineByParagraphIndex(
+  baseline: readonly ThreeWayRetouchedParagraph[] | undefined,
+): Map<number, ThreeWayRetouchedParagraph> | undefined {
+  if (!baseline || baseline.length === 0) return undefined;
+  const byParagraphIndex = new Map<number, ThreeWayRetouchedParagraph>();
+  for (const entry of baseline) {
+    if (!byParagraphIndex.has(entry.paragraphIndex)) {
+      byParagraphIndex.set(entry.paragraphIndex, entry);
+    }
+  }
+  return byParagraphIndex;
+}
+
+function detectLayoutStyleRetouch(params: {
+  input: ThreeWayMergeInput;
+  baselineByParagraphIndex?: ReadonlyMap<number, ThreeWayRetouchedParagraph>;
+  sourceBlockId: string;
+  origOrderIndex: number;
+  retouched: ThreeWayRetouchedParagraph | null;
+}): boolean {
+  const { input, baselineByParagraphIndex, sourceBlockId, origOrderIndex, retouched } = params;
   if (!retouched) return false;
-  const baseMatch =
-    input.baseline?.find((b) => b.paragraphIndex === origOrderIndex) ?? input.baseline?.[origOrderIndex];
+  const baseMatch = baselineByParagraphIndex?.get(origOrderIndex) ?? input.baseline?.[origOrderIndex];
   if (baseMatch && STYLE_DIFF_KEYS.some((k) => (retouched[k] ?? null) !== (baseMatch[k] ?? null))) return true;
   if (hasExpectedMismatch(input.expectedParagraphStyleIds, sourceBlockId, retouched.paragraphStyleId)) return true;
   return hasExpectedMismatch(input.expectedStyleNames, sourceBlockId, retouched.styleName);
@@ -719,11 +757,13 @@ function buildPairedMergeEntry(params: {
   });
 }
 
-function classifySinglePair(
-  pair: AlignedSourcePair,
-  input: ThreeWayMergeInput,
-  origToRetouched: ReadonlyMap<number, number>,
-): { entry: ThreeWayMergeBlock; edit?: SelectiveStoryEdit } {
+function classifySinglePair(params: {
+  pair: AlignedSourcePair;
+  input: ThreeWayMergeInput;
+  origToRetouched: ReadonlyMap<number, number>;
+  baselineByParagraphIndex?: ReadonlyMap<number, ThreeWayRetouchedParagraph>;
+}): { entry: ThreeWayMergeBlock; edit?: SelectiveStoryEdit } {
+  const { pair, input, origToRetouched, baselineByParagraphIndex } = params;
   const includeExcerpts = input.includeExcerpts ?? false;
   const preserveLayoutStyle = input.preserveLayoutStyleOnWordEdit ?? true;
   if (pair.originalIndex === null) {
@@ -732,7 +772,13 @@ function classifySinglePair(
   const orig = input.original[pair.originalIndex];
   const retIdx = origToRetouched.get(orig.orderIndex);
   const retouched = retIdx !== undefined ? (input.retouched[retIdx] ?? null) : null;
-  const layoutStyleChanged = detectLayoutStyleRetouch(input, orig.sourceBlockId, orig.orderIndex, retouched);
+  const layoutStyleChanged = detectLayoutStyleRetouch({
+    input,
+    baselineByParagraphIndex,
+    sourceBlockId: orig.sourceBlockId,
+    origOrderIndex: orig.orderIndex,
+    retouched,
+  });
   const resolution = input.resolutions?.[orig.sourceBlockId] ?? null;
   if (pair.revisedIndex === null) {
     const layoutTextChanged = retouched === null || retouched.text !== asIdmlText(orig.text);
@@ -779,10 +825,17 @@ export function computeThreeWayEditorialMerge(input: ThreeWayMergeInput): ThreeW
   const alignedPairs = alignOriginalAndRevised(input.original, input.revised);
   const { origToRetouched, layoutInsertedIndices } = alignOriginalAndRetouched(input.original, input.retouched);
 
+  const baselineByParagraphIndex = indexBaselineByParagraphIndex(input.baseline);
+
   const blocks: ThreeWayMergeBlock[] = [];
   const selectiveEdits: SelectiveStoryEdit[] = [];
   for (const pair of alignedPairs) {
-    const classified = classifySinglePair(pair, input, origToRetouched);
+    const classified = classifySinglePair({
+      pair,
+      input,
+      origToRetouched,
+      baselineByParagraphIndex,
+    });
     blocks.push(classified.entry);
     if (classified.edit) selectiveEdits.push(classified.edit);
   }

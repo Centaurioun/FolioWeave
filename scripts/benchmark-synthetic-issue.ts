@@ -44,6 +44,12 @@ import {
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
+import {
+  benchmarkEditorialRevision,
+  type EditorialRevisionBenchmarkOptions,
+  type EditorialRevisionBenchmarkResult,
+} from './benchmark-editorial-revision.ts';
+export { benchmarkEditorialRevision, type EditorialRevisionBenchmarkOptions, type EditorialRevisionBenchmarkResult };
 
 export interface SummaryStats {
   sampleCount: number;
@@ -2238,21 +2244,9 @@ function parseIntFlag(args: readonly string[], prefix: string, fallback: number)
 async function main() {
   const rawArgs = process.argv.slice(2);
   const args = new Set(rawArgs);
-  const warmupRuns = parseIntFlag(
-    rawArgs,
-    '--story-flow-warmup=',
-    STORY_FLOW_BENCHMARK_DEFAULTS.warmupRunsPerTrial
-  );
-  const measuredRuns = parseIntFlag(
-    rawArgs,
-    '--story-flow-runs=',
-    STORY_FLOW_BENCHMARK_DEFAULTS.measuredRunsPerTrial
-  );
-  const freshProcessTrials = parseIntFlag(
-    rawArgs,
-    '--story-flow-trials=',
-    STORY_FLOW_BENCHMARK_DEFAULTS.freshProcessTrials
-  );
+  const warmupRuns = parseIntFlag(rawArgs, '--story-flow-warmup=', STORY_FLOW_BENCHMARK_DEFAULTS.warmupRunsPerTrial);
+  const measuredRuns = parseIntFlag(rawArgs, '--story-flow-runs=', STORY_FLOW_BENCHMARK_DEFAULTS.measuredRunsPerTrial);
+  const freshProcessTrials = parseIntFlag(rawArgs, '--story-flow-trials=', STORY_FLOW_BENCHMARK_DEFAULTS.freshProcessTrials);
 
   if (args.has('--story-flow-worker')) {
     const trialIndex = parseIntFlag(rawArgs, '--story-flow-trial-index=', 1);
@@ -2260,13 +2254,7 @@ async function main() {
     for (const corpus of STORY_FLOW_SYNTHETIC_CORPORA) {
       corpora.push(await benchmarkStoryFlowCorpus(corpus, { warmupRuns, measuredRuns }));
     }
-    const trialPayload: StoryFlowTrialResult = {
-      trialIndex,
-      pid: process.pid,
-      warmupRuns,
-      measuredRuns,
-      corpora,
-    };
+    const trialPayload: StoryFlowTrialResult = { trialIndex, pid: process.pid, warmupRuns, measuredRuns, corpora };
     console.log(JSON.stringify(trialPayload));
     return;
   }
@@ -2280,44 +2268,26 @@ async function main() {
   const results: IssueBenchmarkResult[] = [];
   const multiArticleResults: MultiArticleBenchmarkResult[] = [];
   let workspaceSnapshot: WorkspaceSnapshotBenchmarkResult | undefined;
+  let editorialRevision: EditorialRevisionBenchmarkResult | undefined;
 
   if (runLegacy) {
-    for (const pageCount of [48, 96]) {
-      results.push(await benchmarkPageCount(pageCount, cli.warmRuns));
-    }
+    for (const pageCount of [48, 96]) results.push(await benchmarkPageCount(pageCount, cli.warmRuns));
     workspaceSnapshot = await benchmarkWorkspaceSnapshot(cli.warmRuns);
   }
-
+  if (!storyFlowOnly) editorialRevision = benchmarkEditorialRevision({ warmRuns: cli.warmRuns });
   if (runMultiArticle) {
     for (const storyCount of cli.storyCounts) {
-      multiArticleResults.push(
-        await benchmarkMultiArticleCorpus(storyCount, { warmRuns: cli.warmRuns })
-      );
+      multiArticleResults.push(await benchmarkMultiArticleCorpus(storyCount, { warmRuns: cli.warmRuns }));
     }
   }
-
-  const option1PromotionDecision =
-    multiArticleResults.length > 0
-      ? evaluateOption1PromotionTriggers(multiArticleResults)
-      : null;
+  const option1PromotionDecision = multiArticleResults.length > 0 ? evaluateOption1PromotionTriggers(multiArticleResults) : null;
 
   const storyFlowBenchmarks: StoryFlowBenchmarkResult[] = [];
   if (runLegacy) {
-    for (const scenario of STORY_FLOW_SCENARIOS) {
-      storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
-    }
+    for (const scenario of STORY_FLOW_SCENARIOS) storyFlowBenchmarks.push(await benchmarkStoryFlowScenario(scenario));
   }
-
-  const storyFlowRun = runStoryFlowPagination
-    ? runStoryFlowFreshProcessTrials({
-        trials: freshProcessTrials,
-        warmupRuns,
-        measuredRuns,
-      })
-    : null;
-  const option1PromotionGate = storyFlowRun
-    ? evaluateOption1PromotionGate(storyFlowRun.pooled)
-    : null;
+  const storyFlowRun = runStoryFlowPagination ? runStoryFlowFreshProcessTrials({ trials: freshProcessTrials, warmupRuns, measuredRuns }) : null;
+  const option1PromotionGate = storyFlowRun ? evaluateOption1PromotionGate(storyFlowRun.pooled) : null;
 
   const payload = {
     schemaVersion: 3,
@@ -2342,6 +2312,7 @@ async function main() {
     multiArticleResults,
     option1PromotionDecision,
     ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
+    ...(editorialRevision ? { editorialRevision } : {}),
     storyFlowBenchmarks,
     ...(storyFlowRun
       ? {

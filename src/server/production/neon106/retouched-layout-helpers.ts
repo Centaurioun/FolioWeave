@@ -191,8 +191,34 @@ function isPlainEditableParagraph(ctx: {
   return left?.length === 1 && right?.length === 1 && left[0].format === right[0].format;
 }
 
+interface XmlReplacement {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
+
+const MAX_REVIEW_BYTES = 2 * 1024 * 1024;
+const MAX_STORY_XML_BYTES = 16 * 1024 * 1024;
+const MAX_EDIT_COUNT = 500;
+
+function assemblePatchedXml(
+  originalXml: string,
+  replacementsDescending: readonly XmlReplacement[],
+): string {
+  if (replacementsDescending.length === 0) return originalXml;
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let k = replacementsDescending.length - 1; k >= 0; k--) {
+    const { start, end, text } = replacementsDescending[k];
+    if (start > cursor) chunks.push(originalXml.slice(cursor, start));
+    chunks.push(text);
+    cursor = end;
+  }
+  if (cursor < originalXml.length) chunks.push(originalXml.slice(cursor));
+  return chunks.join('');
+}
+
 function applyParagraphTextPatch(ctx: {
-  xml: string;
   span: RegExpMatchArray;
   currentText: string;
   before: CompiledBlock;
@@ -201,18 +227,21 @@ function applyParagraphTextPatch(ctx: {
   paragraph: number;
   localReview: boolean;
   edits: RetouchEditRecord[];
+  replacements: XmlReplacement[];
   reviewBytes: number;
-}): { xml: string; reviewBytes: number } {
-  const { span, currentText, before, after, position, paragraph, localReview, edits } = ctx;
+  xmlBytes: number;
+}): { reviewBytes: number; xmlBytes: number } {
+  const { span, currentText, before, after, position, paragraph, localReview, edits, replacements } = ctx;
   const part = span[0];
   const nodes = [...part.matchAll(/<Content>([^<]*)<\/Content>/g)];
   if (!isPlainEditableParagraph({ currentText, before, after, part, nodes })) {
     throwRevisionConflict(position, paragraph);
   }
-  const at = span.index! + nodes[0].index! + 9;
-  const xml = ctx.xml.slice(0, at) + escapeXmlText(after.text) + ctx.xml.slice(at + nodes[0][1].length);
+  const start = span.index! + nodes[0].index! + 9;
+  const originalContent = nodes[0][1];
+  const escapedReplacement = escapeXmlText(after.text);
   const reviewBytes = ctx.reviewBytes + Buffer.byteLength(before.text) + Buffer.byteLength(after.text);
-  if (reviewBytes > 2 * 1024 * 1024) throw new IssueError('REVISION_LIMIT');
+  if (reviewBytes > MAX_REVIEW_BYTES) throw new IssueError('REVISION_LIMIT');
   edits.push({
     ...(localReview ? { previousText: before.text, revisedText: after.text } : {}),
     position,
@@ -220,10 +249,12 @@ function applyParagraphTextPatch(ctx: {
     before: before.codePointCount,
     after: after.codePointCount,
   });
-  if (edits.length > 500 || Buffer.byteLength(xml) > 16 * 1024 * 1024) {
+  const xmlBytes = ctx.xmlBytes + Buffer.byteLength(escapedReplacement) - Buffer.byteLength(originalContent);
+  if (edits.length > MAX_EDIT_COUNT || xmlBytes > MAX_STORY_XML_BYTES) {
     throw new IssueError('REVISION_LIMIT');
   }
-  return { xml, reviewBytes };
+  replacements.push({ start, end: start + originalContent.length, text: escapedReplacement });
+  return { reviewBytes, xmlBytes };
 }
 
 function preserveUnchangedParagraph(before: CompiledBlock, after: CompiledBlock, text: string,
@@ -245,7 +276,9 @@ export function patchStoryParagraphs(ctx: {
   reviewBytes: number;
 }): { xml: string; expected: string[]; reviewBytes: number } {
   const { beforeBlocks, afterBlocks, current, spans, position, localReview, edits, preserved } = ctx;
-  let { xml, reviewBytes } = ctx;
+  let { reviewBytes } = ctx;
+  let xmlBytes = Buffer.byteLength(ctx.xml);
+  const replacements: XmlReplacement[] = [];
   const expected = current.map((p) => p.text);
 
   for (let i = beforeBlocks.length - 1; i >= 0; i--) {
@@ -260,7 +293,6 @@ export function patchStoryParagraphs(ctx: {
     }
 
     const patched = applyParagraphTextPatch({
-      xml,
       span: spans[i],
       currentText: current[i].text,
       before,
@@ -269,13 +301,15 @@ export function patchStoryParagraphs(ctx: {
       paragraph,
       localReview,
       edits,
+      replacements,
       reviewBytes,
+      xmlBytes,
     });
-    xml = patched.xml;
     reviewBytes = patched.reviewBytes;
+    xmlBytes = patched.xmlBytes;
     expected[i] = after.text;
   }
-  return { xml, expected, reviewBytes };
+  return { xml: assemblePatchedXml(ctx.xml, replacements), expected, reviewBytes };
 }
 
 function doReopenedEntriesMatch(
