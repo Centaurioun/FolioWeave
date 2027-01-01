@@ -463,9 +463,15 @@ export async function placeDocxIntoNativeStory(
 
   try {
     validateStoryTarget(op, request.semanticContext);
-  } catch (err: any) {
-    if (err?.message && String(err.message).includes('ONAY_GEREKLI')) {
-      throw new DocxPlacementError('ONAY_GEREKLI', String(err.message));
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'object' && err !== null && 'message' in err
+          ? String((err as { message?: unknown }).message ?? '')
+          : '';
+    if (message.includes('ONAY_GEREKLI')) {
+      throw new DocxPlacementError('ONAY_GEREKLI', message);
     }
     throw err;
   }

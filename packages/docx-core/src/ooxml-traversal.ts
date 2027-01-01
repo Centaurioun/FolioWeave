@@ -9,7 +9,7 @@ export {
 } from './ooxml-table-traversal.ts';
 
 export interface OrderedXmlNode {
-  [tagName: string]: any;
+  [tagName: string]: OrderedXmlNode[] | Record<string, string> | string | undefined;
   ':@'?: Record<string, string>;
 }
 
