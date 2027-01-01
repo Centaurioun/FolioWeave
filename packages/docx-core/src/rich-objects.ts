@@ -140,7 +140,10 @@ interface ScannedEquation {
 }
 
 async function scanEquationsFromDocx(sourceDocxBytes: Buffer): Promise<ScannedEquation[]> {
-  const archive = await loadAndValidateZipArchive(sourceDocxBytes, DOCX_ZIP_LIMITS);
+  const archive = await loadAndValidateZipArchive(sourceDocxBytes, DOCX_ZIP_LIMITS, {
+    entryFilter: (entry) => entry.path === 'word/document.xml',
+    copyStoreEntries: false,
+  });
   const docEntry = archive.entries.get('word/document.xml');
   if (!docEntry) return [];
   const xml = docEntry.buffer.toString('utf8');

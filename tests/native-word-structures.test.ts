@@ -246,5 +246,40 @@ test('source note numbering cannot be silently replaced by template defaults', a
   const settings = '<w:settings xmlns:w="'+namespace+'"><w:endnotePr><w:numStart w:val="9"/></w:endnotePr></w:settings>';
   const parts = {'word/endnotes.xml':part};
   assert.equal((await projectSource(body,parts))[0].footnotes?.[0].text,'A');
-  await assert.rejects(projectSource(body,{...parts,'word/settings.xml':settings}),/REQUIRES_REVIEW/);
+  assert.equal((await projectSource(body,{...parts,'word/settings.xml':settings}))[0].footnotes?.[0].startAt,9);
+  await assert.rejects(projectSource(body,{...parts,'word/settings.xml':settings.replace('9','0')}),/REQUIRES_REVIEW/);
+});
+
+test('native equation ranges preserve UTF-16 source positions and both script directions', async () => {
+  const run = (v:string)=>'<m:r><m:t>'+v+'</m:t></m:r>';
+  const power = '<m:sSup><m:e>'+run('x')+'</m:e><m:sup>'+run('2')+'</m:sup></m:sSup>';
+  const lower = '<m:sSub><m:e>'+run('y')+'</m:e><m:sub>'+run('12')+'</m:sub></m:sSub>';
+  const body = '<w:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:r><w:t>🪶</w:t></w:r><m:oMath>'+
+    power+run('+')+lower+'</m:oMath></w:p>';
+  const [block] = await projectSource(body);
+  assert.equal(block.text,'🪶x2+y12');
+  assert.deepEqual(block.emphasis,[
+    {startUtf16:3,endUtf16:4,position:'superscript'},
+    {startUtf16:6,endUtf16:8,position:'subscript'},
+  ]);
+});
+
+test('multi-run field links preserve formatting and stop at the exact cached boundary', async () => {
+  const url='https://example.org/';
+  const body='<w:p><w:fldSimple w:instr="HYPERLINK &quot;'+url+'&quot;"><w:r><w:t>İ</w:t></w:r>'+
+    '<w:r><w:rPr><w:i/></w:rPr><w:t>ki</w:t></w:r></w:fldSimple><w:r><w:t>!</w:t></w:r></w:p>';
+  const [block]=await projectSource(body);
+  assert.equal(block.text,'İki!');
+  assert.deepEqual(block.emphasis,[
+    {startUtf16:0,endUtf16:1,hyperlink:url},
+    {startUtf16:1,endUtf16:3,hyperlink:url,italic:true},
+  ]);
+});
+
+test('only author-locked metadata is materialized from its exact cache', async () => {
+  const body='<w:p><w:fldSimple w:instr="DATE" w:fldLock="true"><w:r><w:t>Ocak</w:t></w:r></w:fldSimple></w:p>';
+  assert.equal((await projectSource(body))[0].text,'Ocak');
+  for (const invalid of [body.replace('true','false'),body.replace('DATE','PAGE'),body.replace('DATE','INCLUDETEXT'),body.replace('Ocak','')]) {
+    await assert.rejects(projectSource(invalid),/REQUIRES_REVIEW/);
+  }
 });

@@ -24,6 +24,31 @@ const sha256 = (bytes: Buffer): string => crypto.createHash('sha256').update(byt
 const safeArticleKey = (articleId: string): string => sha256(Buffer.from(articleId, 'utf8')).slice(0, 20);
 const ZIP_DATE = new Date('2000-01-01T00:00:00.000Z');
 
+export type ManifestSourceProofKind = 'approximate-structural-idml' | 'source-proof-pdf' | 'none';
+
+/**
+ * Pure boundary adapter that translates `UploadedFileRecordSchema.proofKind`
+ * (`approximate-idml-preview`) into the canonical manifest proof label
+ * (`approximate-structural-idml`) without migrating persisted Zod contracts.
+ *
+ * Known technical debt (intentionally deferred to avoid cross-package schema churn):
+ * Three proof-classification enums currently diverge across packages:
+ * - `UploadedFileRecordSchema.proofKind` (`packages/contracts/src/index.ts`):
+ *   `'source-proof-pdf' | 'approximate-idml-preview' | 'none'`
+ * - `OfflineProofKindSchema` (`packages/renderer-contracts/src/offline-proof-bundle.ts`):
+ *   `'approximate-structural-idml' | 'source-proof-pdf' | 'native-app-verified'`
+ * - `ProofClassificationSchema` (`packages/renderer-contracts/src/proof-attestation.ts`):
+ *   `'source-proof' | 'structural-approximation' | 'native-produced-unreviewed' | 'native-app-verified'`
+ */
+export function normalizeManifestProofKind(
+  proofKind: UploadedFileRecord['proofKind'],
+): ManifestSourceProofKind {
+  if (proofKind === 'approximate-idml-preview') {
+    return 'approximate-structural-idml';
+  }
+  return proofKind;
+}
+
 export interface IssueProductionOutputInput {
   projectId: string;
   plan: VersionedIssuePlan;
@@ -224,7 +249,7 @@ export async function buildIssueProductionOutput(input: IssueProductionOutputInp
     sourceLayout: {
       path: 'sources/layout.idml', fileId: layoutFile.fileId, fileName: layoutFile.originalName,
       sha256: layoutFile.sha256, sizeBytes: layoutFile.sizeBytes,
-      proofKind: layoutFile.proofKind === 'none' ? 'approximate-structural-idml' : layoutFile.proofKind,
+      proofKind: layoutFile.proofKind === 'none' ? 'approximate-structural-idml' : normalizeManifestProofKind(layoutFile.proofKind),
     },
     articleLedgers,
     placements,
@@ -329,6 +354,7 @@ export function buildProductionOfflineProofBundle(
     artifacts: artifactSpecs,
     preflight,
     humanReview: options.humanReview ?? null,
+    nativeAttestation: null,
   });
 
   const artifacts = new Map<string, Buffer>();

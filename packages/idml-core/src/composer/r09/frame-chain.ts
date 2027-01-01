@@ -355,7 +355,6 @@ export function collectTargetSpreadPaths(
       existingTargetSpreadPaths.push(mut.existingPath);
     }
   }
-  addedSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
   existingTargetSpreadPaths.sort((a, b) => a.localeCompare(b, 'en'));
   return { addedSpreadPaths, existingTargetSpreadPaths };
 }

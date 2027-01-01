@@ -141,7 +141,10 @@ function collectText(nodes: XmlNode[]): string {
 }
 
 async function scanDocxComments(sourceDocxBytes: Buffer): Promise<CommentSummary[]> {
-  const archive = await loadAndValidateZipArchive(sourceDocxBytes, DOCX_ZIP_LIMITS);
+  const archive = await loadAndValidateZipArchive(sourceDocxBytes, DOCX_ZIP_LIMITS, {
+    entryFilter: (entry) => entry.path === 'word/comments.xml',
+    copyStoreEntries: false,
+  });
   const commentsEntry = archive.entries.get('word/comments.xml');
   if (!commentsEntry) return [];
   const xml = commentsEntry.buffer.toString('utf8');

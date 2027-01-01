@@ -300,7 +300,7 @@ async function compileSingleRequestedArticle(params: {
   const compiled = await validateAndResolveCompiledArticle({
     reviewedTransfer: editorTransfers?.get(requested.articleId),
     article: resolved!.article,
-    sourceDocxBytes: Buffer.from(resolved!.sourceDocxBytes),
+    sourceDocxBytes: resolved!.sourceDocxBytes,
     requested,
     capabilities,
   });

@@ -1,6 +1,13 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { UploadedFileProofKindSchema } from '../../../packages/contracts/src/index.ts';
+import {
+  ISSUE_NUMBER_MAX_LENGTH,
+  ISSUE_TITLE_MAX_LENGTH,
+  normalizeBoundedDisplayText,
+  PROJECT_NAME_MAX_LENGTH,
+  PUBLICATION_TITLE_MAX_LENGTH,
+  UploadedFileProofKindSchema,
+} from '../../../packages/contracts/src/index.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { READ_MAX_BYTES } from './read-contract.ts';
 import { stripControlAndBidiChars } from './untrusted-label.ts';
@@ -14,16 +21,18 @@ export const MCP_OUTPUT_LIMITS = Object.freeze({
   maxOverviewBytes: READ_MAX_BYTES * 3,
 });
 const BoundedId = z.string().min(1).max(128);
-const ShortText = z.string().min(1).max(256);
-const LongText = z.string().min(1).max(512);
+const ProjectNameText = z.string().min(1).max(PROJECT_NAME_MAX_LENGTH);
+const PublicationTitleText = z.string().min(1).max(PUBLICATION_TITLE_MAX_LENGTH);
+const IssueTitleText = z.string().min(1).max(ISSUE_TITLE_MAX_LENGTH);
+const IssueNumberText = z.string().min(1).max(ISSUE_NUMBER_MAX_LENGTH);
 const Timestamp = z.string().min(1).max(64);
 const ProjectListOutput = z.array(z.object({
-  projectId: BoundedId, name: ShortText, publicationTitle: LongText, createdAt: Timestamp, isSampleData: z.boolean(),
+  projectId: BoundedId, name: ProjectNameText, publicationTitle: PublicationTitleText, createdAt: Timestamp, isSampleData: z.boolean(),
 }).strict());
 const OverviewOutput = z.object({
-  project: z.object({ projectId: BoundedId, name: ShortText, publicationTitle: LongText, createdAt: Timestamp, isSampleData: z.boolean() }).strict(),
+  project: z.object({ projectId: BoundedId, name: ProjectNameText, publicationTitle: PublicationTitleText, createdAt: Timestamp, isSampleData: z.boolean() }).strict(),
   files: z.array(z.object({ fileId: BoundedId, projectId: BoundedId, kind: z.enum(['idml', 'docx', 'pdf', 'image', 'unsupported']), sizeBytes: z.number().int().nonnegative(), sha256: z.string().regex(/^[a-f0-9]{64}$/i), status: z.enum(['importing', 'parsed', 'partially-parsed', 'unsupported', 'rejected']), proofKind: UploadedFileProofKindSchema, isSampleData: z.boolean() }).strict()),
-  issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: LongText, issueNumber: z.string().min(1).max(32), version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
+  issuePlans: z.array(z.object({ planId: BoundedId, projectId: BoundedId, issueTitle: IssueTitleText, issueNumber: IssueNumberText, version: z.number().int().nonnegative(), status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'native-verified', 'failed']), targetPageBudget: z.number().int().nonnegative(), nativeLayoutVerified: z.boolean(), isSampleData: z.boolean() }).strict()),
   counts: z.object({ idmlReports: z.number(), articles: z.number(), compositions: z.number() }).strict(),
 }).strict();
 
@@ -55,8 +64,8 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
     if (records.length > MCP_OUTPUT_LIMITS.projects) return { isError: true, content: [{ type: 'text', text: `Project result exceeds limit (${MCP_OUTPUT_LIMITS.projects})` }] };
     const projects = records.map(({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
       projectId,
-      name: stripControlAndBidiChars(name),
-      publicationTitle: stripControlAndBidiChars(publicationTitle),
+      name: normalizeBoundedDisplayText(stripControlAndBidiChars(name), PROJECT_NAME_MAX_LENGTH),
+      publicationTitle: normalizeBoundedDisplayText(stripControlAndBidiChars(publicationTitle), PUBLICATION_TITLE_MAX_LENGTH),
       createdAt,
       isSampleData,
     }));
@@ -79,8 +88,8 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
     const result = {
       project: (({ projectId, name, publicationTitle, createdAt, isSampleData }) => ({
         projectId,
-        name: stripControlAndBidiChars(name),
-        publicationTitle: stripControlAndBidiChars(publicationTitle),
+        name: normalizeBoundedDisplayText(stripControlAndBidiChars(name), PROJECT_NAME_MAX_LENGTH),
+        publicationTitle: normalizeBoundedDisplayText(stripControlAndBidiChars(publicationTitle), PUBLICATION_TITLE_MAX_LENGTH),
         createdAt,
         isSampleData,
       }))(overview.project),
@@ -90,8 +99,8 @@ export function createFolioWeaveMcpServer(repository: ProjectRepository, read: (
       issuePlans: overview.issuePlans.map(({ planId, projectId: owner, issueTitle, issueNumber, version, status, targetPageBudget, nativeLayoutVerified, isSampleData }) => ({
         planId,
         projectId: owner,
-        issueTitle: stripControlAndBidiChars(issueTitle),
-        issueNumber: stripControlAndBidiChars(issueNumber),
+        issueTitle: normalizeBoundedDisplayText(stripControlAndBidiChars(issueTitle), ISSUE_TITLE_MAX_LENGTH),
+        issueNumber: normalizeBoundedDisplayText(stripControlAndBidiChars(issueNumber), ISSUE_NUMBER_MAX_LENGTH),
         version,
         status,
         targetPageBudget,

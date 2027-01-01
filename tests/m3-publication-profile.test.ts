@@ -236,7 +236,11 @@ test('M3 (#333): extractStoryThreading scales capacity by body typography rather
     primaryBodyPointSizePt: 12,
     primaryBodyLeadingPt: 18,
   });
-  assert.ok(denseThread!.estimatedWordCapacity > airyThread!.estimatedWordCapacity);
+  assert.ok(
+    denseThread!.estimatedWordCapacity !== null &&
+      airyThread!.estimatedWordCapacity !== null &&
+      denseThread!.estimatedWordCapacity > airyThread!.estimatedWordCapacity,
+  );
 });
 
 test('M3 (P29/R7): zero Karabatak hardcoding in general planner & independent multi-publication portable profile lifecycle', () => {

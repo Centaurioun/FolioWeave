@@ -332,7 +332,15 @@ async function claimAndRecordPendingInvocation(params: {
   });
   // Coordinated executions are uniquely claimed by the transactional authority.
   // Legacy filesystem claims would strand an operation if retirement wins before intent.
-  if (!commitDispatchIntent) await claimDurableNativeInvocation(request.jobId, approval.operationId, invocationDigest);
+  if (!commitDispatchIntent) {
+    await claimDurableNativeInvocation(
+      request.jobId,
+      approval.operationId,
+      invocationDigest,
+      false,
+      request.options?.durableLockOptions?.lockFilePath,
+    );
+  }
   await recoveryStore.recordTransition(request.jobId, 'PENDING', {
     runId,
     runDir,

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import {
   acquireDurableHostLock,
   HostLockConflictError,
@@ -20,6 +21,7 @@ import {
   DEFAULT_OSASCRIPT_PATH,
   MAX_APPLEEVENT_TIMEOUT_MS,
   MAX_IPC_RESULT_BYTES,
+  MAX_PARAMS_BYTES,
   RunnerSandboxError,
   verifyAndHashRegularFile,
   type RunnerLifecycleEvent,
@@ -794,6 +796,163 @@ test('runner refuses pre-existing results before dispatch and rejects host IPC e
     assert.equal(spawned, 0);
     await assert.rejects(runner({ runDir: fx.runDir, stepName: 'error', params: { operation: 'preflight-host' } }), /Host runtime reported an IPC error/);
     assert.equal(spawned, 1);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('escapes U+2028 and U+2029 in params JSON and bootstrap JSX while preserving Turkish prose fidelity', async () => {
+  const fx = await createSandboxFixtures('fw-sb-es3-escape-');
+  const unicodeRunDir = path.join(fx.base, 'run-\u2028line-\u2029para');
+  const unicodeScriptDir = path.join(fx.base, 'scripts-\u2028dir');
+  const unicodeScriptPath = path.join(unicodeScriptDir, 'host-\u2029runtime.jsx');
+  await mkdir(unicodeRunDir, { mode: 0o700 });
+  await mkdir(unicodeScriptDir, { mode: 0o700 });
+  await writeFile(unicodeScriptPath, '// synthetic host runtime jsx\n', { mode: 0o600 });
+
+  const proseWithSeparators = 'İstanbul\u2028Çağı\u2029Öğrenci şık ılık ğüşıöçĞÜŞİÖÇ';
+  const payload = {
+    operation: 'place-docx-target-story',
+    blocks: [
+      { id: 'block-1', text: proseWithSeparators },
+      { id: 'block-2', ['key\u2028name']: 'satır1\u2028satır2\u2029paragraf2' },
+    ],
+  };
+
+  const stubSpawn = (() => {
+    const child = createFakeChild(51231);
+    setImmediate(async () => {
+      child.emit('spawn');
+      await writeFile(path.join(unicodeRunDir, '01-unicode-result.json'), JSON.stringify({ ok: true }), { mode: 0o600 });
+      child.stdout.end('ok\n');
+      child.stderr.end();
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  try {
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: unicodeScriptPath,
+      allowedScriptRoot: unicodeScriptDir,
+      spawn: stubSpawn,
+    });
+
+    const out = await runner({
+      runDir: unicodeRunDir,
+      stepName: '01-unicode',
+      params: payload,
+      timeoutMs: 2500,
+    });
+
+    const paramsText = await readFile(out.paramsPath, 'utf8');
+    const bootstrapText = await readFile(out.bootstrapPath, 'utf8');
+
+    // ES3 forbids raw U+2028 / U+2029 inside string literals.
+    assert.equal(paramsText.includes('\u2028'), false);
+    assert.equal(paramsText.includes('\u2029'), false);
+    assert.equal(paramsText.includes('\\u2028'), true);
+    assert.equal(paramsText.includes('\\u2029'), true);
+    assert.equal(paramsText.includes('İstanbul'), true);
+    assert.equal(paramsText.includes('ğüşıöçĞÜŞİÖÇ'), true);
+
+    assert.equal(bootstrapText.includes('\u2028'), false);
+    assert.equal(bootstrapText.includes('\u2029'), false);
+    assert.equal(bootstrapText.includes('\\u2028'), true);
+    assert.equal(bootstrapText.includes('\\u2029'), true);
+
+    // Verify ES3 eval decoding with JSON undefined restores exact payload.
+    const decodedParams = runInNewContext(`eval("(" + ${JSON.stringify(paramsText)} + ")")`, { JSON: undefined });
+    assert.deepEqual(structuredClone(decodedParams), payload);
+
+    // Verify bootstrap.jsx executes cleanly under ES3-style eval and restores exact paths.
+    const evaluatedFiles: string[] = [];
+    const bootstrapSandbox: Record<string, unknown> = {
+      JSON: undefined,
+      File: function MockFile(this: { fsName: string }, p: string) {
+        this.fsName = p;
+      },
+      $: {
+        evalFile(f: { fsName: string }) {
+          evaluatedFiles.push(f.fsName);
+        },
+      },
+    };
+    runInNewContext(bootstrapText, bootstrapSandbox);
+    assert.equal(bootstrapSandbox.__FW_PARAMS_PATH, out.paramsPath);
+    assert.equal(bootstrapSandbox.__FW_RESULT_PATH, out.resultPath);
+    assert.equal(bootstrapSandbox.__FW_HEARTBEAT_PATH, out.heartbeatPath);
+    assert.deepEqual(evaluatedFiles, [unicodeScriptPath]);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+test('enforces MAX_PARAMS_BYTES after escaping U+2028 and U+2029', async () => {
+  const fx = await createSandboxFixtures('fw-sb-es3-limit-');
+  let spawned = 0;
+  const stubSpawn = (() => {
+    spawned += 1;
+    const child = createFakeChild(51232);
+    setImmediate(async () => {
+      child.emit('spawn');
+      await writeFile(path.join(fx.runDir, '02-exact-limit-result.json'), JSON.stringify({ ok: true }), { mode: 0o600 });
+      child.stdout.end('ok\n');
+      child.stderr.end();
+      child.exitCode = 0;
+      child.emit('close', 0, null);
+    });
+    return child;
+  }) as unknown as typeof import('node:child_process').spawn;
+
+  try {
+    const runner = createOsascriptAppleEventRunner({
+      executablePath: fx.stubBin,
+      allowedBinaries: [fx.stubBin],
+      hostRuntimeJsxPath: fx.scriptPath,
+      allowedScriptRoot: fx.scriptDir,
+      spawn: stubSpawn,
+    });
+
+    // Compute exact wrapper overhead for `{ "text": "..." }\n`.
+    const emptySerializedBytes = Buffer.byteLength(`${JSON.stringify({ text: '' }, null, 2)}\n`, 'utf8');
+    // Each raw U+2028 is 3 UTF-8 bytes; escaped `\u2028` is 6 UTF-8 bytes (+3 bytes each).
+    // With 2 separators (6 raw bytes -> 12 escaped bytes), pick ASCII padding so:
+    //   raw bytes = MAX_PARAMS_BYTES - 2 (would fit unescaped)
+    //   escaped bytes = MAX_PARAMS_BYTES + 4 (must be rejected)
+    const overflowPadding = MAX_PARAMS_BYTES - emptySerializedBytes - 8;
+    const overflowText = `${'a'.repeat(overflowPadding)}\u2028\u2029`;
+    const rawOverflowBytes = Buffer.byteLength(`${JSON.stringify({ text: overflowText }, null, 2)}\n`, 'utf8');
+    assert.equal(rawOverflowBytes, MAX_PARAMS_BYTES - 2);
+
+    await assert.rejects(
+      () => runner({ runDir: fx.runDir, stepName: '01-over-limit', params: { text: overflowText }, timeoutMs: 2500 }),
+      (err: unknown) => {
+        assert(err instanceof RunnerSandboxError);
+        assert.equal(err.code, 'RUNNER_INVALID_INPUT');
+        assert.match(err.message, new RegExp(`exceed ${MAX_PARAMS_BYTES} bytes`));
+        return true;
+      },
+    );
+    assert.equal(spawned, 0);
+
+    // Now construct a payload whose escaped UTF-8 byte length is exactly MAX_PARAMS_BYTES.
+    const exactPadding = MAX_PARAMS_BYTES - emptySerializedBytes - 12;
+    const exactText = `${'a'.repeat(exactPadding)}\u2028\u2029`;
+    const out = await runner({
+      runDir: fx.runDir,
+      stepName: '02-exact-limit',
+      params: { text: exactText },
+      timeoutMs: 2500,
+    });
+    assert.equal(spawned, 1);
+    const writtenParams = await readFile(out.paramsPath, 'utf8');
+    assert.equal(Buffer.byteLength(writtenParams, 'utf8'), MAX_PARAMS_BYTES);
+    assert.equal(writtenParams.includes('\u2028'), false);
+    assert.equal(writtenParams.includes('\u2029'), false);
   } finally {
     await fx.cleanup();
   }

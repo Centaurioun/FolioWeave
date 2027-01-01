@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  PROJECT_NAME_MAX_LENGTH,
+  PUBLICATION_TITLE_MAX_LENGTH,
+} from '../../../packages/contracts/src/index.ts';
 
 export const READ_SCHEMA_VERSION = '1.0.0' as const;
 export const READ_MAX_BYTES = 32_768;
@@ -6,7 +10,8 @@ export const READ_MAX_PROJECTS = 100;
 // Bound identity validation and membership checks independently of result size.
 export const READ_MAX_GRANTS = 1024;
 export const ReadId = z.string().min(1).max(128).regex(/^[a-zA-Z0-9_-]+$/);
-const Label = z.string().min(1).max(256);
+const ProjectNameLabel = z.string().min(1).max(PROJECT_NAME_MAX_LENGTH);
+const PublicationTitleLabel = z.string().min(1).max(PUBLICATION_TITLE_MAX_LENGTH);
 const Version = z.string().min(1).max(128);
 export const ReadKind = z.enum(['system_status', 'list_projects', 'get_project_overview', 'get_job_status']);
 export type ReadKind = z.infer<typeof ReadKind>;
@@ -37,7 +42,7 @@ export const ReadIdentitySchema = z.object({
 export type ReadIdentity = z.infer<typeof ReadIdentitySchema>;
 
 export const ProjectProjectionSchema = z.object({
-  projectId: ReadId, name: Label, publicationTitle: Label, createdAt: z.string().min(1).max(64),
+  projectId: ReadId, name: ProjectNameLabel, publicationTitle: PublicationTitleLabel, createdAt: z.string().min(1).max(64),
   isSampleData: z.boolean(), fileCount: z.number().int().nonnegative(),
   issuePlanCount: z.number().int().nonnegative(),
 }).strict();

@@ -13,6 +13,7 @@ import {
   type OverflowExpansionPolicy,
   type ReservedRegion,
 } from '../packages/story-flow/src/index.ts';
+import { validateExistingLinks } from '../packages/story-flow/src/r11/constraints.ts';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import { SCHEMA_VERSION, validateStoryTarget, type EditOperation, type SemanticDocumentContext } from '../packages/contracts/src/index.ts';
@@ -153,6 +154,21 @@ test('replacing Intl.Segmenter refreshes the cached grapheme segmenter instance'
   } finally {
     intlRecord.Segmenter = OriginalSegmenter;
   }
+});
+
+test('validateExistingLinks preserves a chain longer than the JS function argument limit', () => {
+  const frames = Array.from({ length: 130_000 }, (_, i): LayoutFrameGeometry => ({
+    frameId: 'frame-' + i, pageIndex: i, pageId: 'page-' + i, spreadId: 'spread-' + i,
+    widthPt: 220, heightPt: 110, columnCount: 1, columnGutterPt: 12,
+  }));
+  const links = frames.map(({ frameId }, i) => ({
+    frameId,
+    previousFrameId: frames[i - 1]?.frameId ?? null,
+    nextFrameId: frames[i + 1]?.frameId ?? null,
+  }));
+  const result = validateExistingLinks(frames.reverse(), links);
+  assert.equal(result.valid, true);
+  assert.deepEqual(result.orderedFrameIds, links.map((link) => link.frameId));
 });
 
 test('solveOverflowLayout preserves source IDs and segment indexes for repeated identical paragraphs', () => {
@@ -350,12 +366,12 @@ test('Golden regression: wrapTextPreservingExactCharacters and solveOverflowLayo
         boundsPt: { top: 56, left: 48, bottom: 166, right: 208 },
       },
       {
-        frameId: 'cont-frame-1',
+        frameId: 'cont-story_5f_golden_5f_tr-frame-1',
         pageIndex: 0,
         boundsPt: { top: 302, left: 372, bottom: 412, right: 532 },
       },
       {
-        frameId: 'cont-frame-2',
+        frameId: 'cont-story_5f_golden_5f_tr-frame-2',
         pageIndex: 2,
         boundsPt: { top: 36, left: 36, bottom: 146, right: 196 },
       },
