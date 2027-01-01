@@ -15,35 +15,27 @@ import {
 } from '../packages/contracts/src/index.ts';
 import { inspectIdmlBuffer } from '../packages/idml-core/src/index.ts';
 import {
-  allocateMultiFrameSlots,
-  composeIdmlStories,
-  composeIdmlStory,
-  composeMultiFrameIdmlPackage,
-  type ComposeIdmlParagraph,
+  allocateMultiFrameSlots, composeIdmlStories, composeIdmlStory,
+  composeMultiFrameIdmlPackage, type ComposeIdmlParagraph,
 } from '../packages/idml-core/src/composer/index.ts';
-import {
-  compileDocxFidelity,
-  parseDocxBuffer,
-} from '../packages/docx-core/src/index.ts';
+import { compileDocxFidelity, parseDocxBuffer } from '../packages/docx-core/src/index.ts';
 import { extractPublicationLayoutFeatures } from '../packages/design-dna/src/index.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import {
-  DEFAULT_TURKISH_TYPOGRAPHY_LOCK,
-  analyzeStoryFlows,
-  solveOverflowLayout,
-  type EditorialFlowBlock,
-  type LayoutFrameGeometry,
-  type OccupiedFrame,
-  type OverflowExpansionPolicy,
-  type ReservedRegion,
+  DEFAULT_TURKISH_TYPOGRAPHY_LOCK, analyzeStoryFlows, solveOverflowLayout,
+  type EditorialFlowBlock, type LayoutFrameGeometry, type OccupiedFrame,
+  type OverflowExpansionPolicy, type ReservedRegion,
 } from '../packages/story-flow/src/index.ts';
-import {
-  validateIssueCompositionOutput,
-  type ExpectedStoryReplacement,
-} from '../src/server/issue-composition-qc.ts';
+import { validateIssueCompositionOutput, type ExpectedStoryReplacement } from '../src/server/issue-composition-qc.ts';
 import { buildIssueProductionOutput } from '../src/server/production-output.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { acquireProjectWriterLease, bindProjectRepository } from '../src/server/writer-authority.ts';
+import {
+  benchmarkPdfTextCoverage,
+  type PdfTextCoverageBenchmarkResult,
+  type PdfTextCoverageScenarioSummary,
+} from './benchmark-pdf-text-coverage.ts';
+export { benchmarkPdfTextCoverage, type PdfTextCoverageBenchmarkResult, type PdfTextCoverageScenarioSummary };
 
 export interface SummaryStats {
   sampleCount: number;
@@ -2272,14 +2264,19 @@ async function main() {
   }
 
   const storyFlowOnly = args.has('--story-flow-only');
+  const pdfCoverageOnly = args.has('--pdf-coverage-only');
   const cli = parseCliArgs(rawArgs);
-  const runLegacy = !storyFlowOnly && (cli.mode === 'all' || cli.mode === 'legacy');
-  const runMultiArticle = !storyFlowOnly && (cli.mode === 'all' || cli.mode === 'multi-article');
-  const runStoryFlowPagination = storyFlowOnly || cli.mode === 'all';
+  const runLegacy = !storyFlowOnly && !pdfCoverageOnly && (cli.mode === 'all' || cli.mode === 'legacy');
+  const runMultiArticle = !storyFlowOnly && !pdfCoverageOnly && (cli.mode === 'all' || cli.mode === 'multi-article');
+  const runStoryFlowPagination = storyFlowOnly || (!pdfCoverageOnly && cli.mode === 'all');
+  const runPdfCoverage = pdfCoverageOnly || runLegacy;
 
   const results: IssueBenchmarkResult[] = [];
   const multiArticleResults: MultiArticleBenchmarkResult[] = [];
   let workspaceSnapshot: WorkspaceSnapshotBenchmarkResult | undefined;
+  const pdfTextCoverage: PdfTextCoverageBenchmarkResult | undefined = runPdfCoverage
+    ? benchmarkPdfTextCoverage(cli.warmRuns)
+    : undefined;
 
   if (runLegacy) {
     for (const pageCount of [48, 96]) {
@@ -2323,7 +2320,7 @@ async function main() {
     schemaVersion: 3,
     benchmarkId: 'FW-6.5.1-synthetic-multi-article-with-story-flow-pagination',
     baselineSha: BASELINE_SHA,
-    mode: storyFlowOnly ? 'story-flow' : cli.mode,
+    mode: pdfCoverageOnly ? 'pdf-coverage' : storyFlowOnly ? 'story-flow' : cli.mode,
     measuredAt: new Date().toISOString(),
     environment: {
       nodeVersion: process.version,
@@ -2342,6 +2339,7 @@ async function main() {
     multiArticleResults,
     option1PromotionDecision,
     ...(workspaceSnapshot ? { workspaceSnapshot } : {}),
+    ...(pdfTextCoverage ? { pdfTextCoverage } : {}),
     storyFlowBenchmarks,
     ...(storyFlowRun
       ? {
