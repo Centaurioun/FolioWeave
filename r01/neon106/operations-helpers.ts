@@ -1,4 +1,3 @@
-import path from 'node:path';
 import type express from 'express';
 import {
   NATIVE_AUTHORITY_CONTRACT_ID,
@@ -17,6 +16,7 @@ import {
 } from '../../src/server/approval-claim-journal.ts';
 import { IdempotencyConflictError } from '../../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
+import { resolveRuntimePath, type RuntimePathResolutionOptions } from '../../src/server/runtime-paths.ts';
 import type { ResolvedNativePublishingScope } from '../approval-scope.ts';
 import { getOperationContext, type ServerRouteContext } from '../server-context.ts';
 
@@ -128,6 +128,13 @@ function isConsumedApprovalValid(
   return claim.projectId === comp.projectId && isNativeScopeBindingMatching(scope, nativeScope);
 }
 
+export function resolveNativePublishOutputScope(
+  nativeRunId: string,
+  options?: Pick<RuntimePathResolutionOptions, 'env' | 'cwd'>,
+): string {
+  return resolveRuntimePath(['.local', 'artifacts', 'publishing', nativeRunId], options);
+}
+
 export async function buildConsumedNativePublishPayload(ctx: {
   approvalStore: ServerRouteContext['approvalStore'];
   approvalHmacKey: string;
@@ -157,7 +164,7 @@ export async function buildConsumedNativePublishPayload(ctx: {
     throw new Error('NATIVE_PUBLISH_CONSUMED_APPROVAL_SCOPE_MISMATCH');
   }
   const comp = nativeScope.nativeComposition;
-  const outputScope = path.resolve(process.cwd(), '.local', 'artifacts', 'publishing', nativeScope.nativeRunId);
+  const outputScope = resolveNativePublishOutputScope(nativeScope.nativeRunId);
   const nativeAuthorityContract = {
     contractId: NATIVE_AUTHORITY_CONTRACT_ID,
     contractVersion: NATIVE_AUTHORITY_CONTRACT_VERSION,

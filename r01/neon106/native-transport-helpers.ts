@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import express from 'express';
 import { UxpRuntimeVersionSchema } from '../../packages/native-bridge/src/host-discovery-protocol.ts';
 import { isProjectWriterAuthorityError, withProjectWriterOperation } from '../../src/server/writer-authority.ts';
+import { resolveRuntimePath, type RuntimePathResolutionOptions } from '../../src/server/runtime-paths.ts';
 import { DISCOVERY_DISABLED, type ServerRouteContext } from '../server-context.ts';
 
 export const REVIEWED_CANDIDATE_HASHES = {
@@ -26,8 +27,10 @@ export function extractBearerToken(authorization: string | undefined): string | 
   return authorization ? /^Bearer ([A-Za-z0-9_-]{43})$/.exec(authorization)?.[1] : undefined;
 }
 
-export async function verifyDiscoveryCandidateInventory(): Promise<boolean> {
-  const candidateRoot = path.resolve(process.cwd(), 'tools/native-inspector/discovery-candidate');
+export async function verifyDiscoveryCandidateInventory(
+  options?: Pick<RuntimePathResolutionOptions, 'env' | 'cwd'>,
+): Promise<boolean> {
+  const candidateRoot = resolveRuntimePath(['tools', 'native-inspector', 'discovery-candidate'], options);
   try {
     const [manifest, index, mainJs] = await Promise.all(
       ['manifest.json', 'index.html', 'main.js'].map((file) => readFile(path.join(candidateRoot, file))),
