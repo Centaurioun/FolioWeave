@@ -1947,6 +1947,8 @@ test('composer keeps long source text reachable by keyboard and pointer across 1
   );
   await page.getByRole('button', { name: /Doğrula ve Kaydet/ }).click();
   expect((await savePlanResponse).status()).toBe(200);
+  // The planner refreshes the workspace after PATCH before it clears the unsaved draft guard.
+  await expect(page.getByRole('status').filter({ hasText: /Sayı planı doğrulandı ve v\d+ olarak kaydedildi/ })).toBeVisible();
 
   await openSection(page, /Mizanpaj Çalışma Alanı/);
   const composer = page.getByRole('region', { name: 'Düzenlenebilir sayı oluşturucu' });
