@@ -256,6 +256,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     ]
   );
 
+  const session = sessionController.getCurrentSession();
   return {
     activeNav,
     hasUnsavedIssuePlanChanges,
@@ -264,7 +265,7 @@ export function useFolioWeaveWorkbench(apiClient: typeof api = api) {
     projects,
     selectedProjectId,
     snapshot: activeSnapshot,
-    refreshAfterProposal: () => refreshWorkspace(selectedProjectId),
+    refreshAfterProposal: () => refreshWorkspace(selectedProjectId, session),
     selectedFileId,
     setSelectedFileId,
     selectArchiveFile,

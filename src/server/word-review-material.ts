@@ -1,3 +1,4 @@
+import type { ManuscriptReconciliationReport } from '../../packages/docx-core/src/index.ts';
 import { buildDocxContentLedger } from '../../packages/docx-core/src/content-ledger.ts';
 import { editableWord } from './production/editable-word.ts';
 import { editorialFindingLabel } from '../../packages/contracts/src/editorial-findings.ts';
@@ -214,21 +215,34 @@ function buildReviewSummary(params: {
   };
 }
 
-export async function wordReviewMaterial(
+async function compileValidatedWordSource(ref: WordSourceRef) {
+  const { article, bytes } = loadValidatedWordSource(ref);
+  const artifact = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
+  if (artifact.compilation.ir.fingerprints.sourceBytesSha256 !== ref.sourceSha256) throw new Error('SOURCE_CHANGED');
+  return { bytes, artifact };
+}
+
+export async function wordNativeTransferReview(repo: ProjectRepository, projectId: string, fileId: string, sourceSha256: string) {
+  const { bytes, artifact } = await compileValidatedWordSource({ repo, projectId, fileId, sourceSha256 });
+  const { reviewNativeTransfer } = await import('./production/native-word-transfer-review.ts');
+  return reviewNativeTransfer(bytes, artifact);
+}
+
+async function buildWordReviewMaterialCore(
   repo: ProjectRepository,
   projectId: string,
   fileId: string,
   sourceSha256: string,
 ) {
   const ref: WordSourceRef = { repo, projectId, fileId, sourceSha256 };
-  const { article, bytes } = loadValidatedWordSource(ref);
+  const { bytes, artifact } = await compileValidatedWordSource(ref);
   const {
     compilation: { ir },
     lossReport,
     lossReportDigest,
     coverage,
-  } = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
-  if (ir.fingerprints.sourceBytesSha256 !== sourceSha256) throw new Error('SOURCE_CHANGED');
+    reconciliation,
+  } = artifact;
 
   const projectImages = indexProjectImages(ref);
   const notes = mapReviewNotes(ir);
@@ -245,16 +259,36 @@ export async function wordReviewMaterial(
   });
   const noteSources = ir.notes.definitions.length ? (await buildDocxContentLedger(bytes)).notes : [];
   return {
-    noteSources,
-    summary,
-    notes,
-    media,
-    objects,
-    reviewFragments: coverage.reviewFragments,
-    paragraphs: coverage.paragraphs,
-    ir,
-    lossReport,
-    lossReportDigest,
+    material: {
+      noteSources,
+      summary,
+      notes,
+      media,
+      objects,
+      reviewFragments: coverage.reviewFragments,
+      textBoxes: coverage.textBoxes.rows,
+      omittedTextBoxes: coverage.textBoxes.omitted,
+      paragraphs: coverage.paragraphs,
+      ir,
+      lossReport,
+      lossReportDigest,
+    },
+    reconciliation,
+  };
+}
+
+export async function wordReviewMaterial(
+  repo: ProjectRepository,
+  projectId: string,
+  fileId: string,
+  sourceSha256: string,
+): Promise<Awaited<ReturnType<typeof buildWordReviewMaterialCore>>['material'] & {
+  reconciliation?: ManuscriptReconciliationReport;
+}> {
+  const { material, reconciliation } = await buildWordReviewMaterialCore(repo, projectId, fileId, sourceSha256);
+  return {
+    ...material,
+    reconciliation,
   };
 }
 
@@ -328,6 +362,7 @@ function writeEditableRtfEntry(params: {
   writer: ReviewBundleWriter;
   material: WordReviewMaterial;
   rtf: string;
+  readback: ReturnType<typeof import('./production/w01-note-review/rtf-readback.ts').reconcileEditableRtf>;
   issues: ReturnType<typeof editableWord>['issues'];
   lines: string[];
 }): void {
@@ -340,6 +375,7 @@ function writeEditableRtfEntry(params: {
       validationStatus: 'editor-review-required',
       importPreferences: { useTypographersQuotes: false, removeFormatting: false },
       scope: 'text-table-cells-and-note-text',
+      readback: params.readback,
       issues,
       sourceFormattingComplete: false,
       mediaIncluded: false,
@@ -367,7 +403,7 @@ function appendEditableRtfAttachment(
       lines.push('', 'RTF aktarımı yapılamadı. Özgün Word belgesini kullanın.', transfer.reason ?? 'size-limit');
       return;
     }
-    writeEditableRtfEntry({ writer, material, rtf: transfer.rtf, issues: transfer.issues, lines });
+    writeEditableRtfEntry({ writer, material, rtf: transfer.rtf, readback:transfer.readback, issues: transfer.issues, lines });
   } catch {
     lines.push('', 'Düzenlenebilir ek üretilemedi. Özgün Word belgesini inceleyin.');
   }
@@ -391,6 +427,9 @@ function writeReviewJsonEntries(writer: ReviewBundleWriter, material: WordReview
   writer.add('notes.json', JSON.stringify(ir.notes));
   writer.add('media-references.json', JSON.stringify(ir.mediaLibrary));
   writer.add('loss-accounting.json', JSON.stringify(lossReport));
+  if (material.reconciliation) {
+    writer.add('reconciliation.json', JSON.stringify(material.reconciliation));
+  }
 }
 
 function buildReviewDocumentLines(material: WordReviewMaterial): string[] {

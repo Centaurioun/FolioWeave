@@ -202,6 +202,15 @@ export async function correctMeasuredOverset(options: {
     timeoutMs: 60000,
     params: { operation: 'fit-overset-tracking', expectedNativeDocumentId: nativeDocumentId, maximum: consent.maximum, targets },
   });
+  const restored=z.object({ok:z.literal(true), operation:z.literal('fit-limit-restored'),
+    documentId:z.string(), position:z.number().int().positive(), maximum:z.union([z.literal(5),z.literal(10)])})
+    .strict().safeParse(result.parsedResult);
+  if (restored.success) {
+    const data=restored.data;
+    if (data.documentId!==String(nativeDocumentId) || data.maximum!==consent.maximum ||
+        !targets.some(t=>t.position===data.position)) throw new Error('FIT_RECEIPT_INVALID');
+    throw new MeasuredOverflow(targets.map(t=>t.position),true);
+  }
   const reply = FitTrackingReplySchema.parse(result.parsedResult);
   assertValidFitReply(reply, nativeDocumentId, targets, consent.maximum);
   return reply.changes;
@@ -267,4 +276,25 @@ export async function adjustParagraphFlow(
   const result = ParagraphFlowReplySchema.parse(response.parsedResult);
   if (result.documentId !== String(nativeDocumentId)) throw new Error('FLOW_DOCUMENT_CHANGED');
   return { balanced: result.balanced, keeps: result.keeps, rolledBack: result.rolledBack };
+}
+
+// A failed fit is a measurement, never permission to publish or retry a native job.
+export class MeasuredOverflow extends Error {
+  readonly code='NATIVE_OVERSET_DETECTED';
+  constructor(readonly positions:readonly number[],readonly trackingRestored:boolean) {
+    super('NATIVE_OVERSET_DETECTED');
+  }
+}
+
+export function requireMeasuredFit(report:NativeComposedInspectionReport,source:ComposedIdmlPreDispatchResult) {
+  if (!report.recomposed || !source.issueStories?.length) return;
+  const overflowing=report.stories.filter(s=>s.overset===true);
+  if (!overflowing.length || overflowing.length>8) return;
+  const positions:number[]=[];
+  for (const story of overflowing) {
+    const matches=source.issueStories.filter(a=>matchesExpectedParagraphs(story,normalizeStoryTextParagraphs(a.blocks)));
+    if (matches.length!==1 || identify(report,matches[0]).id!==story.id) return;
+    positions.push(matches[0].position);
+  }
+  if (new Set(positions).size===positions.length) throw new MeasuredOverflow(positions,false);
 }
