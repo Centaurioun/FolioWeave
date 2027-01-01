@@ -23,6 +23,7 @@ import {
   RestorePostPublishSyncError,
   SOURCES,
   WORKSPACE,
+  type AuthorizationBoundary,
   type LocalBackupOptions,
   type LocalBackupResult,
 } from './backup-contracts.ts';
@@ -296,15 +297,35 @@ export async function restoreLocalBackup(
   }
 }
 
-async function writeAuthorizationResetMarker(staged: string) {
+function buildRestoreStateMarkerPayload(
+  authorizationBoundary: AuthorizationBoundary | undefined,
+  now: (() => Date) | undefined,
+): Record<string, unknown> {
+  const restoredAt = (now ?? (() => new Date()))().toISOString();
+  return {
+    schemaVersion: 1,
+    format: 'folioweave-restore-state-v1',
+    approvalStoreId: randomUUID(),
+    authorizationResetRequired: true,
+    restoredAt,
+    ...(authorizationBoundary?.priorApprovalKeySha256
+      ? { priorApprovalKeySha256: authorizationBoundary.priorApprovalKeySha256 }
+      : {}),
+    ...(authorizationBoundary?.priorAuthorityGeneration
+      ? { priorAuthorityGeneration: authorizationBoundary.priorAuthorityGeneration }
+      : {}),
+  };
+}
+
+async function writeAuthorizationResetMarker(
+  staged: string,
+  authorizationBoundary: AuthorizationBoundary | undefined,
+  now: (() => Date) | undefined,
+) {
+  const restoreStatePayload = buildRestoreStateMarkerPayload(authorizationBoundary, now);
   return writePrivateFileWithIdentity(
     join(staged, APPLICATION_RESTORE_STATE),
-    Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-    })),
+    Buffer.from(JSON.stringify(restoreStatePayload)),
   );
 }
 
@@ -312,6 +333,7 @@ async function prepareAndSealStagedApplication(params: {
   payload: string;
   staged: string;
   files: Awaited<ReturnType<typeof validateApplicationBackupInventory>>['manifest']['files'];
+  authorizationBoundary?: AuthorizationBoundary;
   productionRecovery: LocalBackupResult['productionRecovery'];
   totalBytes: number;
   maxFiles: number;
@@ -321,7 +343,7 @@ async function prepareAndSealStagedApplication(params: {
   anchors: SealedRestoreAnchor[];
   projectStoreVerification: LocalBackupResult['projectStoreVerification'];
 }> {
-  const { payload, staged, files, totalBytes, maxFiles, maxBytes, options } = params;
+  const { payload, staged, files, authorizationBoundary, totalBytes, maxFiles, maxBytes, options } = params;
   const deltaState = await stageApplicationBackupFiles(
     payload, staged, files, maxBytes, totalBytes, options.onFileHashed,
   );
@@ -348,7 +370,7 @@ async function prepareAndSealStagedApplication(params: {
     onFileHashed: options.onFileHashed,
   });
 
-  const restoreStateIdentity = await writeAuthorizationResetMarker(staged);
+  const restoreStateIdentity = await writeAuthorizationResetMarker(staged, authorizationBoundary, options.now);
   await syncTreeDirectories(staged);
 
   const expectedFiles = [...deltaState.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -407,6 +429,7 @@ export async function restoreApplicationBackup(
       payload,
       staged,
       files: manifest.files,
+      authorizationBoundary: manifest.authorizationBoundary,
       productionRecovery: manifest.productionRecovery,
       totalBytes,
       maxFiles,

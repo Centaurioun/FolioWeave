@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DEFAULT_INDESIGN_APP_NAME } from './appleevent-runner.ts';
 
@@ -564,10 +563,7 @@ function isValidHostLockPayload(value: unknown): value is HostLockPayload {
 }
 
 export function resolveMachineWideLockFilePath(): string {
-  if (process.env.FOLIOWEAVE_HOST_LOCK_PATH) {
-    return path.resolve(process.env.FOLIOWEAVE_HOST_LOCK_PATH);
-  }
-  return path.join(tmpdir(), 'folioweave-host-lock', 'native-indesign-host.lock');
+  return COORDINATED_HOST_LOCK_PATH;
 }
 
 export function resolveDefaultLockFilePath(workspaceRoot?: string): string {

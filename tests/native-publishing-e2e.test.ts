@@ -35,6 +35,8 @@ import { runSyntheticNativePublishingCli as syntheticCli } from '../tools/native
 import { createMockExtendScriptHost } from './helpers/extendscript-vm-harness.ts';
 
 
+let activeTestLockFilePath: string | undefined;
+
 // Validation-only cases receive a runner that fails closed if reached.
 const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
   syntheticPipeline({
@@ -42,6 +44,9 @@ const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPip
     options: {
       ...request.options,
       runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+      ...(activeTestLockFilePath
+        ? { durableLockOptions: { ...request.options?.durableLockOptions, lockFilePath: activeTestLockFilePath } }
+        : {}),
     },
   });
 
@@ -49,6 +54,7 @@ const runNativePublishingCli = (args: string[], options?: Parameters<typeof synt
   syntheticCli(args, {
     ...options,
     runner: options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    ...(activeTestLockFilePath ? { lockFilePath: activeTestLockFilePath } : {}),
   });
 
 const approvalKey = 'synthetic-test-only-approval-key';
@@ -211,7 +217,7 @@ test('R01: un-admitted HMAC-only approval and mismatched admission claims are re
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r01-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  activeTestLockFilePath = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -280,7 +286,7 @@ test('R02: tampered approval fields and signature mutations are all rejected', a
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r02-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const templatePath = path.join(tempDir, 'template.indd');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempDir, 'machine.lock');
+  activeTestLockFilePath = path.join(tempDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -402,7 +408,7 @@ test('Native Publishing Engine E2E: complete end-to-end publishing pipeline (wit
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -592,7 +598,7 @@ test('R06: failed reopen-indd-derivative records UNKNOWN_RECOVERY_BARRIER', asyn
   await mkdir(lockDir, { mode: 0o700 });
   const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -650,7 +656,7 @@ test('Native Publishing Engine: ambiguous fixture creation records a barrier and
   await mkdir(lockDir, { mode: 0o700 });
   const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
@@ -703,7 +709,7 @@ test('Native Publishing Engine: a shared job ID is claimed by only one worktree'
   await mkdir(lockDir, { mode: 0o700 });
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const worktreeRoots = [path.join(tempDir, 'worktree-a'), path.join(tempDir, 'worktree-b')];
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine.lock');
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     await Promise.all(worktreeRoots.map((root) => mkdir(root, { recursive: true })));
@@ -761,7 +767,7 @@ test('Native Publishing Engine: interrupted target cleanup records a barrier and
   await mkdir(lockDir, { mode: 0o700 });
   const lockPath = path.join(lockDir, 'machine.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
   try {
     const docxBuf = await buildSyntheticDocxBuffer('simple-article');
@@ -813,7 +819,7 @@ test('Native Publishing Engine E2E: refuses execution if host has open user docu
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -881,7 +887,7 @@ test('Native Publishing Engine E2E: refuses execution if host is in modal state'
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -947,7 +953,7 @@ test('Native Publishing Engine E2E: refuses dispatch when modal observation beco
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   const operations: string[] = [];
@@ -1025,7 +1031,7 @@ for (const failingGate of [1, 2]) test(`Native Publishing Engine E2E: retains th
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   const operations: string[] = [];
@@ -1128,7 +1134,7 @@ test('Native Publishing Engine E2E: rejects orphan story (uc29) fail-closed', as
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-e2e-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -1194,7 +1200,7 @@ test('Native Publishing Engine CLI: runNativePublishingCli requires admission cl
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-cli-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
 
   try {
@@ -1282,7 +1288,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-tmpl-')));
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(lockDir, 'machine-wide-test.lock');
+  activeTestLockFilePath = path.join(lockDir, 'machine-wide-test.lock');
   const sourceDocxPath = path.join(tempDir, 'article.docx');
   const templatePath = path.join(tempDir, 'template.indd');
 
@@ -1355,6 +1361,7 @@ test('Native Publishing Engine: protects templateInddPath in sourceFilesToProtec
     const manifest = JSON.parse(manifestRaw);
     assert.equal(manifest.status, 'native-publishing-complete');
   } finally {
+    activeTestLockFilePath = undefined;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1364,7 +1371,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
   const host = createMockExtendScriptHost();
   const tempDir = await realpath(await mkdtemp(path.join(tmpdir(), 'fw-pub-r04-sym-')));
   const sourceDocxPath = path.join(tempDir, 'article.docx');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const prevLockPath = activeTestLockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1385,7 +1392,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
     await mkdir(realLockDir, { mode: 0o700 });
     const symlinkLockDir = path.join(tempDir, 'symlink-locks');
     await symlink(realLockDir, symlinkLockDir);
-    process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(symlinkLockDir, 'machine.lock');
+    activeTestLockFilePath = path.join(symlinkLockDir, 'machine.lock');
 
     const badRunId = 'r04-bad-symlink';
     const badOutputDir = publishingOutputDir(tempDir, badRunId);
@@ -1413,7 +1420,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
     // 2. On macOS, /var/... path (passing through root-owned /var -> /private/var) must be accepted
     if (process.platform === 'darwin' && realLockDir.startsWith('/private/var/')) {
       const varAliasedLockDir = realLockDir.slice('/private'.length);
-      process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(varAliasedLockDir, 'machine.lock');
+      activeTestLockFilePath = path.join(varAliasedLockDir, 'machine.lock');
       const okRunId = 'r04-darwin-var-ok';
       const okOutputDir = publishingOutputDir(tempDir, okRunId);
       const okClaim = makeAdmissionClaim({
@@ -1439,11 +1446,7 @@ test('R04: claim store rejects arbitrary symlink ancestors while allowing macOS 
       assert.equal(receipt.ok, true);
     }
   } finally {
-    if (prevLockPath === undefined) {
-      delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    } else {
-      process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
-    }
+    activeTestLockFilePath = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1455,8 +1458,6 @@ test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onU
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1539,6 +1540,7 @@ test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onU
           runId,
           runner: mutatingRunner,
           recoveryStore,
+          durableLockOptions: { lockFilePath },
           admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
           jobLifecycleHooks: hooks,
         },
@@ -1555,8 +1557,6 @@ test('Post-close template mutation records UNKNOWN_RECOVERY_BARRIER, invokes onU
     assert.equal(lockOnDisk.jobId, jobId);
     assert.equal(lockOnDisk.state, 'reconciliation-required');
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1569,8 +1569,6 @@ test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_B
     const lockDir = path.join(tempDir, 'locks');
     await mkdir(lockDir, { mode: 0o700 });
     const lockFilePath = path.join(lockDir, 'machine.lock');
-    const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
     process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
     try {
@@ -1666,6 +1664,7 @@ test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_B
             runId,
             runner: mutatingRunner,
             recoveryStore,
+            durableLockOptions: { lockFilePath },
             composedVerificationMode: 'synthetic-harness',
             pdfInspector: async (pdfPath: string) => ({
               ...(await inspectExportedPdfFile(pdfPath, { searchDirs: [], allowDiagnosticFallback: true })),
@@ -1689,8 +1688,6 @@ test('Post-close DOCX and composed IDML mutations each record UNKNOWN_RECOVERY_B
       assert.equal(lockOnDisk.jobId, jobId);
       assert.equal(lockOnDisk.state, 'reconciliation-required');
     } finally {
-      if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-      else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
       host.cleanup();
       await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -1703,8 +1700,6 @@ test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invok
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1786,6 +1781,7 @@ test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invok
           runId,
           runner: leakingRunner,
           recoveryStore,
+          durableLockOptions: { lockFilePath },
           admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
           jobLifecycleHooks: hooks,
         },
@@ -1802,8 +1798,6 @@ test('Post-close non-zero postCloseCount records UNKNOWN_RECOVERY_BARRIER, invok
     assert.equal(lockOnDisk.jobId, jobId);
     assert.equal(lockOnDisk.state, 'reconciliation-required');
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1815,8 +1809,6 @@ test('Post-dispatch E2E Case 1: error after response-received retains lock in re
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -1880,6 +1872,7 @@ test('Post-dispatch E2E Case 1: error after response-received retains lock in re
         runId,
         runner: countingRunner,
         recoveryStore: new DurableRecoveryStore(tempDir),
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: {
           ...baseHooks,
@@ -1924,8 +1917,6 @@ test('Post-dispatch E2E Case 1: error after response-received retains lock in re
     await assert.rejects(() => executeNativePublishingPipeline(request), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1937,8 +1928,6 @@ test('Post-dispatch E2E Case 2: thrown post-close verifyAndHashRegularFile estab
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2014,6 +2003,7 @@ test('Post-dispatch E2E Case 2: thrown post-close verifyAndHashRegularFile estab
         runId,
         runner: unlinkingRunner,
         recoveryStore: new DurableRecoveryStore(tempDir),
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: {
           ...baseHooks,
@@ -2069,8 +2059,6 @@ test('Post-dispatch E2E Case 2: thrown post-close verifyAndHashRegularFile estab
     await assert.rejects(() => executeNativePublishingPipeline(request), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2082,8 +2070,6 @@ test('Post-dispatch E2E Case 3: UNKNOWN_RECOVERY_BARRIER persistence failure pre
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2172,6 +2158,7 @@ test('Post-dispatch E2E Case 3: UNKNOWN_RECOVERY_BARRIER persistence failure pre
         runId,
         runner: mutatingRunner,
         recoveryStore: new FailingBarrierRecoveryStore(tempDir),
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: {
           ...baseHooks,
@@ -2241,8 +2228,6 @@ test('Post-dispatch E2E Case 3: UNKNOWN_RECOVERY_BARRIER persistence failure pre
     }), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2254,8 +2239,6 @@ test('Post-dispatch E2E Case 4: onUnknownOutcome callback failure preserves prim
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2329,6 +2312,7 @@ test('Post-dispatch E2E Case 4: onUnknownOutcome callback failure preserves prim
         runId,
         runner: mutatingRunner,
         recoveryStore: new DurableRecoveryStore(tempDir),
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: {
           ...baseHooks,
@@ -2383,8 +2367,6 @@ test('Post-dispatch E2E Case 4: onUnknownOutcome callback failure preserves prim
     await assert.rejects(() => executeNativePublishingPipeline(request), /NATIVE_JOB_REPLAY_REFUSED/);
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2396,8 +2378,6 @@ test('Post-dispatch E2E Case 5: durable lock escalation failure preserves primar
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2474,6 +2454,7 @@ test('Post-dispatch E2E Case 5: durable lock escalation failure preserves primar
         runId,
         runner: mutatingAndLockFailingRunner,
         recoveryStore: new DurableRecoveryStore(tempDir),
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: {
           ...baseHooks,
@@ -2533,8 +2514,6 @@ test('Post-dispatch E2E Case 5: durable lock escalation failure preserves primar
     assert.equal(dispatchCalls, dispatchesBeforeRestart);
   } finally {
     await chmod(lockDir, 0o700).catch(() => undefined);
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -2546,8 +2525,6 @@ test('Post-dispatch E2E success path: verified response plus completed cleanup r
   const lockDir = path.join(tempDir, 'locks');
   await mkdir(lockDir, { mode: 0o700 });
   const lockFilePath = path.join(lockDir, 'machine.lock');
-  const prevLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockFilePath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = approvalKey;
 
   try {
@@ -2612,6 +2589,7 @@ test('Post-dispatch E2E success path: verified response plus completed cleanup r
         runId,
         runner: host.runDispatch,
         recoveryStore,
+        durableLockOptions: { lockFilePath },
         admissionClaimVerifier: makeClaimVerifier(new Set([claim.claimId])),
         jobLifecycleHooks: makeTestJobLifecycleHooks(),
       },
@@ -2632,8 +2610,6 @@ test('Post-dispatch E2E success path: verified response plus completed cleanup r
     });
     await nextLock.release('test-cleanup');
   } finally {
-    if (prevLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockPath;
     host.cleanup();
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
