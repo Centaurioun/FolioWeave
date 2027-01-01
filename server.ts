@@ -28,6 +28,7 @@ import {
   type WriterFenceToken,
 } from './src/server/writer-authority.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
+import { closeAllProofChannels, closeAllProofChannelsSync } from './src/server/production/proof-channel.ts';
 import type { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
@@ -520,7 +521,7 @@ async function createConfiguredSpaFrontend(app: express.Express) {
   }
 }
 
-function registerServerShutdown(params: {
+export function registerServerShutdown(params: {
   app: express.Express;
   listener: ReturnType<typeof listenLocalOnly>;
   spa: { close: () => Promise<void> };
@@ -539,6 +540,7 @@ function registerServerShutdown(params: {
     }, 30_000);
     void Promise.resolve(removeAnnouncement?.())
       .catch(() => undefined)
+      .then(() => closeAllProofChannels().catch(() => undefined))
       .then(() => closeServerAndDrainWriter(listener, spa, lease))
       .then(({ spaError }) => {
         clearInterval(keepAlive);
@@ -564,6 +566,7 @@ function registerServerShutdown(params: {
   process.on('SIGINT', handleInterrupt);
   listener.once('close', cleanupTokenFile);
   process.once('exit', () => {
+    closeAllProofChannelsSync();
     cleanupTokenFile();
     lease.releaseSync();
   });

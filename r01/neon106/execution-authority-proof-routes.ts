@@ -15,6 +15,7 @@ import { RetouchSelection, retouchedLayout } from '../../src/server/production/r
 import { nativeContents } from '../../src/server/production/native-contents.ts';
 import { proofReview, proofSpreads } from '../../src/server/production/proof-review.ts';
 import { shareProof, revokeProof, ProofGrant } from '../../src/server/production/proof-channel.ts';
+import { isProjectRepositoryBound } from '../../src/server/writer-authority.ts';
 import { nativeProofDependencies, renderProofPage } from '../../packages/native-bridge/src/pdf-proof-service.ts';
 import { DEFAULT_HOST_RUNTIME_JSX_PATH as nativeRuntimePath } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import { readNativeDelivery } from '../../src/server/native-issue-delivery.ts';
@@ -496,6 +497,17 @@ async function openProofAccessForRun(
   );
 }
 
+export function isProofGrantAuthorityValid(
+  ctx: Pick<ServerRouteContext, 'readOnly' | 'repository' | 'localPairing'>,
+  session: string | undefined,
+  actorId: string,
+  plan: { readonly planId: string; readonly expectedVersion: number },
+): boolean {
+  if (!ctx.readOnly && !isProjectRepositoryBound(ctx.repository)) return false;
+  if (ctx.localPairing.authenticate(session)?.actorId !== actorId) return false;
+  return ctx.repository.getIssuePlan(plan.planId)?.version === plan.expectedVersion;
+}
+
 async function handleNativeProofAccessRequest(
   ctx: ServerRouteContext,
   productionFailures: Map<string, string | MeasuredOverflow>,
@@ -516,9 +528,7 @@ async function handleNativeProofAccessRequest(
   if (!parsed.success || !key) return res.status(400).json({ error: 'INVALID_PROOF_SHARE' });
 
   const input = parsed.data;
-  const valid = () =>
-    ctx.localPairing.authenticate(auth.session)?.actorId === auth.actor.actorId &&
-    ctx.repository.getIssuePlan(input.planId)?.version === input.expectedVersion;
+  const valid = () => isProofGrantAuthorityValid(ctx, auth.session, auth.actor.actorId, input);
   try {
     const access = await openProofAccessForRun(ctx, productionFailures, {
       actorId: auth.actor.actorId,

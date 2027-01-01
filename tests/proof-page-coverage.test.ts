@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +12,8 @@ import { registerProduction } from '../src/server/mcp/production.ts';
 import { sha256Hex } from '../src/server/production/delivery-files.ts';
 import { measureProofPage } from '../src/server/production/native-proof-page-review.ts';
 import { createEmptyNativeStageLedger } from '../src/server/production/neon106/native-run-stages.ts';
-import { revokeProof, shareProof } from '../src/server/production/proof-channel.ts';
+import { closeAllProofChannels, revokeProof, shareProof } from '../src/server/production/proof-channel.ts';
+import { fingerprint } from '../src/server/agent-proposal-store.ts';
 import { proofReview } from '../src/server/production/proof-review.ts';
 import { runVisualProofVerification, type RunVisualProofVerificationInput } from '../src/server/production/visual-proof-verification.ts';
 import type { ProjectRepository } from '../src/server/repository.ts';
@@ -181,4 +183,15 @@ test('review_native_proof can fetch the last coverage window when there are only
   assert.ok(last.pageCoverage.items[0].reasons.includes('SINGLE_LINE_FRAME'));
   assert.equal(last.pageCoverage.nextOffset, null);
   assert.equal(last.publicationApproved, false);
+});
+
+test('closeAllProofChannels tears down proof review sockets and removes /tmp/fw-proof-* directories', async t => {
+  const root = await workspace(t);
+  t.after(() => closeAllProofChannels());
+  const { grant } = await shareProof(root, 'synthetic-editor', false, () => true,
+    async query => proofReview(receiptFixture(), query.offset, query.minimumPpi!));
+  const folder = '/tmp/fw-proof-' + fingerprint(grant).slice(0, 48);
+  assert.equal(existsSync(join(folder, 'p')), true);
+  await closeAllProofChannels();
+  assert.equal(existsSync(folder), false);
 });
