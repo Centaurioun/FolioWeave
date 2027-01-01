@@ -2,7 +2,7 @@ import { createPopplerFixture } from './helpers/m7-poppler-fixture.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -83,7 +83,7 @@ async function buildRetouchedIdmlFromBase(
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
-function runCliCommand(root: string, args: string[], stdinPayload?: unknown) {
+function runCliCommand<T = { ok: boolean; data: Record<string, unknown> }>(root: string, args: string[], stdinPayload?: unknown) {
   const res = spawnSync(process.execPath, ['--import', 'tsx', 'tools/folioweave.ts', ...args], {
     cwd: process.cwd(),
     ...(stdinPayload !== undefined ? { input: JSON.stringify(stdinPayload) } : {}),
@@ -92,7 +92,7 @@ function runCliCommand(root: string, args: string[], stdinPayload?: unknown) {
     env: { ...process.env, FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_LOCAL_MODE: 'auto' },
   });
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  return JSON.parse(res.stdout) as { ok: boolean; data: Record<string, unknown> };
+  return JSON.parse(res.stdout) as T;
 }
 
 async function callMcp<T>(client: Client, name: string, args: Record<string, unknown>): Promise<T> {
@@ -654,6 +654,30 @@ test('M7 Defect 5 & 6: three_way_revision applies all edits, verifies live story
   assert.notEqual(threeWayOut.record.pdfProofPath, before?.stages.native_proof_render?.pdfProofPath);
   assert.ok(threeWayOut.record.pdfProofSha256);
   assert.equal(threeWayOut.record.proofPages?.length, 2);
+  assert.equal(threeWayOut.record.imageQc?.totalImages, 0);
+  const { data: packaged } = runCliCommand(ctx.root, ['issue', 'package-draft', '-'], {
+    ...selection, expectedInddSha256: threeWayOut.record.derivativeInddSha256,
+    expectedPdfSha256: threeWayOut.record.pdfProofSha256,
+  });
+  assert.equal(packaged.placementInventoryVerified, true);
+  assert.equal(packaged.placementCount, 0);
+  assert.equal(packaged.verifiedEntries, 3);
+  const restored = runCliCommand<{ root: string; manifestSha256: string; relocationVerified: boolean; projectRestoreCompleted: boolean }>(
+    ctx.root, ['issue', 'restore', '-'], { path: packaged.path, sha256: packaged.sha256, manifestSha256: packaged.manifestSha256 },
+  );
+  assert.equal(path.dirname(restored.root), await realpath(os.tmpdir()));
+  assert.match(path.basename(restored.root), /^fw-delivery-[a-zA-Z0-9]+$/);
+  t.after(() => rm(restored.root, { recursive: true, force: true }));
+  assert.equal(restored.manifestSha256, packaged.manifestSha256);
+  assert.equal(restored.relocationVerified, false);
+  assert.equal(restored.projectRestoreCompleted, false);
+  for (const [file, digest] of [
+    [threeWayOut.record.derivativeInddPath, threeWayOut.record.derivativeInddSha256],
+    [threeWayOut.record.pdfProofPath, threeWayOut.record.pdfProofSha256],
+  ]) {
+    assert.ok(file);
+    assert.equal(sha256(await readFile(path.join(restored.root, path.basename(file)))), digest);
+  }
   const after = await inspectNativeStages(ctx.root, roRepo, selection);
   assert.equal(currentNativeProof(threeWayOut.ledger, true)?.pdfProofSha256, threeWayOut.record.pdfProofSha256);
   assert.equal(threeWayOut.record.hostIdentity, 'synthetic-runner');

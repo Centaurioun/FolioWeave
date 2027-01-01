@@ -209,6 +209,11 @@ export function createMockNativeRunner(): AppleEventScriptRunner {
       return {
         ok: true,
         pdfExportPreset: '[High Quality Print]',
+        documentId: String(p.expectedNativeDocumentId), outputPath: p.destinationPath,
+        ...(p.prepareRevision ? { continuation: {
+          ok: true, operation: 'open-target-document', saved: true, modified: false,
+          documentId: String(p.expectedNativeDocumentId), filePath: p.expectedPath, pageCount: 2,
+        } } : {}),
         pageCount: 2,
         preflightSummary: {
           hasOverset: false,

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { chmod, lstat, mkdir, realpath, rename, rm } from 'node:fs/promises';
@@ -12,6 +13,9 @@ import {
 } from '../backup-verifier.ts';
 import {
   APP_STORE_ROOTS,
+  checkTransferCancellation,
+  withTransferCancellation,
+  PRODUCTION_RECOVERY,
   APPLICATION_RESTORE_STATE,
   BACKUP_MANIFEST,
   DEFAULT_MAX_BYTES,
@@ -134,6 +138,7 @@ async function publishStagedRestore(params: {
   const expectedRootIdentity = await readStagedRootIdentity(staged);
   await options.fault?.('before-publish-rename');
   await assertPublishTargetClear(parent, target, 'Restore destination changed or already exists before rename');
+  checkTransferCancellation(options);
   await rename(staged, target);
   try {
     await options.fault?.('after-publish-rename-before-parent-sync');
@@ -277,6 +282,7 @@ export async function restoreLocalBackup(
   destination: string,
   options: RestoreStagingOptions = {},
 ): Promise<SealedLocalBackupResult> {
+  options = withTransferCancellation(options);
   const target = requireAbsolute(destination, 'restore destination');
   const configuredDataRoot = resolve(process.env.FOLIOWEAVE_DATA_DIR || join(homedir(), '.local', 'share', 'folioweave'));
   const isConfiguredProjectsStore = basename(target) === 'projects-v1' && dirname(target) === configuredDataRoot;
@@ -290,10 +296,23 @@ export async function restoreLocalBackup(
   }
 }
 
+async function writeAuthorizationResetMarker(staged: string) {
+  return writePrivateFileWithIdentity(
+    join(staged, APPLICATION_RESTORE_STATE),
+    Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      format: 'folioweave-restore-state-v1',
+      approvalStoreId: randomUUID(),
+      authorizationResetRequired: true,
+    })),
+  );
+}
+
 async function prepareAndSealStagedApplication(params: {
   payload: string;
   staged: string;
   files: Awaited<ReturnType<typeof validateApplicationBackupInventory>>['manifest']['files'];
+  productionRecovery: LocalBackupResult['productionRecovery'];
   totalBytes: number;
   maxFiles: number;
   maxBytes: number;
@@ -315,6 +334,9 @@ async function prepareAndSealStagedApplication(params: {
     maxDryRunBlobBytes: options.maxDryRunBlobBytes,
     onRepositoryDryRun: options.onRepositoryDryRun,
   });
+  if (!isDeepStrictEqual(params.productionRecovery, payloadVerification.productionRecovery)) {
+    throw new Error('PRODUCTION_RECOVERY_SUMMARY_CHANGED');
+  }
   await deltaRehashApplicationPaths({
     rootDir: staged,
     state: deltaState,
@@ -326,15 +348,7 @@ async function prepareAndSealStagedApplication(params: {
     onFileHashed: options.onFileHashed,
   });
 
-  const restoreStateIdentity = await writePrivateFileWithIdentity(
-    join(staged, APPLICATION_RESTORE_STATE),
-    Buffer.from(JSON.stringify({
-      schemaVersion: 1,
-      format: 'folioweave-restore-state-v1',
-      approvalStoreId: randomUUID(),
-      authorizationResetRequired: true,
-    })),
-  );
+  const restoreStateIdentity = await writeAuthorizationResetMarker(staged);
   await syncTreeDirectories(staged);
 
   const expectedFiles = [...deltaState.fileMap.values()].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -356,6 +370,7 @@ async function prepareAndSealStagedApplication(params: {
     ...collectSealedIdentities(expectedFiles, deltaState.fileMap, deltaState.identityMap, [
       'projects-v1/workspace-v1.json',
       'artifacts-v1/artifact-manifest-v1.json',
+      ...expectedFiles.filter(file => file.path.startsWith(PRODUCTION_RECOVERY + '/')).map(file => file.path),
     ]),
   ];
   return { anchors, projectStoreVerification: payloadVerification.projectStoreVerification };
@@ -367,6 +382,7 @@ export async function restoreApplicationBackup(
   destination: string,
   options: RestoreStagingOptions = {},
 ): Promise<SealedLocalBackupResult> {
+  options = withTransferCancellation(options);
   const { maxBytes, maxFiles, backup, parent, target } = await resolveRestoreEndpoints(backupRoot, destination, options, {
     backupLabel: 'application backup',
     destinationLabel: 'restored data root',
@@ -391,6 +407,7 @@ export async function restoreApplicationBackup(
       payload,
       staged,
       files: manifest.files,
+      productionRecovery: manifest.productionRecovery,
       totalBytes,
       maxFiles,
       maxBytes,
@@ -405,6 +422,7 @@ export async function restoreApplicationBackup(
       totalBytes,
       manifestPath,
       projectStoreVerification,
+      productionRecovery: manifest.productionRecovery,
       restoreVerification,
     };
   } catch (error) {

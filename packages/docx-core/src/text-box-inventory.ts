@@ -258,7 +258,8 @@ function supportedTextPart(node: OrderedXmlNode) {
   if (tag === 'w:t') return getChildren(node).every(child => '#text' in child && !String(child['#text']).includes('\r'));
   if (fields(node).length) return false;
   if (tag === 'w:br' && getAttr(node, 'w:type') === 'textWrapping') return hasOnlyAttributes(node, ['w:type']);
-  return ['w:tab', 'w:br', 'w:cr'].includes(tag ?? '') && hasOnlyAttributes(node, []);
+  return ['w:tab', 'w:br', 'w:cr', 'w:softHyphen', 'w:noBreakHyphen'].includes(tag ?? '') &&
+    hasOnlyAttributes(node, []);
 }
 
 function readBoxRun(run: OrderedXmlNode) {

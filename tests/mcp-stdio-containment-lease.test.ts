@@ -279,6 +279,25 @@ const ALL_19_WRITE_TOOL_CALLS: ReadonlyArray<{ readonly name: string; readonly a
       expectedDigest: SHA_B,
     },
   },
+  // publication-design.ts (2)
+  {
+    name: 'export_publication_profile',
+    args: {
+      projectId: 'proj-1',
+      eraId: 'era-2026',
+      expectedVersion: 1,
+      expectedDigest: SHA_A,
+    },
+  },
+  {
+    name: 'import_publication_profile',
+    args: {
+      projectId: 'proj-1',
+      eraId: 'era-2026',
+      expectedVersion: 1,
+      bundleSha256: SHA_A,
+    },
+  },
 ];
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
@@ -301,7 +320,7 @@ test('preflightMcpDataDir rejects group-readable and world-readable modes (0o077
     );
   }
 
-  for (const child of ['projects-v1', 'agent-proposals-v1', 'production-recipes-v1', PROPOSAL_LEASE_DIR]) {
+  for (const child of ['projects-v1', 'agent-proposals-v1', 'production-recipes-v1', 'publication-profiles-v1', PROPOSAL_LEASE_DIR]) {
     const dir = makeTempDir(t, `fw-priv-${child}-`);
     const childPath = path.join(dir, child);
     mkdirSync(childPath, { mode: 0o700 });
@@ -421,7 +440,7 @@ test('stdio-service boundary transport closes on oversized or malformed frames w
   }
 });
 
-test('all 22 write-annotated tools fail closed when host session lease is absent, expired, forged, or revoked', async (t) => {
+test('all 24 write-annotated tools fail closed when host session lease is absent, expired, forged, or revoked', async (t) => {
   const root = makeTempDir(t, 'fw-lease-19-');
   const inboxDir = makeTempDir(t, 'fw-inbox-19-');
   const repo = await createLeasedTestProjectRepository(root);
@@ -444,7 +463,7 @@ test('all 22 write-annotated tools fail closed when host session lease is absent
     await started.server.close();
   });
 
-  // Confirm all 22 write-annotated tools match our matrix exactly
+  // Confirm all 24 write-annotated tools match our matrix exactly
   const catalog = (await client.listTools()).tools;
   const writeToolNames = catalog
     .filter((tool) => tool.annotations?.readOnlyHint === false)
@@ -453,15 +472,17 @@ test('all 22 write-annotated tools fail closed when host session lease is absent
   assert.deepEqual(
     writeToolNames,
     ALL_19_WRITE_TOOL_CALLS.map((entry) => entry.name).sort(),
-    'Expected exact 22 write-annotated tools',
+    'Expected exact 24 write-annotated tools',
   );
-  assert.equal(writeToolNames.length, 22);
+  assert.equal(writeToolNames.length, 24);
 
   const assertNoDiskWrites = () => {
     const proposalDir = path.join(root, 'agent-proposals-v1');
     const recipeDir = path.join(root, 'production-recipes-v1');
+    const profileDir = path.join(root, 'publication-profiles-v1');
     if (existsSync(proposalDir)) assert.deepEqual(readdirSync(proposalDir), []);
     if (existsSync(recipeDir)) assert.deepEqual(readdirSync(recipeDir), []);
+    if (existsSync(profileDir)) assert.deepEqual(readdirSync(profileDir), []);
   };
 
   // 1. Absent lease -> PROPOSAL_LEASE_REQUIRED across all 19 tools

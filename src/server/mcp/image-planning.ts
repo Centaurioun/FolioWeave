@@ -70,13 +70,13 @@ export function registerImagePlanning(server: McpServer, read: () => Promise<Pro
       return proposalReply({ digest, retained: review.retained, changes: review.changes.length,
         offPageOrUncertain: review.changes.filter(c => c.operation !== 'remove' && !c.sameStoryPage).length,
         possibleCrops: review.changes.filter(c => c.operation !== 'remove' && c.fit === 'cover').length,
-        placement: 'planned-only', requiresEditorApproval: true });
+        placement: 'planned-only', requiresEditorApproval: await submit?.requiresEditorApproval() ?? true });
     } catch (error) { return refused(error); }
   });
   if (!submit) return;
   server.registerTool('propose_image_plan', {
-    title: 'Request editor review of planned image placements',
-    description: 'Submit the same preview_image_plan input and digest. Approval updates only the plan version. No InDesign or IDML placement. Refresh version before requesting composition.',
+    title: 'Submit planned image placements',
+    description: 'Submit the same preview_image_plan input and digest. Application only updates the plan. No InDesign or IDML placement. Refresh version before requesting composition.',
     annotations: proposalHints, inputSchema: ImagePlanDraft.extend({ expectedDigest: ProposalHash, requestKey }),
   }, async ({ requestKey, expectedDigest, ...draft }) => {
     try {

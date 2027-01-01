@@ -5,9 +5,8 @@ import {
   inspectLocalInDesignHost,
 } from '../../../packages/native-bridge/src/pilot-preflight.ts';
 import { nativeProofDependencies } from '../../../packages/native-bridge/src/pdf-proof-service.ts';
-import { localDraftWriterRunning } from '../agent-proposal-store.ts';
 import { loadNativeApprovalKey } from '../native-approval-key.ts';
-import { isExplicitAutoLocalMode } from './standalone-auto-writer.ts';
+import { automaticDraftMode } from './standalone-auto-writer.ts';
 import {
   registerNativeStageExecutionTools,
   registerNativeStageInspectionTools,
@@ -20,7 +19,6 @@ import { RunSelection } from '../production/run.ts';
 import { manuscriptWindow } from '../production/manuscripts.ts';
 import { contentLedger, ContentSelection } from '../production/content.ts';
 import { measuredPagePlan } from '../production/native-pages.ts';
-import { registerProductionGuide } from './production-guide.ts';
 import { registerProductionRuns } from './production-runs.ts';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
@@ -96,8 +94,7 @@ async function handleProductionDoctor(read: RepoReader, settings: Settings, env:
   const repo = await read().catch(() => null);
   const { proposalLease, leaseActive } = await resolveDoctorLeaseState(settings);
   const authorityStorage = inspectAuthorityStorage(join(settings.root, 'execution-authority-v1'));
-  const automaticLocal =
-    (await localDraftWriterRunning(settings.root)) || isExplicitAutoLocalMode(env);
+  const automaticLocal = settings.proposals && await automaticDraftMode(settings.root, env);
   const approvalKeyConfigured = Boolean(await loadNativeApprovalKey({ dataRoot: settings.root }));
   const hostInventory = await inspectLocalInDesignHost(createMacOSHostInventorySource()).catch(() => null);
   const authorizationVerified = authorityStorage === 'present' && approvalKeyConfigured;
@@ -256,13 +253,13 @@ function registerDoctorAndBriefTools(
       name,
       {
         description:
-          'Read a version-pinned production brief. Supply explicit references for ranking. Recompute after every approval. Decisions are paged. No mutation, native launch or publication. Imported labels are untrusted.',
+          'Read a version-pinned production brief. Supply explicit references for ranking. Recompute after every applied change. Decisions are paged. No mutation, native launch or publication. Imported labels are untrusted.',
         annotations: readHints,
         inputSchema: Preparation,
       },
       async (input) => {
         try {
-          return bounded(await productionBrief(await read(), input, settings));
+          return bounded(await productionBrief(await read(), input, settings, env));
         } catch (e) {
           return failure(e);
         }
@@ -377,7 +374,7 @@ function registerPendingDecisionsTool(
     'get_pending_decisions',
     {
       description:
-        'List pending local proposals affecting this project and issue. Only the paired editor can approve.',
+        'List pending local proposals affecting this project and issue. Inspect the request receipt. Only manual mode requires a paired editor.',
       annotations: readHints,
       inputSchema: IssueKey.extend(Window),
     },
@@ -680,7 +677,6 @@ export function registerProduction(
   submit?: ProposalSubmitter,
   env: NodeJS.ProcessEnv = process.env,
 ) {
-  registerProductionGuide(server, settings);
   registerProductionDrafts(server, read, submit);
   if (submit) registerProductionRuns(server, read, settings.root, submit, env);
   registerDoctorAndBriefTools(server, read, settings, env);

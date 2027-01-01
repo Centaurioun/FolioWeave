@@ -6,7 +6,7 @@ import {
 } from '../../../packages/contracts/src/agent-proposals.ts';
 import { buildIssueDraft, proposalBaseline } from '../agent-proposal-actions.ts';
 import {
-  localDraftWriterRunning, enqueueProposal, interruptedRequests, lookupRequestKey, proposalStatus,
+  localDraftWriterRunning, enqueueProposal, loadProposal, interruptedRequests, lookupRequestKey, proposalStatus,
 } from '../agent-proposal-store.ts';
 import { observeProposal } from '../proposal-reconciliation.ts';
 import { profileDraft } from '../publication-template.ts';
@@ -14,8 +14,8 @@ import { prepareReferenceEra } from '../reference-era.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { verifyProposalSessionLease, type ProposalLeaseVerifier } from './proposal-lease.ts';
 import {
+  automaticDraftMode,
   executeStandaloneAutoDraft,
-  isExplicitAutoLocalMode,
   waitForExternalDraftWriter,
 } from './standalone-auto-writer.ts';
 
@@ -29,6 +29,7 @@ type ProposalReply = ReturnType<typeof proposalReply>;
 
 export type ProposalSubmitter = ((key: string, action: ProposalAction) => Promise<ProposalReply>) & {
   verifyLease: ProposalLeaseVerifier;
+  requiresEditorApproval: () => Promise<boolean>;
 };
 
 async function guardReply(
@@ -61,16 +62,19 @@ export function registerAgentProposals(
     const repo = await read();
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
-    let receipt = await enqueueProposal(root, { version: 1, created: Date.now(), requestKey: key, before, action });
-    const writerRunning = receipt.state === 'pending' && await localDraftWriterRunning(root);
-    const standaloneAuto = receipt.state === 'pending' && !writerRunning && isExplicitAutoLocalMode(env);
-    if (writerRunning) {
-      receipt = await waitForExternalDraftWriter(root, receipt.requestId);
-    } else if (standaloneAuto) {
-      const applied = await executeStandaloneAutoDraft(root, receipt.requestId, env);
+    const auto = await automaticDraftMode(root, env);
+    let receipt = await enqueueProposal(root, {
+      version: 1, created: Date.now(), requestKey: key, before, action,
+      manualOnly: auto ? undefined : true,
+    });
+    // A retried UUID resolves to the original request, possibly from another mode.
+    const automatic = auto && receipt.state === 'pending' && !(await loadProposal(root, receipt.requestId)).manualOnly;
+    if (automatic) {
+      const applied = await localDraftWriterRunning(root)
+        ? await waitForExternalDraftWriter(root, receipt.requestId)
+        : await executeStandaloneAutoDraft(root, receipt.requestId, env);
       if (applied) receipt = applied;
     }
-    const automatic = writerRunning || standaloneAuto;
     return proposalReply({
       ...receipt, ...(receipt.state === 'pending' ? { requiresPairedEditor: !automatic, expiresInMinutesAtCreation: 15 } : {}),
       ...(draft ? { minPages: draft.minPages, maxPages: draft.maxPages, fit: 'heuristic-unmeasured' } : {}),
@@ -83,7 +87,7 @@ export function registerAgentProposals(
 
   server.registerTool('propose_profile_template', {
     title: 'Request an independent issue draft using a publication template',
-    description: 'Use a selectable candidate from compare_publication_templates and its draftDigest as expectedDigest. Requires paired editor approval. New story suggestions remain unconfirmed. No native composition or publication.',
+    description: 'Use a selectable candidate from compare_publication_templates and its draftDigest as expectedDigest. Auto mode applies drafts. Manual mode requires paired editor approval. New story suggestions remain unconfirmed. No native composition or publication.',
     annotations: proposalHints, inputSchema: ProfileTemplate.extend({ requestKey, expectedDigest: ProposalHash }),
   }, ({ requestKey, expectedDigest, ...input }) => requireLease(() => guardReply(async () => {
     const { digest } = profileDraft(await read(), input);
@@ -93,7 +97,7 @@ export function registerAgentProposals(
 
   server.registerTool('propose_reference_era', {
     title: 'Request a separate design era from selected issues',
-    description: 'Use two to six distinct IDML file identities from the same project and expectedStateVersion from get_publication_design (zero if absent). Creates a new active era only after editor approval. Derived rules are not approved automatically.',
+    description: 'Use two to six distinct IDML file identities from the same project and expectedStateVersion from get_publication_design (zero if absent). Auto mode creates a draft era. Manual mode requires paired editor approval. Derived rules are not approved automatically.',
     annotations: proposalHints, inputSchema: ReferenceEraDraft.extend({ requestKey }),
   }, ({ requestKey, ...input }) => requireLease(() => guardReply(async () => {
     const { digest } = prepareReferenceEra(await read(), input);
@@ -114,7 +118,7 @@ export function registerAgentProposals(
 
   server.registerTool('propose_issue', {
     title: 'Request a new issue plan',
-    description: 'Use ordered manuscript IDs and source hashes from list_manuscripts. Proposes a new plan with unassigned layouts. No article is edited or placed. Requires paired editor approval.',
+    description: 'Use ordered manuscript IDs and source hashes from list_manuscripts. Proposes a new plan with unassigned layouts. No article is edited or placed. Auto mode applies drafts. Manual mode requires paired editor approval.',
     annotations: proposalHints, inputSchema: IssueDraft.extend({ requestKey }),
   }, ({ requestKey, ...draft }) => requireLease(() => guardReply(
     () => submit(requestKey, { kind: 'create_issue', ...draft }),
@@ -142,11 +146,11 @@ export function registerAgentProposals(
   }, ({ requestId }) => readReply(async () => observeProposal(await read(), root, requestId), 'RECONCILIATION_UNAVAILABLE'));
 
   server.registerTool('get_proposal_status', {
-    title: 'Check editor decision',
+    title: 'Check operation receipt',
     description: 'Only applied indicates completion. For partial, stale or uncertain outcomes reconcile project state with the editor. Never retry uncertain actions automatically.',
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: z.object({ requestId: ProposalHash }).strict(),
   }, ({ requestId }) => readReply(() => proposalStatus(root, requestId), 'PROPOSAL_UNAVAILABLE'));
 
-  return submit;
+  return Object.assign(submit, { requiresEditorApproval: async () => !(await automaticDraftMode(root, env)) });
 }

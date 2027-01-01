@@ -1,9 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { appendCodexSection, extractCodexFolioweaveSection, removeCodexFolioweaveSections } from './setup-codex-toml.mjs';
+export { extractCodexFolioweaveSection, removeCodexFolioweaveSections };
 import { constants, existsSync, realpathSync } from 'node:fs';
 import {
   access,
   chmod,
-  copyFile,
   lstat,
   mkdir,
   readFile,
@@ -11,6 +14,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -34,6 +38,7 @@ export const MANAGED_SKILL_NAMES = [
 
 export function isSupportedNode22Version(rawVersion) {
   const cleaned = String(rawVersion ?? '').trim().replace(/^v/, '');
+  if (!/^\d+\.\d+\.\d+$/.test(cleaned)) return false;
   const parts = cleaned.split('.').map((part) => Number.parseInt(part, 10));
   if (parts.length < 3) return false;
   if (parts.some((n) => !Number.isFinite(n) || n < 0)) return false;
@@ -57,17 +62,20 @@ export function isSafeDirectoryStat(stat, privateOnly) {
 function isPermittedDirectoryAlias(dirPath, canonical) {
   if (dirPath === canonical) return true;
   if (process.platform !== 'darwin') return false;
-  return dirPath.startsWith('/tmp/') || dirPath.startsWith('/var/');
+  return (dirPath.startsWith('/tmp/') || dirPath.startsWith('/var/')) && canonical === '/private' + dirPath;
+}
+
+function assertDirectoryStat(stat, dirPath, privateOnly) {
+  if (dirPath === sep || CONTROL_CHAR_PATTERN.test(dirPath)) throw new Error(DIR_PERMISSION_ERROR);
+  if (!isSafeDirectoryStat(stat, privateOnly)) throw new Error(DIR_PERMISSION_ERROR);
 }
 
 export async function verifySafeDirectory(input, privateOnly) {
   const dirPath = resolve(input);
   const stat = await lstat(dirPath);
-  if (stat.isSymbolicLink() || dirPath === sep) throw new Error(DIR_PERMISSION_ERROR);
-  if (CONTROL_CHAR_PATTERN.test(dirPath)) throw new Error(DIR_PERMISSION_ERROR);
+  assertDirectoryStat(stat, dirPath, privateOnly);
   const canonical = await realpath(dirPath);
   if (!isPermittedDirectoryAlias(dirPath, canonical)) throw new Error(DIR_PERMISSION_ERROR);
-  if (!isSafeDirectoryStat(stat, privateOnly)) throw new Error(DIR_PERMISSION_ERROR);
   const requiredMode = privateOnly
     ? constants.R_OK | constants.X_OK | constants.W_OK
     : constants.R_OK | constants.X_OK;
@@ -92,6 +100,7 @@ export async function assertPresentRegularFile(filePath, requireUidMatch, messag
 }
 
 export function isOverlappingDirectory(first, second) {
+  if ([first, second].includes(sep)) return true;
   if (first === second) return true;
   if (first.startsWith(second + sep)) return true;
   return second.startsWith(first + sep);
@@ -263,18 +272,28 @@ export function buildMcpLaunchSpec(nodePath, entryPath, options = {}) {
   return { command: nodePath, args: [entryPath], wrappedForSpaces: false, mode: 'direct', nodePath, entryPath };
 }
 
+function wrapperContents(nodePath, entryPath) {
+  return ['#!/bin/sh', `exec ${shellQuote(nodePath)} ${shellQuote(entryPath)} "$@"`, ''].join('\n');
+}
+
+async function wrapperMatches(wrapperPath, content) {
+  const existing = await lstat(wrapperPath).catch(() => null);
+  if (!existing) return false;
+  if (!(await verifyRegularFile(wrapperPath, existing, true))) throw new Error('Unsafe MCP wrapper file.');
+  if ((existing.mode & 0o777) !== 0o700) return false;
+  return (await readFile(wrapperPath, 'utf8')) === content;
+}
+
 export async function writeSpaceSafeWrapperScript(wrapperPath, nodePath, entryPath) {
   const resolved = resolve(wrapperPath);
   const parent = dirname(resolved);
   await mkdir(parent, { recursive: true, mode: 0o700 });
   const parentStat = await lstat(parent);
   if (!isSafeDirectoryStat(parentStat, true)) throw new Error(DIR_PERMISSION_ERROR);
-  const existing = await lstat(resolved).catch(() => null);
-  if (existing?.isSymbolicLink()) throw new Error('Güvenlik hatası: wrapper hedefi sembolik bağlantı olamaz.');
-
-  const content = ['#!/bin/sh', `exec ${shellQuote(nodePath)} ${shellQuote(entryPath)} "$@"`, ''].join('\n');
-  const tmpPath = `${resolved}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o700 });
+  const content = wrapperContents(nodePath, entryPath);
+  if (await wrapperMatches(resolved, content)) return resolved;
+  const tmpPath = `${resolved}.tmp-${randomUUID()}`;
+  await writeFile(tmpPath, content, { encoding: 'utf8', mode: 0o700, flag: 'wx' });
   await chmod(tmpPath, 0o700);
   await rename(tmpPath, resolved);
   return resolved;
@@ -297,7 +316,7 @@ export async function buildClientEnv(workspace, mode, explicitInbox) {
   const rawInbox = explicitInbox ?? process.env.FOLIOWEAVE_INBOX_DIR;
   if (!rawInbox) return env;
   const inbox = await verifySafeDirectory(rawInbox, false);
-  if (isOverlappingDirectory(inbox, workspace)) throw new Error('Gelen dosya klasörünü veri dizininden ayrı tutun.');
+  if (isOverlappingDirectory(inbox, workspace) || isOverlappingDirectory(inbox, root)) throw new Error('Gelen dosya klasörünü veri dizininden ayrı tutun.');
   env.FOLIOWEAVE_INBOX_DIR = inbox;
   return env;
 }
@@ -314,186 +333,160 @@ export function formatCodexTomlBlock(launch, env) {
   ].join('\n');
 }
 
-export async function atomicWriteFileWithBackup(targetPath, nextContent, mode = 0o600) {
-  const existingStat = await lstat(targetPath).catch(() => null);
-  if (existingStat?.isSymbolicLink()) throw new Error(`Refusing to overwrite symlinked config file: ${targetPath}`);
-  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
-
-  let backupPath = null;
-  if (existingStat?.isFile()) {
-    const current = await readFile(targetPath, 'utf8');
-    if (current === nextContent) return null;
-    backupPath = `${targetPath}.bak.${Date.now()}`;
-    await copyFile(targetPath, backupPath);
-    await chmod(backupPath, 0o600);
-  }
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
-  await writeFile(tmpPath, nextContent, { encoding: 'utf8', mode });
-  await chmod(tmpPath, mode);
-  await rename(tmpPath, targetPath);
-  return backupPath;
-}
-
-function readExistingJsonObject(configPath) {
-  if (!existsSync(configPath)) return Promise.resolve({});
-  return readFile(configPath, 'utf8').then((raw) => {
-    const parsed = raw.trim() ? JSON.parse(raw) : {};
-    if (!parsed || typeof parsed !== 'object') {
-      throw new Error(`Existing JSON config is not an object: ${configPath}`);
-    }
-    if (Array.isArray(parsed)) {
-      throw new Error(`Existing JSON config is not an object: ${configPath}`);
-    }
-    return parsed;
+async function optionalStat(filePath) {
+  return lstat(filePath).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
   });
 }
 
-function extractExistingMcpServers(rootObj) {
-  const rawServers = rootObj.mcpServers;
-  if (!rawServers || typeof rawServers !== 'object') return {};
-  if (Array.isArray(rawServers)) return {};
-  return rawServers;
-}
-
-export async function mergeJsonMcpConfig(options) {
-  const { configPath, launch, env, dryRun = false } = options;
-  const rootObj = await readExistingJsonObject(configPath);
-  const existingServers = extractExistingMcpServers(rootObj);
-  const nextServers = { ...existingServers, folioweave: { command: launch.command, args: launch.args, env } };
-  const serialized = `${JSON.stringify({ ...rootObj, mcpServers: nextServers }, null, 2)}\n`;
-  if (dryRun) {
-    const current = existsSync(configPath) ? await readFile(configPath, 'utf8') : '';
-    return { changed: current !== serialized, backupPath: null };
+async function checkConfigParent(targetPath) {
+  let cursor = dirname(targetPath);
+  let stat = await optionalStat(cursor);
+  while (!stat && cursor !== dirname(cursor)) {
+    cursor = dirname(cursor);
+    stat = await optionalStat(cursor);
   }
-  const backupPath = await atomicWriteFileWithBackup(configPath, serialized, 0o600);
-  return { changed: true, backupPath };
+  if (!stat?.isDirectory() || await realpath(cursor) !== cursor) throw new Error('Refusing symlinked config directory.');
 }
 
-export function removeCodexFolioweaveSections(rawToml) {
-  const kept = [];
-  let skipping = false;
-  for (const line of rawToml.split(/\r?\n/)) {
-    const headerMatch = line.trim().match(/^\[([^\]]+)\]$/);
-    if (headerMatch) {
-      const name = headerMatch[1].trim();
-      skipping = name === 'mcp_servers.folioweave' || name === 'mcp_servers.folioweave.env';
-      if (skipping) continue;
-    }
-    if (!skipping) kept.push(line);
+async function readConfig(targetPath) {
+  await checkConfigParent(targetPath);
+  const stat = await optionalStat(targetPath);
+  if (!stat) return null;
+  if (stat.isSymbolicLink()) throw new Error('Refusing symlinked config file.');
+  if (!(await verifyRegularFile(targetPath, stat, true))) throw new Error('Expected an owned regular client config.');
+  return readFile(targetPath, 'utf8');
+}
+
+export async function atomicWriteFileWithBackup(targetPath, nextContent, mode = 0o600, expected = undefined) {
+  const current = await readConfig(targetPath);
+  if (expected !== undefined && current !== expected) throw new Error('Client config changed. Retry setup.');
+  if (current === nextContent) return null;
+  await mkdir(dirname(targetPath), { recursive: true, mode: 0o700 });
+  await checkConfigParent(targetPath);
+  const backupPath = current === null ? null : `${targetPath}.bak.${Date.now()}-${randomUUID()}`;
+  if (backupPath) await writeFile(backupPath, current, { mode: 0o600, flag: 'wx' });
+  await replaceConfig(targetPath, nextContent, mode, current);
+  return backupPath;
+}
+
+async function replaceConfig(targetPath, nextContent, mode, current) {
+  const tmpPath = `${targetPath}.tmp-${randomUUID()}`;
+  await writeFile(tmpPath, nextContent, { encoding: 'utf8', mode, flag: 'wx' });
+  try {
+    if ((await readConfig(targetPath)) !== current) throw new Error('Client config changed. Retry setup.');
+    await rename(tmpPath, targetPath);
+  } finally {
+    await rm(tmpPath, { force: true });
   }
-  return kept.join('\n').replace(/\n+$/u, '');
 }
 
-export async function mergeCodexTomlConfig(options) {
-  const { configPath, launch, env, dryRun = false } = options;
-  const existing = existsSync(configPath) ? await readFile(configPath, 'utf8') : '';
-  const cleaned = removeCodexFolioweaveSections(existing);
-  const block = formatCodexTomlBlock(launch, env);
-  const next = cleaned ? `${cleaned}\n\n${block}` : block;
-  if (dryRun) return { changed: existing !== next, backupPath: null };
-  const backupPath = await atomicWriteFileWithBackup(configPath, next, 0o600);
-  return { changed: true, backupPath };
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseJsonValueSafe(raw) {
-  try { return JSON.parse(raw); } catch { return undefined; }
-}
-
-function parseTomlHeaderState(trimmedLine) {
-  const match = trimmedLine.match(/^\[([^\]]+)\]$/);
-  if (!match) return null;
-  const name = match[1].trim();
-  if (name === 'mcp_servers.folioweave') return 'root';
-  if (name === 'mcp_servers.folioweave.env') return 'env';
-  return 'none';
-}
-
-function applyTomlKeyValue(state, trimmedLine) {
-  const kv = trimmedLine.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
-  if (!kv) return;
-  const val = parseJsonValueSafe(kv[2]);
-  if (val === undefined) return;
-  if (state.section === 'env') {
-    state.env[kv[1]] = String(val);
-    return;
+function parseClaudeConfig(raw) {
+  let root;
+  try { root = raw?.trim() ? JSON.parse(raw) : {}; }
+  catch { throw new Error('Invalid JSON client configuration.'); }
+  if (!isObject(root)) throw new Error('Expected a JSON object.');
+  const servers = root.mcpServers;
+  if (servers !== undefined && !isObject(servers)) {
+    throw new Error('Expected a JSON object for mcpServers.');
   }
-  if (kv[1] === 'command' && typeof val === 'string') state.command = val;
-  if (kv[1] === 'args' && Array.isArray(val)) state.args = val;
+  return root;
 }
 
-function processCodexTomlLine(state, rawLine) {
-  const trimmed = rawLine.trim();
-  if (!trimmed || trimmed.startsWith('#')) return;
-  const nextSection = parseTomlHeaderState(trimmed);
-  if (nextSection !== null) {
-    state.section = nextSection;
-    if (nextSection === 'root') state.configured = true;
-    return;
+async function saveMerge(configPath, current, next, dryRun) {
+  const changed = current !== next;
+  const backupPath = !changed || dryRun ? null : await atomicWriteFileWithBackup(configPath, next, 0o600, current);
+  return { changed, backupPath };
+}
+
+export async function mergeJsonMcpConfig({ configPath, launch, env, dryRun = false }) {
+  const existing = await readConfig(configPath);
+  const root = parseClaudeConfig(existing);
+  const record = { command: launch.command, args: launch.args, env };
+  if (isDeepStrictEqual(root.mcpServers?.folioweave, record)) return { changed: false, backupPath: null };
+  const mcpServers = { ...root.mcpServers, folioweave: record };
+  return saveMerge(configPath, existing, JSON.stringify({ ...root, mcpServers }, null, 2) + '\n', dryRun);
+}
+
+export async function mergeCodexTomlConfig({ configPath, launch, env, dryRun = false }) {
+  const existing = await readConfig(configPath);
+  const cleaned = removeCodexFolioweaveSections(existing ?? '');
+  const next = appendCodexSection(cleaned, formatCodexTomlBlock(launch, env), launch, env);
+  return saveMerge(configPath, existing, next, dryRun);
+}
+
+async function validateMcpLaunchCommand(record, dataDir, expected) {
+  const { nodePath, entryPath } = expected;
+  if (!nodePath || !entryPath) return false;
+  if (!Array.isArray(record.args)) return false;
+  if (!await verifyRegularFile(entryPath, await optionalStat(entryPath), false)) return false;
+  const wrapper = join(dataDir, 'bin', 'folioweave-mcp');
+  if (record.command === wrapper) {
+    if (record.args.length) return false;
+    return wrapperMatches(wrapper, wrapperContents(nodePath, entryPath));
   }
-  if (state.section !== 'none') applyTomlKeyValue(state, trimmed);
-}
-
-/**
- * @param {string} rawToml
- * @returns {{ configured: boolean; command?: string; args: string[]; env: Record<string, string> }}
- */
-export function extractCodexFolioweaveSection(rawToml) {
-  const state = { section: 'none', configured: false, command: undefined, args: [], env: {} };
-  for (const line of rawToml.split(/\r?\n/)) processCodexTomlLine(state, line);
-  return { configured: state.configured, command: state.command, args: state.args, env: state.env };
-}
-
-function validateMcpLaunchCommand(command, args) {
-  if (!command) return false;
-  if (command === '/bin/sh') {
-    const [, , , nodeTarget, entryTarget] = args;
-    return Boolean(nodeTarget && entryTarget && existsSync(nodeTarget) && existsSync(entryTarget));
-  }
-  if (!existsSync(command)) return false;
-  if (args.length > 0 && args[0]) return existsSync(args[0]);
-  return true;
+  const launch = buildMcpLaunchSpec(nodePath, entryPath);
+  return record.command === launch.command && isDeepStrictEqual(record.args, launch.args);
 }
 
 function parseClientMcpRecord(client, raw) {
   if (client === 'codex') return extractCodexFolioweaveSection(raw);
-  const parsed = JSON.parse(raw)?.mcpServers?.folioweave;
-  if (!parsed) return { configured: false, command: undefined, args: [], env: {} };
-  return { configured: true, command: parsed.command, args: parsed.args ?? [], env: parsed.env ?? {} };
+  const parsed = parseClaudeConfig(raw).mcpServers?.folioweave;
+  if (parsed === undefined) return { configured: false };
+  if (!isObject(parsed)) throw new Error('Invalid Claude MCP record.');
+  return { configured: true, command: parsed.command, args: parsed.args ?? [], env: parsed.env ?? {}, disabled: parsed.disabled };
 }
 
 function resolveConfiguredMode(env) {
-  if (env.FOLIOWEAVE_LOCAL_MODE) return env.FOLIOWEAVE_LOCAL_MODE;
-  return env.FOLIOWEAVE_AGENT_PROPOSALS === '1' ? 'proposals' : 'read-only';
+  if (env.FOLIOWEAVE_AGENT_PROPOSALS === '0') return 'read-only';
+  if (['manual', 'auto'].includes(env.FOLIOWEAVE_LOCAL_MODE)) return env.FOLIOWEAVE_LOCAL_MODE;
+  if (env.FOLIOWEAVE_LOCAL_MODE !== undefined) throw new Error('Unknown FolioWeave client mode.');
+  return env.FOLIOWEAVE_AGENT_PROPOSALS === '1' ? 'manual' : 'read-only';
 }
 
-export async function inspectMcpClientStatus(client, configPath, expectedDataDir) {
-  const base = {
-    client,
-    configPath,
-    configExists: existsSync(configPath),
-    configured: false,
-    dataDirMatches: false,
-    commandValid: false,
-    spaceSafe: true,
-    mode: null,
-    error: null,
-  };
-  if (!base.configExists) return base;
+async function validClientInbox(inboxDir, expected, dataDir) {
+  if (expected && inboxDir !== expected) return false;
+  if (!inboxDir) return true;
+  const inbox = await verifySafeDirectory(inboxDir, false).catch(() => null);
+  if (!inbox || isOverlappingDirectory(inbox, dataDir)) return false;
+  return !isOverlappingDirectory(inbox, root);
+}
 
+function clientEnvironment(record) {
+  if (record.disabled) throw new Error('FolioWeave is disabled in this client.');
+  if (!isObject(record.env)) throw new Error('Invalid client environment.');
+  const inbox = record.env.FOLIOWEAVE_INBOX_DIR;
+  if (inbox !== undefined && typeof inbox !== 'string') throw new Error('Invalid client inbox setting.');
+  return record.env;
+}
+
+export async function inspectMcpClientStatus(client, configPath, expectedDataDir, expected = {}) {
+  const base = {
+    client, configPath, configExists: existsSync(configPath), configured: false,
+    dataDirMatches: false, commandValid: false, spaceSafe: true, mode: null,
+    inboxDir: null, inboxValid: true, error: null,
+  };
   try {
-    const st = await lstat(configPath);
-    if (st.isSymbolicLink() || !st.isFile()) return { ...base, error: 'Config path is a symlink or non-regular file.' };
-    const record = parseClientMcpRecord(client, await readFile(configPath, 'utf8'));
+    const raw = await readConfig(configPath);
+    if (raw === null) return base;
+    const record = parseClientMcpRecord(client, raw);
     if (!record.configured) return base;
-    const args = Array.isArray(record.args) ? record.args : [];
-    const env = record.env ?? {};
+    const env = clientEnvironment(record);
+    const inboxDir = env.FOLIOWEAVE_INBOX_DIR ?? null;
+    const inboxValid = await validClientInbox(inboxDir, expected.inboxDir, expectedDataDir);
     return {
       ...base,
       configured: true,
       dataDirMatches: env.FOLIOWEAVE_DATA_DIR === expectedDataDir,
-      commandValid: validateMcpLaunchCommand(record.command, args),
+      commandValid: await validateMcpLaunchCommand(record, expectedDataDir, expected),
       spaceSafe: !/\s/.test(record.command ?? ''),
       mode: resolveConfiguredMode(env),
+      inboxDir, inboxValid,
     };
   } catch (error) {
     return { ...base, error: error instanceof Error ? error.message : String(error) };
@@ -521,7 +514,6 @@ export async function installSkillsToClientDirs(options) {
       if (!existsSync(src)) continue;
       const destFile = join(targetRoot, skillName, 'SKILL.md');
       if (!dryRun) {
-        await mkdir(dirname(destFile), { recursive: true, mode: 0o755 });
         await atomicWriteFileWithBackup(destFile, await readFile(src, 'utf8'), 0o644);
       }
       installed.push(destFile);
@@ -532,26 +524,39 @@ export async function installSkillsToClientDirs(options) {
 
 async function removeCodexMcpEntry(cfgPath, raw, dryRun) {
   const cleaned = removeCodexFolioweaveSections(raw);
-  const next = cleaned ? `${cleaned}\n` : '';
-  if (next === raw) return false;
-  if (!dryRun) await atomicWriteFileWithBackup(cfgPath, next, 0o600);
+  if (cleaned === raw) return false;
+  if (!dryRun) await atomicWriteFileWithBackup(cfgPath, cleaned, 0o600, raw);
   return true;
 }
 
 async function removeJsonMcpEntry(cfgPath, raw, dryRun) {
-  const parsed = JSON.parse(raw);
+  const parsed = parseClaudeConfig(raw);
   if (!parsed?.mcpServers || !Object.hasOwn(parsed.mcpServers, 'folioweave')) return false;
   delete parsed.mcpServers.folioweave;
-  if (!dryRun) await atomicWriteFileWithBackup(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`, 0o600);
+  if (!dryRun) await atomicWriteFileWithBackup(cfgPath, `${JSON.stringify(parsed, null, 2)}\n`, 0o600, raw);
   return true;
 }
 
 export async function removeFolioWeaveMcpEntry(client, cfgPath, dryRun) {
-  if (!existsSync(cfgPath)) return false;
-  const raw = await readFile(cfgPath, 'utf8');
+  const raw = await readConfig(cfgPath);
+  if (raw === null) return false;
   return client === 'codex'
     ? removeCodexMcpEntry(cfgPath, raw, dryRun)
     : removeJsonMcpEntry(cfgPath, raw, dryRun);
+}
+
+async function removeManagedSkill(dir, skillName, dryRun) {
+  const installed = join(dir, 'SKILL.md');
+  const content = await readConfig(installed);
+  if (content === null) return false;
+  const source = join(root, 'skills', skillName, 'SKILL.md');
+  if (!existsSync(source) || content !== await readFile(source, 'utf8')) return false;
+  if (dryRun) return true;
+  await rm(installed);
+  await rmdir(dir).catch((error) => {
+    if (error.code !== 'ENOTEMPTY') throw error;
+  });
+  return true;
 }
 
 export async function removeManagedSkillDirs(roots, dryRun) {
@@ -559,9 +564,7 @@ export async function removeManagedSkillDirs(roots, dryRun) {
   for (const skillRoot of roots) {
     for (const skillName of MANAGED_SKILL_NAMES) {
       const dir = join(skillRoot, skillName);
-      if (!existsSync(dir)) continue;
-      if (!dryRun) await rm(dir, { recursive: true, force: true });
-      removed.push(dir);
+      if (await removeManagedSkill(dir, skillName, dryRun)) removed.push(dir);
     }
   }
   return removed;

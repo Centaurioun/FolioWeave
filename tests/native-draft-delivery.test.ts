@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import JSZip from 'jszip';
-import { restoreDownloadedDelivery } from '../src/server/native-issue-delivery.ts';
+import { restoreDownloadedDelivery, verifyDualRootOfflinePackage } from '../src/server/native-issue-delivery.ts';
 import { writeNativeDraftDelivery, type NativeDraftLink } from '../src/server/production/native-draft-delivery.ts';
 import type { NativeStageRecord } from '../src/server/production/neon106/native-run-stages.ts';
 
@@ -37,11 +37,14 @@ async function syntheticDraft(t: TestContext, revised = false, withLinks = true)
       links.push({ name, sha256, sizeBytes: bytes.length, mtimeMs });
     }
   }
+  // Use the production proof's placement order, including reuse of the first link.
+  const placements = [...links, ...links.slice(0, 1)].map(({ name, sha256, sizeBytes }) => ({ name, sha256, sizeBytes }));
   const proof: NativeStageRecord = {
     stage: revised ? 'three_way_revision' : 'native_proof_render',
     status: 'completed', updatedAt: new Date().toISOString(), digest: sha('synthetic-stage'),
     derivativeInddPath: indd, derivativeInddSha256: sha(inddBytes), reopenVerified: true,
-    pdfProofPath: pdf, pdfProofSha256: sha(pdfBytes), pageCount: 1, draftLinksSha256: sha(JSON.stringify(links)),
+    pdfProofPath: pdf, pdfProofSha256: sha(pdfBytes), pageCount: 1,
+    draftLinksSha256: sha(JSON.stringify(['native-draft-links-v1', placements, links])),
     proofPages: [{ pageNumber: 1, pageLabel: null, pngSha256: sha('synthetic-page'), widthPx: 1, heightPx: 1, dpi: 150 }],
     ...(revised ? {
       tocConvergence: { converged: true, iterations: 1, maxIterations: 1, tocEntriesCount: 0, mismatchedFolios: [], blankUnexpectedPages: [] },
@@ -52,7 +55,7 @@ async function syntheticDraft(t: TestContext, revised = false, withLinks = true)
       },
     } : {}),
   };
-  return { root, runRef, proof, links, dir, indd, pdf };
+  return { root, runRef, proof, links, placementNames: placements.map(row => row.name), dir, indd, pdf };
 }
 
 test('draft ZIP restores exact proof bytes and dated planned and fixed links without granting print or relocation approval', async t => {
@@ -95,6 +98,11 @@ test('draft ZIP restores exact proof bytes and dated planned and fixed links wit
   assert.equal(manifest.runId, undefined);
   assert.equal(manifest.proofDigest, input.proof.digest);
   assert.equal(manifest.draftLinksSha256, input.proof.draftLinksSha256);
+  assert.equal(result.manifestSha256, sha(raw));
+  assert.equal(restored.manifestSha256, result.manifestSha256);
+  assert.equal(restored.placementInventoryVerified, true);
+  assert.equal(restored.placementCount, 3);
+  assert.deepEqual(manifest.placementNames, input.placementNames);
   assert.deepEqual(manifest.linkInventory, [...input.links].sort((a, b) => a.name < b.name ? -1 : 1));
 });
 
@@ -104,6 +112,7 @@ test('a revised draft without links uses only its own attempt and requires revis
   const restored = await restoreDownloadedDelivery(result.path, result.sha256, { destinationParent: input.root });
   assert.equal(restored.verifiedEntries, 3);
   assert.equal(restored.datedLinks, 0);
+  assert.equal(restored.placementCount, 0);
   assert.equal(sha(await readFile(join(restored.root, basename(input.indd)))), input.proof.derivativeInddSha256);
   input.proof.threeWayRevision!.revisedInddSha256 = sha('other');
   await assert.rejects(writeNativeDraftDelivery(input), /NATIVE_DRAFT_PROOF_INCOMPLETE/);
@@ -130,6 +139,72 @@ test('draft packaging rejects incomplete, stale or cross-attempt evidence and al
   await writeFile(join(input.dir, 'Links', 'unknown.png'), 'outside-plan');
   await assert.rejects(writeNativeDraftDelivery(input), /NATIVE_DRAFT_LINK_SCOPE_CHANGED/);
   assert.equal((await readdir(input.dir)).some(file => file.endsWith('.zip')), false);
+});
+
+test('ordered placement evidence and the independent manifest pin reject otherwise valid ZIP changes', async t => {
+  const input = await syntheticDraft(t);
+  const [first, second] = input.placementNames;
+  for (const placementNames of [[first, second], [second, first, first], [first], [first, 'Links/unknown.jpg']]) {
+    await assert.rejects(writeNativeDraftDelivery({ ...input, placementNames }), /NATIVE_DRAFT_LINK_CHANGED/);
+  }
+  const output = await writeNativeDraftDelivery(input);
+  await assert.rejects(restoreDownloadedDelivery(output.path, output.sha256, {
+    destinationParent: input.root, expectedManifestSha256: sha('other'),
+  }), /DELIVERY_MANIFEST_CHANGED/);
+  const zip = await JSZip.loadAsync(await readFile(output.path));
+  const manifest = JSON.parse(await zip.file('manifest.json')!.async('string'));
+  for (const kind of ['omit', 'reorder', 'unknown', 'digest', 'date', 'duplicate-key', 'legacy']) {
+    const data = structuredClone(manifest);
+    if (kind === 'omit') data.placementNames.pop();
+    if (kind === 'reorder') data.placementNames = [second, first, first];
+    if (kind === 'unknown') data.placementNames[0] = 'Links/extra.jpg';
+    if (kind === 'digest') data.draftLinksSha256 = sha('other');
+    if (kind === 'date') data.linkInventory[0].mtimeMs -= 2000;
+    if (kind === 'legacy') {
+      delete data.placementNames;
+      data.schemaVersion = '1.0.0';
+    }
+    const json = JSON.stringify(data);
+    zip.file('manifest.json', kind === 'duplicate-key' ? '{"printReady":true,' + json.slice(1) : json);
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+    const changed = join(input.root, kind + '.zip');
+    await writeFile(changed, bytes, { mode: 0o600 });
+    const extract = () => restoreDownloadedDelivery(changed, sha(bytes), { destinationParent: input.root });
+    if (kind !== 'legacy') await assert.rejects(extract, kind);
+    else {
+      const legacy = await extract();
+      assert.equal(legacy.placementInventoryVerified, false);
+      assert.equal(legacy.placementCount, null);
+      await assert.rejects(restoreDownloadedDelivery(changed, sha(bytes), {
+        destinationParent: input.root, expectedManifestSha256: output.manifestSha256,
+      }), /DELIVERY_MANIFEST_CHANGED/);
+    }
+  }
+});
+
+test('dual offline extraction requires independent parents and leaves no partial output on failure', async t => {
+  const input = await syntheticDraft(t);
+  const output = await writeNativeDraftDelivery(input);
+  const packagePath = join(input.root, 'offline.zip');
+  await rename(output.path, packagePath);
+  await rm(input.dir, { recursive: true });
+  const rootParentA = join(input.root, 'a');
+  const rootParentB = join(input.root, 'b');
+  await mkdir(rootParentA, { mode: 0o700 });
+  const options = { packagePath, expectedSha256: output.sha256, rootParentA, rootParentB };
+  await assert.rejects(verifyDualRootOfflinePackage({ ...options, rootParentB: rootParentA }), /DUAL_ROOT_SEPARATION_REQUIRED/);
+  await assert.rejects(verifyDualRootOfflinePackage(options));
+  assert.deepEqual(await readdir(rootParentA), []);
+  await mkdir(rootParentB, { mode: 0o700 });
+  await chmod(rootParentB, 0o755);
+  await assert.rejects(verifyDualRootOfflinePackage(options), /INVALID_RESTORE_PARENT/);
+  assert.deepEqual(await readdir(rootParentA), []);
+  await chmod(rootParentB, 0o700);
+  const restored = await verifyDualRootOfflinePackage(options);
+  assert.equal(restored.relocationVerified, false);
+  assert.equal(restored.projectRestoreCompleted, false);
+  assert.equal(restored.assetCount, 2);
+  assert.deepEqual(restored.assetExtensions, ['jpg', 'pdf']);
 });
 
 test('unsafe directories, linked artifacts and existing archive changes fail closed without replacement', async t => {
