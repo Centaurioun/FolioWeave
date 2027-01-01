@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
-import { link, lstat, mkdir, open, unlink, type FileHandle } from 'node:fs/promises';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -15,7 +15,18 @@ import {
 import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { withStoreWriterLock, type StoreWriterLockErrorMessages } from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
+
+const NATIVE_JOB_WRITER_LOCK_ERRORS: StoreWriterLockErrorMessages = {
+  unsafe: 'Native job store writer lock is not private and regular',
+  unavailable: 'Native job store writer lock is held; single-process writer required',
+  unreadable: 'Native job store writer lock is unreadable; writes are blocked',
+  invalid: 'Native job store writer lock has invalid owner; writes are blocked',
+  unverifiable: 'Native job store writer lock owner cannot be verified; writes are blocked',
+  held: 'Native job store writer lock is held by a live process',
+  emptyTimeout: 'Native job store writer lock has invalid owner; writes are blocked',
+};
 const BIND_SERVER_WRITER_FENCE = Symbol('bind server writer fence');
 
 const ZERO_DIGEST = '0'.repeat(64);
@@ -69,6 +80,7 @@ export interface NativeJobStoreOptions {
   snapshotEvery?: number;
   fault?: (point: string) => void | Promise<void>;
   fenceToken?: WriterFenceToken;
+  lockTimeoutMs?: number;
 }
 
 export class IdempotencyConflictError extends Error {
@@ -479,6 +491,7 @@ export class NativeJobStore {
     const line = `${JSON.stringify(event)}\n`;
     assertWriterFenceToken(this.options.fenceToken);
     await this.withWriterLock(async () => {
+      await this.options.fault?.('writer-lock-acquired');
       await this.assertJournalHeadMatchesMemory();
       const journalPath = path.join(this.root, 'jobs.journal');
       await fencedAppendJournalLine({
@@ -508,18 +521,18 @@ export class NativeJobStore {
     return DiskEventSchema.parse({ ...base, digest: hash(canonicalJson(base)) });
   }
 
-  private async withWriterLock<T>(work: () => Promise<T>): Promise<T> {
-    const lockPath = path.join(this.root, 'jobs.writer-lock');
-    const lock = await acquireWriterLock(lockPath);
-    try {
-      return await work();
-    } finally {
-      try {
-        await unlinkOwnedLock(lockPath, lock);
-      } finally {
-        await lock.handle.close().catch(() => undefined);
-      }
-    }
+  private async withWriterLock<T>(action: () => Promise<T>): Promise<T> {
+    return withStoreWriterLock(
+      {
+        lockPath: path.join(this.root, 'jobs.writer-lock'),
+        fenceToken: this.options.fenceToken,
+        lockTimeoutMs: this.options.lockTimeoutMs ?? 300,
+        ensureParentDir: false,
+        waitWhileHeld: false,
+        errors: NATIVE_JOB_WRITER_LOCK_ERRORS,
+      },
+      action,
+    );
   }
 
   private applyEvent(event: DiskEvent): void {
@@ -898,90 +911,7 @@ function isValidHostChannelSessionUpdate(before: NativeJobRecord['hostChannelSes
 function canonicalJobs(jobs: NativeJobRecord[]): string {
   return JSON.stringify([...jobs].sort((a, b) => a.jobId.localeCompare(b.jobId)));
 }
-type PublishedWriterLock = { readonly handle: FileHandle; readonly dev: number; readonly ino: number };
-function isMissingProcessError(probeError: unknown): boolean {
-  return typeof probeError === 'object' && probeError !== null && 'code' in probeError && probeError.code === 'ESRCH';
-}
-
-function assertProcessNotRunning(ownerPid: number): void {
-  try {
-    process.kill(ownerPid, 0);
-    throw new Error('Native job store writer lock is held by a live process');
-  } catch (probeError) {
-    if (probeError instanceof Error && probeError.message.includes('held by a live process')) throw probeError;
-    if (!isMissingProcessError(probeError)) {
-      throw new Error('Cannot verify writer lock owner; writes are blocked');
-    }
-  }
-}
-
-async function inspectWriterLock(lockPath: string): Promise<{ rawText: string; dev: number; ino: number } | null> {
-  const unreadable = 'Native job store writer lock is unreadable; writes are blocked';
-  let handle: FileHandle;
-  try {
-    handle = await open(lockPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-  } catch (error) {
-    if (isMissing(error)) return null;
-    throw new Error(unreadable);
-  }
-  try {
-    const stat = await handle.stat();
-    if (stat.nlink === 0) return null;
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error(unreadable);
-    if (stat.nlink > 2) throw new Error(unreadable);
-    return { rawText: await handle.readFile('utf8'), dev: stat.dev, ino: stat.ino };
-  } catch { throw new Error(unreadable); }
-  finally { await handle.close().catch(() => undefined); }
-}
-async function clearStaleWriterLock(lockPath: string): Promise<void> {
-  const inspected = await inspectWriterLock(lockPath);
-  if (!inspected) return;
-  const ownerPid = Number(inspected.rawText.trim());
-  if (!Number.isSafeInteger(ownerPid) || ownerPid <= 0) throw new Error('Native job store writer lock has invalid owner; writes are blocked');
-  assertProcessNotRunning(ownerPid);
-  await unlinkOwnedLock(lockPath, inspected);
-}
-async function publishWriterLock(lockPath: string): Promise<PublishedWriterLock> {
-  const tempPath = path.join(path.dirname(lockPath), `.${path.basename(lockPath)}.tmp.${process.pid}.${randomUUID()}`);
-  let handle: FileHandle | undefined;
-  let published = false;
-  try {
-    handle = await open(tempPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
-    const stat = await handle.stat();
-    if (!isPrivateRegularFile(stat)) throw new Error('Native job store lock file is not private and regular');
-    await handle.writeFile(`${process.pid}\n`);
-    await handle.sync();
-    await link(tempPath, lockPath);
-    published = true;
-    return { handle, dev: stat.dev, ino: stat.ino };
-  } catch (error) {
-    if (!published && handle) await handle.close().catch(() => undefined);
-    throw error;
-  } finally { await unlink(tempPath).catch(() => undefined); }
-}
-async function acquireWriterLock(lockPath: string): Promise<PublishedWriterLock> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try { return await publishWriterLock(lockPath); }
-    catch (error) {
-      if (attempt > 0 || !isAlreadyExists(error)) throw new Error('Native job store writer lock is held; single-process writer required');
-      await clearStaleWriterLock(lockPath);
-    }
-  }
-  throw new Error('Unable to acquire native job writer lock');
-}
-function isAlreadyExists(error: unknown): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST'; }
-export async function unlinkOwnedLock(lockPath: string, expected: { dev: number; ino: number }): Promise<boolean> {
-  try {
-    const current = await lstat(lockPath);
-    if (!current.isFile() || current.isSymbolicLink()) return false;
-    if (!hasSameDevInode(current, expected)) return false;
-    await unlink(lockPath);
-    return true;
-  } catch (error) {
-    if (isMissing(error)) return false;
-    throw error;
-  }
-}
+export { unlinkIfSameInode as unlinkOwnedLock } from './store-writer-lock.ts';
 
 export function bindNativeJobStoreWriterFence(store: NativeJobStore, token: WriterFenceToken): void {
   if (!(store instanceof NativeJobStore)) throw new Error('PROJECT_WRITER_STORE_FENCE_BINDING_MISMATCH');

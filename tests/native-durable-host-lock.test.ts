@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,14 @@ import {
   type HostLockEscalationDiagnostics,
   type HostLockPayload,
 } from '../packages/native-bridge/src/durable-host-lock.ts';
+import { executeGoalATask02NativeExperiment } from '../packages/native-bridge/src/appleevent-runner.ts';
+import { NativeHostLock } from '../packages/native-bridge/src/host-lock.ts';
 import { DEFAULT_INDESIGN_APP_NAME } from '../packages/native-bridge/src/r04/runner-types.ts';
+import {
+  DurableRecoveryStore,
+  reconcileJob,
+  releaseReconciledHostLock,
+} from '../packages/native-bridge/src/recovery-engine.ts';
 
 test('reserved host identity is exact and a live owner cannot be recovered', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'fw-prebound-lock-test-'));
@@ -66,28 +73,133 @@ test('Durable Host Lock: basic acquire, heartbeat, and release', async () => {
   }
 });
 
-test('Durable Host Lock: workspace roots still resolve to one machine-wide path', () => {
-  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), resolveMachineWideLockFilePath());
-  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), resolveMachineWideLockFilePath());
+test('Durable Host Lock: workspace roots still resolve to COORDINATED_HOST_LOCK_PATH', () => {
+  assert.equal(resolveMachineWideLockFilePath(), COORDINATED_HOST_LOCK_PATH);
+  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), COORDINATED_HOST_LOCK_PATH);
+  assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), COORDINATED_HOST_LOCK_PATH);
 });
 
-test('Durable Host Lock: configured environment path is canonical across workspaces and acquisition', async () => {
-  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-configured-'));
-  const configuredPath = path.join(tempDir, 'canonical-machine.lock');
-  const previous = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = configuredPath;
+test('Durable Host Lock: ignores TMPDIR and FOLIOWEAVE_HOST_LOCK_PATH for default lock resolution', () => {
+  const previousTmpDir = process.env.TMPDIR;
+  const previousHostLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  process.env.TMPDIR = '/var/folders/xx/T/';
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = '/tmp/override-should-be-ignored/custom.lock';
   try {
-    assert.equal(resolveMachineWideLockFilePath(), configuredPath);
-    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), configuredPath);
-    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), configuredPath);
-    const handle = await acquireDurableHostLock('configured-path-job', {
-      workspaceRoot: '/tmp/worktree-one', heartbeatIntervalMs: 0,
-    });
-    assert.equal(handle.lockFilePath, configuredPath);
-    await handle.release();
+    assert.equal(resolveMachineWideLockFilePath(), COORDINATED_HOST_LOCK_PATH);
+    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-one'), COORDINATED_HOST_LOCK_PATH);
+    assert.equal(resolveDefaultLockFilePath('/tmp/worktree-two'), COORDINATED_HOST_LOCK_PATH);
   } finally {
-    if (previous === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = previous;
+    if (previousTmpDir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpDir;
+    if (previousHostLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = previousHostLockPath;
+  }
+});
+
+test('Durable Host Lock: default NativeHostLock.inspect, recovery helpers, and experiment CLI observe COORDINATED_HOST_LOCK_PATH', async () => {
+  const previousTmpDir = process.env.TMPDIR;
+  const previousHostLockPath = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const tempRoot = await mkdtemp(path.join(await realpath(tmpdir()), 'fw-default-lock-verify-'));
+  const expRunId = `default-lock-conflict-${Date.now().toString(16)}`;
+  const expOutputDir = path.join(process.cwd(), '.local', 'artifacts', 'goal-a', 'task-02', expRunId);
+
+  process.env.TMPDIR = '/var/folders/xx/T/';
+  process.env.FOLIOWEAVE_HOST_LOCK_PATH = path.join(tempRoot, 'ignored-override.lock');
+
+  try {
+    // 1. Active coordinated lock is observed by default NativeHostLock.inspect()
+    const activeHandle = await acquireDurableHostLock('coord-active-job', {
+      lockFilePath: COORDINATED_HOST_LOCK_PATH,
+      heartbeatIntervalMs: 0,
+    });
+    try {
+      const status = await new NativeHostLock().inspect();
+      assert.equal(status.locked, true);
+      assert.equal(status.payload?.jobId, 'coord-active-job');
+      assert.equal(status.payload?.lockId, activeHandle.payload.lockId);
+
+      // Default executeGoalATask02NativeExperiment without lockFilePath must fail closed before invoking runner
+      let runnerCalls = 0;
+      await assert.rejects(
+        () => executeGoalATask02NativeExperiment({
+          runId: expRunId,
+          outputDir: expOutputDir,
+          runner: async () => {
+            runnerCalls += 1;
+            throw new Error('runner must not be called while coordinated lock is held');
+          },
+        }),
+        HostLockConflictError,
+      );
+      assert.equal(runnerCalls, 0);
+    } finally {
+      await activeHandle.release();
+    }
+
+    // 2. Default reconcileJob and releaseReconciledHostLock (without options.lockFilePath)
+    //    read and release a stopped lock at COORDINATED_HOST_LOCK_PATH.
+    const recoveryStore = new DurableRecoveryStore(path.join(tempRoot, 'recovery-store'));
+    const stoppedJobId = `coord-stopped-job-${Date.now().toString(16)}`;
+    const stoppedHandle = await acquireDurableHostLock(stoppedJobId, {
+      lockFilePath: COORDINATED_HOST_LOCK_PATH,
+      heartbeatIntervalMs: 0,
+    });
+    const stoppedLockId = stoppedHandle.payload.lockId;
+    await recoveryStore.recordTransition(stoppedJobId, 'PENDING', {
+      hostLockId: stoppedLockId,
+      runDir: path.join(tempRoot, 'run-dir'),
+    });
+    await recoveryStore.recordTransition(stoppedJobId, 'ACQUIRED', {
+      hostLockId: stoppedLockId,
+    });
+    // Simulate a stopped owner PID on disk while preserving the reserved lock
+    const stoppedPayload: HostLockPayload = {
+      ...stoppedHandle.payload,
+      pid: 99999999,
+    };
+    await writeFile(COORDINATED_HOST_LOCK_PATH, `${JSON.stringify(stoppedPayload, null, 2)}\n`, 'utf8');
+
+    const reconciled = await reconcileJob(stoppedJobId, { recoveryStore });
+    assert.equal(reconciled.status, 'reconciled-failure-cleaned', JSON.stringify(reconciled.details));
+    assert.equal(reconciled.canReclaimLock, true);
+
+    const releaseOutcome = await releaseReconciledHostLock(stoppedJobId, stoppedLockId, { recoveryStore });
+    assert.equal(releaseOutcome.released, true);
+
+    const postReleaseStatus = await new NativeHostLock().inspect();
+    assert.equal(postReleaseStatus.locked, false);
+  } finally {
+    await unlink(COORDINATED_HOST_LOCK_PATH).catch(() => undefined);
+    await rm(expOutputDir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+    if (previousTmpDir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpDir;
+    if (previousHostLockPath === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = previousHostLockPath;
+  }
+});
+
+test('Durable Host Lock: explicit options.lockFilePath stays isolated without touching COORDINATED_HOST_LOCK_PATH', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'fw-lock-isolated-'));
+  const isolatedLockPath = path.join(tempDir, 'isolated.lock');
+  await unlink(COORDINATED_HOST_LOCK_PATH).catch(() => undefined);
+  try {
+    const handle = await acquireDurableHostLock('isolated-job', {
+      lockFilePath: isolatedLockPath,
+      heartbeatIntervalMs: 0,
+    });
+    try {
+      assert.equal(handle.lockFilePath, isolatedLockPath);
+      const isolatedStatus = await new NativeHostLock({ lockFilePath: isolatedLockPath }).inspect();
+      assert.equal(isolatedStatus.locked, true);
+      assert.equal(isolatedStatus.payload?.jobId, 'isolated-job');
+
+      const coordinatedStatus = await new NativeHostLock().inspect();
+      assert.equal(coordinatedStatus.locked, false);
+    } finally {
+      await handle.release();
+    }
+  } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
 });

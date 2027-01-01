@@ -35,6 +35,7 @@ export interface ContentLedgerOptions {
   maxSingleEntryUncompressedBytes?: number;
   maxEntries?: number;
   maxCompressionRatio?: number;
+  maxXmlDepth?: number;
 }
 
 type InlineStyle = { bold: boolean; italic: boolean; underline: boolean; characterStyle: string | null };
@@ -505,9 +506,10 @@ export function buildDocxContentLedgerFromEntries(
   const entries = archive.entries as ArchiveEntries;
   const partPath = 'word/document.xml';
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  const rels = parseRelationships(entries, partPath);
+  const rels = parseRelationships(entries, partPath, options.maxXmlDepth);
+  const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
   const document = (archive.parsedDocumentXml ??
-    parseDocxDocumentBody(scanArchiveXmlEntries(entries))) as XmlNode[];
+    parseDocxDocumentBody(scanArchiveXmlEntries(entries, xmlOptions), xmlOptions)) as XmlNode[];
   const body = findDocumentBody(document);
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
   const unsupported: ContentLedgerUnsupportedEntry[] = [];
@@ -556,7 +558,8 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   };
   const { entries } = await loadAndValidateZipArchive(buffer, limits, { copyStoreEntries: false });
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  const parsedDocumentXml = parseDocxDocumentBody(scanArchiveXmlEntries(entries));
+  const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
+  const parsedDocumentXml = parseDocxDocumentBody(scanArchiveXmlEntries(entries, xmlOptions), xmlOptions);
   return buildDocxContentLedgerFromEntries(
     { entries, parsedDocumentXml, sourceBytesSha256: digest(buffer), byteLength: buffer.length },
     options,

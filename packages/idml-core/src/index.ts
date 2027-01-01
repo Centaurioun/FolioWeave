@@ -54,6 +54,7 @@ export {
   MAX_SUPPORTED_XML_DEPTH,
   decodeAndValidateXmlBuffer,
   decodeAndValidateXmlDocument,
+  decodeXmlBuffer,
   detectAndDecodeXmlBuffer,
   getXmlSecurityGateMetrics,
   isValidatedXmlDocument,

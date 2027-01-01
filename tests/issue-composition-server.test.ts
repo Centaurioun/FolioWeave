@@ -270,7 +270,9 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(singleResponse.status, 201, await singleResponse.clone().text());
   const singleBody = await singleResponse.json() as { composition: { compositionId: string; derivativeSha256: string }; idmlDownloadUrl: string };
   assert.match(singleBody.composition.derivativeSha256, /^[a-f0-9]{64}$/);
-  const singleDerivative = Buffer.from(await (await fetch(`${target.baseUrl}${singleBody.idmlDownloadUrl}`)).arrayBuffer());
+  const singleDerivative = Buffer.from(await (await fetch(`${target.baseUrl}${singleBody.idmlDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  })).arrayBuffer());
   const singleZip = await JSZip.loadAsync(singleDerivative);
   const singleStory = await singleZip.file(stories[0]!.filePath)!.async('string');
   assert.ok(singleStory.includes(imported[0]!.article!.segments[0]!.text));
@@ -293,7 +295,9 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   assert.equal(body.job.mode, 'compose-idml');
   assert.deepEqual(body.composition.articles.map((item) => item.targetStoryId), stories.map((item) => item.storyId));
 
-  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`);
+  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(downloaded.status, 200);
   assert.match(downloaded.headers.get('content-type') ?? '', /application\/vnd\.adobe\.indesign-idml-package/);
   assert.match(downloaded.headers.get('content-disposition') ?? '', /\.idml/);
@@ -314,7 +318,9 @@ test('three-article Composer API writes one derivative, reopens after restart, a
   const sourceOrphan = await sourceZip.file('Stories/Story_batch_orphan.xml')!.async('nodebuffer');
   assert.deepEqual(sourceOutputOrphan, sourceOrphan);
 
-  const qcResponse = await fetch(`${target.baseUrl}${body.qcDownloadUrl}`);
+  const qcResponse = await fetch(`${target.baseUrl}${body.qcDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(qcResponse.status, 200);
   const qcJson = await qcResponse.json() as { classification: string; articles: Array<{ targetStoryId: string }>; nativeCompatibility: string; structuralValidationReport: { status: string; outputSha256: string; verifiedStories: string[]; sourceBytesPreserved: boolean } };
   assert.equal(qcJson.classification, 'structurally-composed');
@@ -549,7 +555,9 @@ test('Ruling 24 overflow-safe composition runs through the application route wit
   assert.equal(body.composition.producerBinding.paragraphCount, 20);
   assert.equal(body.composition.producerBinding.characterCount, 9504);
 
-  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`);
+  const downloaded = await fetch(`${target.baseUrl}${body.idmlDownloadUrl}`, {
+    headers: { Origin: target.baseUrl, 'Sec-Fetch-Site': 'same-origin' },
+  });
   assert.equal(downloaded.status, 200);
   const output = Buffer.from(await downloaded.arrayBuffer());
   assert.equal(createHash('sha256').update(output).digest('hex'), body.composition.derivativeSha256);

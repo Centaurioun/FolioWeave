@@ -71,6 +71,8 @@ import {
 import { createFakePopplerBinaries } from './helpers/fake-poppler-binaries.ts';
 
 
+let activeTestLockFilePath: string | undefined;
+
 // Validation-only cases receive a runner that fails closed if reached.
 const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPipeline>[0]) =>
   syntheticPipeline({
@@ -78,6 +80,9 @@ const executeNativePublishingPipeline = (request: Parameters<typeof syntheticPip
     options: {
       ...request.options,
       runner: request.options?.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+      ...(activeTestLockFilePath
+        ? { durableLockOptions: { ...request.options?.durableLockOptions, lockFilePath: request.options?.durableLockOptions?.lockFilePath ?? activeTestLockFilePath } }
+        : {}),
     },
   });
 
@@ -106,27 +111,44 @@ const verifySyntheticNativeClaim: NonNullable<Parameters<typeof runNativePublish
 };
 
 type CliOptions = NonNullable<Parameters<typeof runNativePublishingCliImpl>[1]>;
+
+const defaultUnconfiguredSyntheticRunner: NonNullable<CliOptions['runner']> = async () => {
+  throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED');
+};
+
+function readCliFlagValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+
+async function resolveCliJobLifecycleHooks(
+  args: string[],
+  existingHooks: CliOptions['jobLifecycleHooks'],
+): Promise<CliOptions['jobLifecycleHooks']> {
+  if (existingHooks) return existingHooks;
+  const dataRoot = readCliFlagValue(args, '--data-root');
+  const jobsDir = readCliFlagValue(args, '--jobs-dir')
+    ?? (dataRoot ? path.join(dataRoot, 'native-jobs-v1') : undefined);
+  if (!jobsDir) return undefined;
+  const jobs = new NativeJobStore(jobsDir);
+  await jobs.load();
+  return createDurableJobLifecycleHooks(jobs);
+}
+
+function resolveActiveLockFileOption(explicitLockFilePath?: string): { lockFilePath?: string } {
+  return activeTestLockFilePath && !explicitLockFilePath
+    ? { lockFilePath: activeTestLockFilePath }
+    : {};
+}
+
 const runNativePublishingCli = async (args: string[], options: CliOptions) => {
-  const valueAfter = (flag: string) => {
-    const index = args.indexOf(flag);
-    return index >= 0 ? args[index + 1] : undefined;
-  };
-  let jobLifecycleHooks = options.jobLifecycleHooks;
-  if (!jobLifecycleHooks) {
-    const jobsDir = valueAfter('--jobs-dir') ?? (valueAfter('--data-root')
-      ? path.join(valueAfter('--data-root')!, 'native-jobs-v1')
-      : undefined);
-    if (jobsDir) {
-      const jobs = new NativeJobStore(jobsDir);
-      await jobs.load();
-      jobLifecycleHooks = createDurableJobLifecycleHooks(jobs);
-    }
-  }
+  const jobLifecycleHooks = await resolveCliJobLifecycleHooks(args, options.jobLifecycleHooks);
   return runNativePublishingCliImpl(args, {
     ...options,
-    runner: options.runner ?? (async () => { throw new Error('SYNTHETIC_TEST_RUNNER_NOT_CONFIGURED'); }),
+    runner: options.runner ?? defaultUnconfiguredSyntheticRunner,
     admissionClaimVerifier: verifySyntheticNativeClaim,
     ...(jobLifecycleHooks ? { jobLifecycleHooks } : {}),
+    ...resolveActiveLockFileOption(options.lockFilePath),
   });
 };
 
@@ -327,15 +349,14 @@ async function setupR13QualificationHarness(
     faults: options?.faults,
   });
 
-  const prevLockEnv = process.env.FOLIOWEAVE_HOST_LOCK_PATH;
+  const prevLockPath = activeTestLockFilePath;
   const prevHmacEnv = process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
-  process.env.FOLIOWEAVE_HOST_LOCK_PATH = lockPath;
+  activeTestLockFilePath = lockPath;
   process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = APPROVAL_KEY;
 
   t.after(async () => {
     host.cleanup();
-    if (prevLockEnv === undefined) delete process.env.FOLIOWEAVE_HOST_LOCK_PATH;
-    else process.env.FOLIOWEAVE_HOST_LOCK_PATH = prevLockEnv;
+    activeTestLockFilePath = prevLockPath;
     if (prevHmacEnv === undefined) delete process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY;
     else process.env.FOLIOWEAVE_APPROVAL_HMAC_KEY = prevHmacEnv;
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
