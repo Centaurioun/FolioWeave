@@ -469,15 +469,30 @@ function hasExpectedMismatch(
   return Boolean(expected && Object.hasOwn(expected, key) && (actual ?? null) !== (expected[key] ?? null));
 }
 
+function buildBaselineParagraphIndexMap(
+  baseline: readonly ThreeWayRetouchedParagraph[],
+): Map<number, ThreeWayRetouchedParagraph> {
+  const byParagraphIndex = new Map<number, ThreeWayRetouchedParagraph>();
+  for (const entry of baseline) {
+    if (!byParagraphIndex.has(entry.paragraphIndex)) {
+      byParagraphIndex.set(entry.paragraphIndex, entry);
+    }
+  }
+  return byParagraphIndex;
+}
+
 function detectLayoutStyleRetouch(
   input: ThreeWayMergeInput,
   sourceBlockId: string,
   origOrderIndex: number,
   retouched: ThreeWayRetouchedParagraph | null,
+  baselineByParagraphIndex?: ReadonlyMap<number, ThreeWayRetouchedParagraph>,
 ): boolean {
   if (!retouched) return false;
   const baseMatch =
-    input.baseline?.find((b) => b.paragraphIndex === origOrderIndex) ?? input.baseline?.[origOrderIndex];
+    (baselineByParagraphIndex
+      ? baselineByParagraphIndex.get(origOrderIndex)
+      : input.baseline?.find((b) => b.paragraphIndex === origOrderIndex)) ?? input.baseline?.[origOrderIndex];
   if (baseMatch && STYLE_DIFF_KEYS.some((k) => (retouched[k] ?? null) !== (baseMatch[k] ?? null))) return true;
   if (hasExpectedMismatch(input.expectedParagraphStyleIds, sourceBlockId, retouched.paragraphStyleId)) return true;
   return hasExpectedMismatch(input.expectedStyleNames, sourceBlockId, retouched.styleName);
@@ -723,6 +738,7 @@ function classifySinglePair(
   pair: AlignedSourcePair,
   input: ThreeWayMergeInput,
   origToRetouched: ReadonlyMap<number, number>,
+  baselineByParagraphIndex?: ReadonlyMap<number, ThreeWayRetouchedParagraph>,
 ): { entry: ThreeWayMergeBlock; edit?: SelectiveStoryEdit } {
   const includeExcerpts = input.includeExcerpts ?? false;
   const preserveLayoutStyle = input.preserveLayoutStyleOnWordEdit ?? true;
@@ -732,7 +748,13 @@ function classifySinglePair(
   const orig = input.original[pair.originalIndex];
   const retIdx = origToRetouched.get(orig.orderIndex);
   const retouched = retIdx !== undefined ? (input.retouched[retIdx] ?? null) : null;
-  const layoutStyleChanged = detectLayoutStyleRetouch(input, orig.sourceBlockId, orig.orderIndex, retouched);
+  const layoutStyleChanged = detectLayoutStyleRetouch(
+    input,
+    orig.sourceBlockId,
+    orig.orderIndex,
+    retouched,
+    baselineByParagraphIndex,
+  );
   const resolution = input.resolutions?.[orig.sourceBlockId] ?? null;
   if (pair.revisedIndex === null) {
     const layoutTextChanged = retouched === null || retouched.text !== asIdmlText(orig.text);
@@ -779,10 +801,11 @@ export function computeThreeWayEditorialMerge(input: ThreeWayMergeInput): ThreeW
   const alignedPairs = alignOriginalAndRevised(input.original, input.revised);
   const { origToRetouched, layoutInsertedIndices } = alignOriginalAndRetouched(input.original, input.retouched);
 
+  const baselineByParagraphIndex = input.baseline ? buildBaselineParagraphIndexMap(input.baseline) : undefined;
   const blocks: ThreeWayMergeBlock[] = [];
   const selectiveEdits: SelectiveStoryEdit[] = [];
   for (const pair of alignedPairs) {
-    const classified = classifySinglePair(pair, input, origToRetouched);
+    const classified = classifySinglePair(pair, input, origToRetouched, baselineByParagraphIndex);
     blocks.push(classified.entry);
     if (classified.edit) selectiveEdits.push(classified.edit);
   }
