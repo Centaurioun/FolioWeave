@@ -48,10 +48,14 @@ export function registerAgentProposals(
     const before = proposalBaseline(repo, action);
     const draft = action.kind === 'create_issue' ? buildIssueDraft(repo, action) : null;
     const auto = await automaticDraftMode(root, env);
-    let receipt = await enqueueProposal(root, {
-      version: 1, created: Date.now(), requestKey: key, before, action,
-      manualOnly: auto ? undefined : true,
-    });
+    let receipt = await enqueueProposal(
+      root,
+      {
+        version: 1, created: Date.now(), requestKey: key, before, action,
+        manualOnly: auto ? undefined : true,
+      },
+      { mode: 'explicit-unfenced', reason: 'external-mcp-caller' },
+    );
     // A retried UUID resolves to the original request, possibly from another mode.
     const automatic = auto && receipt.state === 'pending' && !(await loadProposal(root, receipt.requestId)).manualOnly;
     if (automatic) {

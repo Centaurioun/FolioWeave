@@ -24,7 +24,7 @@ import {
   loadProposal,
   proposalStatus,
 } from './agent-proposal-store.ts';
-import { withProjectWriterOperation } from './writer-authority.ts';
+import { withProjectWriterOperation, type WriterFencePolicy } from './writer-authority.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -533,6 +533,7 @@ export interface AutomaticProposalExecutionInput {
   archive: ArchiveSource;
   composition: IssueCompositionService;
   requestId: string;
+  fencePolicy: WriterFencePolicy;
   actorId?: string;
   decision?: string;
   retireStale?: boolean;
@@ -555,11 +556,11 @@ export async function applyAutomaticProposal(
     // A mode switch or UUID replay cannot turn a manual review into a draft grant.
     if (loaded.manualOnly) return currentStatus;
     if (input.retireStale || !canAutoApplyProposalAction(loaded.action)) {
-      return finishProposal(input.root, { requestId: input.requestId, state: 'stale' });
+      return finishProposal(input.root, { requestId: input.requestId, state: 'stale' }, input.fencePolicy);
     }
     const actorId = input.actorId ?? 'local-automation';
     const decision = input.decision ?? 'apply-local-draft';
-    const claimed = await claimProposal(input.root, input.requestId, actorId, decision);
+    const claimed = await claimProposal(input.root, input.requestId, actorId, decision, input.fencePolicy);
     let receipt: ProposalReceipt;
     try {
       receipt = await applyProposal(
@@ -574,6 +575,6 @@ export async function applyAutomaticProposal(
     } catch {
       receipt = { requestId: input.requestId, state: 'uncertain' };
     }
-    return finishProposal(input.root, receipt);
+    return finishProposal(input.root, receipt, input.fencePolicy);
   });
 }

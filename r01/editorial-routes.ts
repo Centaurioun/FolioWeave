@@ -3,6 +3,8 @@ import type express from 'express';
 import { z } from 'zod';
 import {
   CompositionProfileRefSchema,
+  ISSUE_NUMBER_MAX_LENGTH,
+  ISSUE_TITLE_MAX_LENGTH,
   IssuePlanArticleItemSchema,
   type CompositionProfileRef,
   type IssuePlanTransitionAuditRecord,
@@ -64,8 +66,8 @@ const IssuePlanCreateRequestSchema = z.object({
     z.union([z.literal(''), SafeIssuePlanIdSchema]).optional(),
   ),
   publicationId: z.string().optional(),
-  issueTitle: z.string().optional(),
-  issueNumber: z.string().optional(),
+  issueTitle: z.string().max(ISSUE_TITLE_MAX_LENGTH).optional(),
+  issueNumber: z.string().max(ISSUE_NUMBER_MAX_LENGTH).optional(),
   expectedVersion: z.number().int().positive().optional(),
   targetPageBudget: z.number().int().positive().optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
@@ -79,8 +81,8 @@ const IssuePlanCreateRequestSchema = z.object({
 
 const IssuePlanPatchRequestSchema = z.object({
   expectedVersion: z.number().int().positive(),
-  issueTitle: z.string().optional(),
-  issueNumber: z.string().optional(),
+  issueTitle: z.string().max(ISSUE_TITLE_MAX_LENGTH).optional(),
+  issueNumber: z.string().max(ISSUE_NUMBER_MAX_LENGTH).optional(),
   targetPageBudget: z.number().int().positive().optional(),
   status: z.enum(['proposed', 'approved', 'processing', 'structurally-validated', 'failed']).optional(),
   articles: z.array(IssuePlanArticleItemSchema.strict()).optional(),
