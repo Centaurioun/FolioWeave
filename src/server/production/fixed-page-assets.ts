@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdir, realpath, open } from 'node:fs/promises';
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { verifyAndHashRegularFile, type AppleEventScriptRunner } from '../../../packages/native-bridge/src/appleevent-runner.ts';
+import {
+  AtomicStageError,
+  ensurePrivateStagingDirectory,
+  stageImmutableFile,
+} from '../../../packages/native-bridge/src/atomic-stage-file.ts';
 import { inspectExportedPdfFile } from '../../../packages/native-bridge/src/r05/pdf-inspector.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { IssueError } from './issue.ts';
@@ -55,32 +60,51 @@ async function verifyFixedPageLink({ target, sha256 }: FixedPageLink) {
   if (file.canonicalPath !== target || file.sha256 !== sha256) throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
 }
 
-async function writeNewPage({ target }: FixedPageLink, bytes: Buffer) {
-  const handle = await open(target, 'wx', 0o400).catch(error => {
-    if (error.code === 'EEXIST') return null;
-    throw error;
-  });
-  if (!handle) return;
+async function ensureFixedPageLinkFolder(folder: string, mode: 'stage' | 'verify') {
+  if (mode === 'verify') {
+    if (await realpath(folder) !== folder) throw new IssueError('FIXED_PAGE_LINK_DIRECTORY_UNSAFE');
+    return;
+  }
   try {
-    await handle.writeFile(bytes);
-    // Match portable ZIP precision before InDesign records the link.
-    const stamp = new Date(Math.floor(Date.now() / 2000) * 2000);
-    await handle.utimes(stamp, stamp);
-  } finally { await handle.close(); }
+    await ensurePrivateStagingDirectory(folder);
+  } catch (error) {
+    if (error instanceof AtomicStageError && error.code === 'UNSAFE_STAGING_DIRECTORY') {
+      throw new IssueError('FIXED_PAGE_LINK_DIRECTORY_UNSAFE');
+    }
+    throw error;
+  }
+}
+
+async function stageOrVerifyFixedPageLink(link: FixedPageLink, bytes: Buffer, mode: 'stage' | 'verify') {
+  if (mode === 'verify') {
+    await verifyFixedPageLink(link);
+    return;
+  }
+  try {
+    await stageImmutableFile({
+      targetPath: link.target,
+      bytes,
+      expectedSha256: link.sha256,
+      alignTwoSecondMtime: true,
+    });
+  } catch (error) {
+    if (error instanceof AtomicStageError && error.code === 'STAGED_FILE_MISMATCH') {
+      throw new IssueError('FIXED_PAGE_SOURCE_CHANGED');
+    }
+    throw error;
+  }
 }
 
 export async function stageFixedPageAssets(
   runDir: string, selection: ReturnType<typeof resolveFixedPageAssets>, mode: 'stage' | 'verify' = 'stage',
 ) {
   const folder = path.join(runDir, 'Links');
-  if (mode === 'stage') await mkdir(folder, { mode: 0o700, recursive: true });
-  if (await realpath(folder) !== folder) throw new IssueError('FIXED_PAGE_LINK_DIRECTORY_UNSAFE');
+  await ensureFixedPageLinkFolder(folder, mode);
   const verified = new Set<string>();
   for (const { row, bytes } of selection.assets) {
     if (verified.has(row.sourceSha256)) continue;
     const link = fixedPageLink(folder, row);
-    if (mode === 'stage') await writeNewPage(link, bytes);
-    await verifyFixedPageLink(link);
+    await stageOrVerifyFixedPageLink(link, bytes, mode);
     if ((await inspectExportedPdfFile(link.target)).pageCount !== 1) throw new IssueError('FIXED_PAGE_PDF_MUST_BE_SINGLE_PAGE');
     verified.add(link.sha256);
   }
