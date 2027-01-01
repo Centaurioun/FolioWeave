@@ -96,6 +96,8 @@ test('a plain Word inline box reaches native projection with its exact text and 
   }]);
 
   zip.file('word/document.xml', document.replace('<w:t>Kutu</w:t>', '<w:rPr><w:b/></w:rPr><w:t>Kutu</w:t>'));
+  assert.deepEqual((await project())[0]?.textBoxes?.[0]?.emphasis, [{ startUtf16: 0, endUtf16: 4, bold: true }]);
+  zip.file('word/document.xml', document.replace('<w:t>Kutu</w:t>', '<w:rPr><w:vanish/></w:rPr><w:t>Kutu</w:t>'));
   await assert.rejects(project, /NATIVE_WORD_TEXT_BOX_CONTENT_UNSUPPORTED/);
 });
 
@@ -106,4 +108,56 @@ test('PDF assigns separate spans to body and supplemental Word text', () => {
   assert.equal(verify('Kutu başlığı\nKutu\nMakale metni').matchedParagraphCount, 2);
   assert.throws(() => verify('Kutu başlığı\nMakale metni'), /PDF_TEXT_COVERAGE_FAILED/);
   assert.throws(() => verify('Kutu başlığı\nKutu\nKutu\nMakale metni'), /PDF_TEXT_COVERAGE_FAILED/);
+});
+
+async function projectSource(body: string, extras: Record<string, string> = {}, templateTypography = true) {
+  const zip = new JSZip();
+  zip.file('word/document.xml', '<w:document xmlns:w="' + namespace +
+    '" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>' + body +
+    '</w:body></w:document>');
+  for (const [part, xml] of Object.entries(extras)) zip.file(part, xml);
+  const bytes = await zip.generateAsync({ type: 'nodebuffer' });
+  const article = await parseDocxBuffer(bytes, { articleId: 'a', sourceFileId: 'f', fileName: 'source.docx' });
+  const compiled = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
+  return projectNativeWordStructures(bytes, compiled, { templateTypography });
+}
+
+test('native template applies editorial emphasis independently of source font metadata and paragraph spacing', async () => {
+  const body = '<w:p><w:pPr><w:rPr><w:sz w:val="20"/></w:rPr></w:pPr>' +
+    '<w:r><w:rPr><w:b/><w:bCs/><w:sz w:val="22"/></w:rPr><w:t>İ🪶T</w:t><w:footnoteReference w:id="1"/></w:r>' +
+    '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r></w:p>' +
+    '<w:tbl><w:tr><w:tc>' + paragraph('A') + '<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>İt</w:t></w:r></w:p>' +
+    '</w:tc></w:tr></w:tbl><w:p/>';
+  const notes = '<w:footnotes xmlns:w="' + namespace + '"><w:footnote w:id="1">' +
+    '<w:p><w:r><w:footnoteRef/><w:t>Not</w:t></w:r></w:p>' +
+    '<w:p><w:r><w:rPr><w:u w:val="single"/></w:rPr><w:t>İki</w:t><w:br/><w:t>Üç</w:t></w:r></w:p>' +
+    '</w:footnote></w:footnotes>';
+  const extras = { 'word/footnotes.xml': notes };
+  const [main, table, blank] = await projectSource(body, extras);
+  assert.deepEqual(main?.emphasis, [
+    { startUtf16: 0, endUtf16: 4, bold: true }, { startUtf16: 4, endUtf16: 5, position: 'superscript' },
+  ]);
+  assert.deepEqual(main?.footnotes, [{
+    text: 'Not\nİki\u2028Üç', anchorUtf16: 4, emphasis: [{ startUtf16: 4, endUtf16: 10, underline: true }],
+  }]);
+  assert.deepEqual(table?.rows, [['A\nİt']]);
+  assert.deepEqual(table?.cellEmphasis, [{ row: 0, column: 0, emphasis: [{ startUtf16: 2, endUtf16: 4, italic: true }] }]);
+  assert.equal(blank?.text, '');
+  await assert.rejects(projectSource(body, extras, false), /REQUIRES_REVIEW/);
+  await assert.rejects(projectSource(body.replace('<w:b/>', ''), extras), /REQUIRES_REVIEW/);
+  await assert.rejects(projectSource(body, { 'word/footnotes.xml': notes.replace('single', 'double') }), /REQUIRES_REVIEW/);
+});
+
+test('native template excludes only verified Word PAGE caches and holds authored footer prose', async () => {
+  const body = paragraph('Asıl metin') + '<w:sectPr><w:footerReference w:type="default" r:id="f1"/></w:sectPr>';
+  const footer = '<w:ftr xmlns:w="' + namespace + '"><w:p><w:fldSimple w:instr=" PAGE ">' +
+    '<w:r><w:t>5</w:t></w:r></w:fldSimple></w:p></w:ftr>';
+  const extras = {
+    'word/footer1.xml': footer,
+    'word/_rels/document.xml.rels': '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Id="f1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>',
+  };
+  assert.deepEqual((await projectSource(body, extras)).map(block => block.text), ['Asıl metin']);
+  await assert.rejects(projectSource(body, extras, false), /REQUIRES_REVIEW/);
+  await assert.rejects(projectSource(body, { ...extras, 'word/footer1.xml': footer.replace('5', 'Künye') }), /REQUIRES_REVIEW/);
 });

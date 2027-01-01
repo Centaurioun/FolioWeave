@@ -194,6 +194,7 @@ export function createMockNativeRunner(): AppleEventScriptRunner {
       iterations: 1,
       maxIterations: 3,
       tocEntriesCount: 1,
+      articleStarts: (p.articleStoryIds as string[] | undefined)?.map(storyId => ({ storyId, pageIndex: 0, pageLabel: '1' })),
       tocEntries: ['Article 1 .... 1'],
       pages: [{ pageIndex: 0, pageNumber: 1, pageLabel: '1', itemCount: 1 }],
       mismatchedFolios: [],

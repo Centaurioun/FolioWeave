@@ -8,6 +8,7 @@ export const PagePolicy = z.object({
     fileId: z.string().min(1).max(160),
     sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
     role: z.enum(['cover', 'advertisement']),
+    pageAnchor: z.enum(['physical', 'last-page', 'inside-back-cover']).optional(),
   }).strict()).max(500).optional(),
   fixedStarts: z.array(
     z.object({ position: z.number().int().positive(), page: z.number().int().positive().max(2000) }).strict(),
@@ -16,6 +17,51 @@ export const PagePolicy = z.object({
 }).strict();
 
 export type Policy = z.infer<typeof PagePolicy>;
+export type FixedPageSelection = Pick<Policy, 'reservedPages' | 'fixedPageAssets'> & Partial<Pick<Policy, 'fixedStarts'>>;
+
+export function validFixedPageReservations(policy: FixedPageSelection): boolean {
+  const reserved = new Set(policy.reservedPages);
+  const anchors = new Set<string>();
+  if (reserved.size !== policy.reservedPages.length) return false;
+  for (const asset of policy.fixedPageAssets ?? []) {
+    if (!reserved.delete(asset.page)) return false;
+    if (!asset.pageAnchor || asset.pageAnchor === 'physical') continue;
+    if (anchors.has(asset.pageAnchor)) return false;
+    anchors.add(asset.pageAnchor);
+  }
+  return true;
+}
+
+// Keep planned slots for structural scheduling. Only the measured document
+// determines end-relative targets. Free all moving slots before checking overlaps.
+export function inspectFinalFixedPages(policy: FixedPageSelection, physicalPages: number) {
+  if (!Number.isSafeInteger(physicalPages) || physicalPages < 1) throw new Error('FIXED_PAGE_COUNT_INVALID');
+  const used = new Set(policy.reservedPages);
+  const pinned = new Set(policy.fixedStarts?.map(item => item.page));
+  const issues = new Set<string>();
+  const shiftedFixedPages: { plannedPage: number; physicalPage: number }[] = [];
+  const valid = validFixedPageReservations(policy);
+  if (!valid) issues.add('FIXED_PAGE_RESERVATION_INVALID');
+  const assets = valid ? policy.fixedPageAssets ?? [] : [];
+  for (const asset of assets) used.delete(asset.page);
+  const rows = assets.map(asset => {
+    const page = asset.pageAnchor === 'last-page' ? physicalPages :
+      asset.pageAnchor === 'inside-back-cover' ? physicalPages - 1 : asset.page;
+    if (page < 1 || page > physicalPages || used.has(page) || pinned.has(page)) issues.add('FIXED_PAGE_TARGET_CONFLICT');
+    if (page !== asset.page) shiftedFixedPages.push({ plannedPage: asset.page, physicalPage: page });
+    used.add(page);
+    return { ...asset, page };
+  });
+  if ([...used].some(page => page < 1 || page > physicalPages)) issues.add('RESERVED_PAGE_ABSENT');
+  return { rows, reservedPages: [...used].sort((a, b) => a - b), issues: [...issues], shiftedFixedPages };
+}
+
+export function resolveFinalFixedPages(policy: FixedPageSelection, physicalPages: number) {
+  const { rows, reservedPages, issues } = inspectFinalFixedPages(policy, physicalPages);
+  if (issues.length) throw new Error(issues[0]);
+  return { rows, reservedPages };
+}
+
 type PlanArticle = VersionedIssuePlan['articles'][number];
 type SectionConstraint = NonNullable<VersionedIssuePlan['sectionConstraints']>[number];
 export type Span = { position: number; start: number; end: number; locked: boolean };
@@ -352,9 +398,7 @@ export function planPages(plan: VersionedIssuePlan, policy: Policy) {
   const fixed = new Map(policy.fixedStarts.map((p) => [p.position, p.page]));
   const blocked = new Set(policy.reservedPages);
 
-  const assetPages = (policy.fixedPageAssets ?? []).map(({ page }) => page);
-  const invalidAssetPages = new Set(assetPages).size !== assetPages.length || assetPages.some(page => !blocked.has(page));
-  if (invalidAssetPages || hasInvalidReservationsOrPlan(budget, items, policy, { fixed, blocked })) {
+  if (!validFixedPageReservations(policy) || hasInvalidReservationsOrPlan(budget, items, policy, { fixed, blocked })) {
     return buildPlanPagesResult(policy, budget, blocked.size, {
       items,
       spans: [],

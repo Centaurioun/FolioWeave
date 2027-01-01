@@ -1,82 +1,126 @@
-import { createHash } from 'node:crypto';
-import { compileArticleForComposition } from '../../compiled-manuscript-composition.ts';
-import { projectNativeWordStructures } from '../native-word-structures.ts';
+import type { ComposeMultiArticleBlockInput } from '../../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
+import { eligibleStories, loadLayout, sourceForPlan, storyRef } from '../../agent-layout.ts';
 import { fingerprint, loadProposal } from '../../agent-proposal-store.ts';
+import { compileArticleForComposition } from '../../compiled-manuscript-composition.ts';
+import { requireConfirmedTarget } from '../../neon106/agent-layout-helpers.ts';
 import type { ProjectRepository } from '../../repository.ts';
 import { assertNoUnexplainedTemplateLeftovers } from '../../template-remainders.ts';
 import { IssueError } from '../issue.ts';
-import { lookupPastStep, type RunSelectionData } from './run-storage.ts';
+import { projectNativeWordStructures } from '../native-word-structures.ts';
+import { NativeWordStyleReview, verifyNativeWordStyles } from './native-word-styles.ts';
+import { verifiedImageFrameRefs, type LayoutRef } from './run-step-helpers.ts';
+import { lookupPastStep, type PastStepReceipt, type RunSelectionData } from './run-storage.ts';
 
 type IssuePlan = NonNullable<ReturnType<ProjectRepository['getIssuePlan']>>;
+type Recipe = Awaited<ReturnType<typeof import('../run.ts')['savedRecipe']>>;
+type LayoutReport = ReturnType<typeof loadLayout>['report'];
+type VerifiedStyles = Awaited<ReturnType<typeof verifyNativeWordStyles>>;
+type LayoutRun = { root: string; plan: IssuePlan; selection: RunSelectionData };
 
 export async function checkNativeWordLayoutSources(repo: ProjectRepository, plan: IssuePlan) {
   for (const item of plan.articles) {
     const article = repo.getArticle(item.articleId);
     if (!article) return { position: item.position, reason: 'missing-word-source' };
-    const file = repo.getFile(article.sourceFileId);
-    const bytes = repo.getFileBuffer(article.sourceFileId);
-    if (file?.projectId !== plan.projectId || file.sha256 !== article.sourceSha256 || !bytes) {
-      return { position: item.position, reason: 'missing-or-changed-word-source' };
-    }
     try {
+      const { bytes } = sourceForPlan(repo, plan.projectId, item.articleId);
       const artifact = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
-      await projectNativeWordStructures(bytes, artifact);
-    } catch {
-      return { position: item.position, reason: 'word-structures-require-review' };
+      await projectNativeWordStructures(bytes, artifact, { templateTypography: true });
+    } catch (error) {
+      const changed = error instanceof Error && error.message === 'ARTICLE_SOURCE_CHANGED';
+      return { position: item.position, reason: changed ? 'missing-or-changed-word-source' : 'word-structures-require-review' };
     }
   }
   return null;
 }
 
-async function resolvePinnedNativeWordTemplate(
-  root: string,
-  selection: RunSelectionData,
-  plan: IssuePlan,
-  recipe: Awaited<ReturnType<typeof import('../run.ts')['savedRecipe']>>,
+function bindingRequired(): never {
+  throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
+}
+
+function assertAppliedStep(receipt: PastStepReceipt, plan: IssuePlan, version?: number) {
+  if (receipt.state !== 'applied') bindingRequired();
+  if (receipt.planId !== plan.planId || receipt.projectId !== plan.projectId) bindingRequired();
+  if (version !== undefined && receipt.planVersion !== version) bindingRequired();
+}
+
+function matchesPinnedLayout(recipe: Recipe, layout: LayoutRef) {
+  if (recipe.layout) {
+    return recipe.layout.layoutFileId === layout.layoutFileId && recipe.layout.layoutSha256 === layout.layoutSha256;
+  }
+  return recipe.references?.some(ref => ref.fileId === layout.layoutFileId && ref.sourceSha256 === layout.layoutSha256);
+}
+
+async function readLayoutStep(
+  run: LayoutRun,
+  receipt: PastStepReceipt,
+  kind: 'bind_stories' | 'plan_images',
+  expectedVersion: number,
 ) {
+  const { plan, root } = run;
+  assertAppliedStep(receipt, plan, expectedVersion + 1);
+  const { action } = await loadProposal(root, receipt.requestId);
+  if (action.kind !== kind || action.planId !== plan.planId) bindingRequired();
+  if (action.projectId !== plan.projectId || action.expectedVersion !== expectedVersion) bindingRequired();
+  return { layoutFileId: action.layoutFileId, layoutSha256: action.layoutSha256 };
+}
+
+async function initialPlanVersion(root: string, selection: RunSelectionData, plan: IssuePlan, recipe: Recipe) {
+  if (recipe.source.kind === 'existing') {
+    if (recipe.source.planId !== plan.planId) bindingRequired();
+    return recipe.source.expectedVersion;
+  }
+  const creation = await lookupPastStep(root, selection, 'create_issue');
+  if (!creation) bindingRequired();
+  // create_issue receipts identify their initial plan and carry no planVersion.
+  assertAppliedStep(creation, plan);
+  return 1;
+}
+
+async function verifyImageStep(run: LayoutRun, recipe: Recipe, version: number, layout: LayoutRef) {
+  const receipt = await lookupPastStep(run.root, run.selection, 'plan_images');
+  if (recipe.images && !receipt) bindingRequired();
+  if (run.plan.version !== (receipt ? version + 1 : version)) bindingRequired();
+  if (!receipt) return;
+  const approved = await readLayoutStep(run, receipt, 'plan_images', version);
+  if (approved.layoutFileId !== layout.layoutFileId || approved.layoutSha256 !== layout.layoutSha256) bindingRequired();
+}
+
+async function resolvePinnedNativeWordTemplate(run: LayoutRun, recipe: Recipe) {
+  const { root, selection, plan } = run;
+  const version = await initialPlanVersion(root, selection, plan, recipe);
   const binding = await lookupPastStep(root, selection, 'bind_stories');
-  const images = await lookupPastStep(root, selection, 'plan_images');
-  if (images && (images.state !== 'applied' || images.planId !== plan.planId || images.projectId !== plan.projectId)) {
-    throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-  }
-  if (!binding && recipe.source.kind === 'existing' && recipe.source.planId === plan.planId && recipe.layout &&
-      (images?.planVersion ?? recipe.source.expectedVersion) === plan.version) {
-    return recipe.layout;
-  }
-  if (!binding || binding.state !== 'applied' || binding.planId !== plan.planId || binding.projectId !== plan.projectId ||
-      (images ?? binding).planVersion !== plan.version) throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-
-  const { action } = await loadProposal(root, binding.requestId);
-  if (action.kind !== 'bind_stories' || action.planId !== plan.planId || action.projectId !== plan.projectId) {
-    throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-  }
-  return action;
+  if (!binding && recipe.source.kind !== 'existing') bindingRequired();
+  const layout = binding ? await readLayoutStep(run, binding, 'bind_stories', version) : recipe.layout;
+  if (!layout || !matchesPinnedLayout(recipe, layout)) bindingRequired();
+  await verifyImageStep(run, recipe, binding ? version + 1 : version, layout);
+  return layout;
 }
 
-function readPinnedTemplate(repo: ProjectRepository, plan: IssuePlan, layout: { layoutFileId: string; layoutSha256: string }) {
-  const report = repo.getIdmlReport(layout.layoutFileId);
-  const file = repo.getFile(layout.layoutFileId);
-  const bytes = repo.getFileBuffer(layout.layoutFileId);
-  if (!report || report.status !== 'parsed' || report.sha256 !== layout.layoutSha256 ||
-      file?.projectId !== plan.projectId || file.sha256 !== layout.layoutSha256 || !bytes ||
-      createHash('sha256').update(bytes).digest('hex') !== layout.layoutSha256) {
-    throw new IssueError('NATIVE_WORD_LAYOUT_SOURCE_CHANGED');
-  }
-  return { report, file };
+function confirmedStoryIds(plan: IssuePlan, report: LayoutReport) {
+  const targets = eligibleStories(report);
+  return plan.articles.map(article => {
+    const storyId = article.targetStoryId;
+    if (!storyId || article.targetIssueFileId !== report.fileId) bindingRequired();
+    if (article.bindingStatus !== 'confirmed') bindingRequired();
+    if (!targets.has(storyRef(report, storyId))) throw new IssueError('NATIVE_STORY_TARGET_INVALID');
+    requireConfirmedTarget(report, storyId, article.articleId);
+    return storyId;
+  });
 }
 
-function assertTemplateBindings(plan: IssuePlan, fileId: string, report: NonNullable<ReturnType<ProjectRepository['getIdmlReport']>>) {
-  const storyIds = plan.articles.map(article => {
-    if (article.targetIssueFileId !== fileId || article.bindingStatus !== 'confirmed' || !article.targetStoryId) {
-      throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-    }
-    return article.targetStoryId;
-  });
-  if (new Set(storyIds).size !== storyIds.length) throw new IssueError('NATIVE_WORD_LAYOUT_BINDING_REQUIRED');
-  assertNoUnexplainedTemplateLeftovers(report, storyIds, {
-    confirmedImageFrameRefs: plan.plannedImages?.map(image => image.frameRef),
-  });
+function assertTemplateBindings(repo: ProjectRepository, plan: IssuePlan, report: LayoutReport) {
+  const storyIds = confirmedStoryIds(plan, report);
+  if (new Set(storyIds).size !== storyIds.length) bindingRequired();
+  const confirmedImageFrameRefs = verifiedImageFrameRefs(repo, plan, report);
+  if (!confirmedImageFrameRefs) throw new IssueError('NATIVE_WORD_LAYOUT_IMAGE_BINDING_REQUIRED');
+  assertNoUnexplainedTemplateLeftovers(report, storyIds, { confirmedImageFrameRefs });
+}
 
+function compositionIdentity(selection: RunSelectionData, plan: IssuePlan, layout: LayoutRef, styles: VerifiedStyles) {
+  return 'native-word-' + fingerprint([
+    'native-word-layout-v2', selection.projectId, selection.runRef, plan, layout.layoutFileId,
+    layout.layoutSha256, styles.profileDigest, [...styles.articles],
+  ]);
 }
 
 export async function resolveNativeWordLayout(
@@ -88,21 +132,40 @@ export async function resolveNativeWordLayout(
   const { savedRecipe } = await import('../run.ts');
   const recipe = await savedRecipe(root, selection);
   if (!recipe.nativeWordStructures) return null;
-  if (recipe.overrides || recipe.styleProfile || recipe.styleHistory || plan.derivedFrom?.purpose === 'manuscript-revision') {
-    throw new IssueError('NATIVE_WORD_LAYOUT_STYLE_REVIEW_REQUIRED');
-  }
-
-  const layout = await resolvePinnedNativeWordTemplate(root, selection, plan, recipe);
-  const { report, file } = readPinnedTemplate(repo, plan, layout);
-  assertTemplateBindings(plan, file.fileId, report);
-
-  const identity = fingerprint(['native-word-layout-v1', selection, plan, layout.layoutSha256]);
+  if (plan.derivedFrom?.purpose === 'manuscript-revision') throw new NativeWordStyleReview('revision');
+  const layout = await resolvePinnedNativeWordTemplate({ root, selection, plan }, recipe);
+  const selected = { projectId: selection.projectId, planId: plan.planId, expectedVersion: plan.version, ...layout };
+  const current = loadLayout(repo, selected);
+  if (fingerprint(current.plan) !== fingerprint(plan)) bindingRequired();
+  assertTemplateBindings(repo, plan, current.report);
+  const styles = await verifyNativeWordStyles({ root, repo, selected, recipe, plan, report: current.report });
+  if (repo.getIssuePlan(plan.planId)?.version !== plan.version) bindingRequired();
+  const compositionId = compositionIdentity(selection, plan, layout, styles);
   return {
     inputKind: 'bound-template' as const,
-    compositionId: 'native-word-' + identity,
-    jobId: 'native-word-' + identity,
-    idmlSourceFileId: file.fileId,
-    idmlSourceSha256: file.sha256,
-    derivativeSha256: file.sha256,
+    compositionId,
+    jobId: compositionId,
+    idmlSourceFileId: layout.layoutFileId,
+    idmlSourceSha256: layout.layoutSha256,
+    derivativeSha256: layout.layoutSha256,
+    styles,
   };
+}
+
+export function resolveNativeWordStyles(
+  run: LayoutRun & { repo: ProjectRepository },
+  articleId: string,
+  blocks: readonly ComposeMultiArticleBlockInput[],
+  verified: NonNullable<Awaited<ReturnType<typeof resolveNativeWordLayout>>>,
+): ComposeMultiArticleBlockInput[] {
+  const { repo, selection, plan } = run;
+  const layout = { layoutFileId: verified.idmlSourceFileId, layoutSha256: verified.idmlSourceSha256 };
+  if (compositionIdentity(selection, plan, layout, verified.styles) !== verified.compositionId) bindingRequired();
+  const article = verified.styles.articles.get(articleId);
+  if (!article || article.blocksDigest !== fingerprint(blocks)) throw new NativeWordStyleReview('source-changed');
+  if (sourceForPlan(repo, plan.projectId, articleId).article.sourceSha256 !== article.sourceSha256) throw new NativeWordStyleReview('source-changed');
+  return blocks.map((block, index) => {
+    const styleName = article.names[index];
+    return styleName ? { ...block, styleName } : block;
+  });
 }

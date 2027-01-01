@@ -31,6 +31,7 @@ import {
   runHistory,
 } from '../src/server/production/run.ts';
 import { NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS } from '../src/server/production/neon106/run-storage.ts';
+import { callManualNativeStage } from './helpers/m7-manual-stage.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import { createMockNativeRunner } from './helpers/m7-native-mock.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
@@ -371,10 +372,7 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(nextView.readyForNativeStage, true);
   assert.equal(nextView.nativeLayoutVerified, false);
 
-  const hostUnavailable = await mcpClient.callTool({
-    name: 'advance_native_stage',
-    arguments: { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest },
-  });
+  const hostUnavailable = await callManualNativeStage(root, { projectId: project.projectId, runRef: runRef2, expectedDigest: nextView.expectedDigest });
   assert.equal(hostUnavailable.isError, true);
   assert.match((hostUnavailable.content as Array<{ text: string }>)[0]!.text, /NATIVE_HOST_UNAVAILABLE/);
 
@@ -393,7 +391,10 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
 
   const stagesInspection = await inspectNativeStages(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(stagesInspection.nextNativeStage, null);
-  assert.equal(stagesInspection.nativeLayoutVerified, true);
+  assert.equal(stagesInspection.resumable, false);
+  const simulatedProof = stagesInspection.stages.find(s => s.kind === 'native' && s.stage === 'native_proof_render');
+  assert.ok(simulatedProof?.kind === 'native' && simulatedProof.reopenVerified && simulatedProof.pdfProofSha256);
+  assert.equal(stagesInspection.nativeLayoutVerified, false, 'Injected runner cannot verify Adobe output');
   assert.equal(stagesInspection.publicationApproved, false);
   assert.equal(stagesInspection.printReady, false);
   const composeStage = stagesInspection.stages.find((s) => s.kind === 'native' && s.stage === 'native_compose');
@@ -403,6 +404,14 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.equal(imageQc.publicationApproved, false);
   const toc = await inspectNativeTocAndFolios(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(toc.convergence?.converged, true);
+  assert.equal(toc.convergence.tocContentVerified, false);
+  assert.equal(toc.measuredArticleCount, toc.total);
+  assert.equal(toc.articles[0].physicalPage, 1);
+  assert.equal(toc.articles[0].pageLabel, '1');
+  const pageSelection = { projectId: project.projectId, runRef: runRef2, offset: 0, limit: 1 };
+  const tocPage = await callMcpJson<{ articles: unknown[] }>(mcpClient, 'inspect_native_toc_and_folios', pageSelection);
+  assert.deepEqual(tocPage.articles, toc.articles.slice(0, 1));
+  assert.deepEqual(runCliJson(root, ['issue', 'toc', JSON.stringify(pageSelection)]).data, tocPage);
   const threeWay = await inspectThreeWayRevision(root, repo, { projectId: project.projectId, runRef: runRef2 });
   assert.equal(threeWay.applicable, false);
   const history = await runHistory(root, { projectId: project.projectId, runRef: runRef2 });
@@ -410,7 +419,7 @@ test('M7 RUN_STEPS native stages + MCP-to-CLI & CLI-to-MCP resumable parity', as
   assert.ok(history.items.some((i) => i.stage === 'native_proof_render'));
 
   const cliInspect = runCliJson(root, ['issue', 'native-stages', JSON.stringify({ projectId: project.projectId, runRef: runRef2 })]);
-  assert.equal(cliInspect.data.nativeLayoutVerified, true);
+  assert.equal(cliInspect.data.nativeLayoutVerified, false);
   assert.equal(cliInspect.data.publicationApproved, false);
 });
 
@@ -478,6 +487,10 @@ test('CLI Word structure run reaches native composition from verified story bind
   const stages = await inspectNativeStages(root, repo, selection);
   assert.equal(stages.nextNativeStage, 'native_compose');
   const runner = createMockNativeRunner();
+  for (const override of [{ nativeDocumentPath: null }, { nativeDocumentPath: '/other' }, { nativeDocumentId: 42 }]) {
+    await assert.rejects(advanceNativeStage(root, repo, selection, { env, runner, ...override }),
+      /NATIVE_WORD_LAYOUT_AUTOMATIC_DERIVATIVE_REQUIRED/);
+  }
   const result = await advanceNativeStage(root, repo, selection, {
     env: { FOLIOWEAVE_LOCAL_MODE: 'auto' },
     runner: async request => {
@@ -491,4 +504,9 @@ test('CLI Word structure run reaches native composition from verified story bind
   });
   assert.equal(result.record.status, 'completed');
   assert.equal(repo.listIssueCompositions(project.projectId).length, 0);
+  await advanceNativeStage(root, repo, selection, { env, runner, stage: 'native_reflow' });
+  await advanceNativeStage(root, repo, selection, { env, runner, stage: 'native_image_qc' });
+  assert.equal((await inspectNativeImageQc(root, repo, selection)).nativeStage?.status, 'completed');
+  await advanceNativeStage(root, repo, selection, { env, runner, stage: 'native_toc_convergence' });
+  assert.equal((await inspectNativeTocAndFolios(root, repo, selection)).convergence?.converged, true);
 });

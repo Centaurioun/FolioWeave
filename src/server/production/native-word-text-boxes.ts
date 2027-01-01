@@ -11,63 +11,117 @@ function reviewBox(row: SourceRow | undefined, reason: string): never {
   throw new IssueError('NATIVE_WORD_TEXT_BOX_' + reason + ':' + (row?.bodyPosition ?? 'auxiliary'));
 }
 
-function projectBoxPlacement(row: SourceRow): NativeBox['placement'] {
-  const anchor = row.anchor;
-  if (anchor?.kind === 'inline') return undefined;
-  if (row.bodyAnchorUtf16 !== 0 || row.wrapMode !== 'none' ||
-      anchor?.horizontal?.relativeTo !== 'column' || anchor.vertical?.relativeTo !== 'paragraph') {
-    return reviewBox(row, 'REFERENCE_UNSUPPORTED');
-  }
-  const x = anchor.horizontal.offsetEmu, y = anchor.vertical.offsetEmu;
-  if (x === null || y === null || anchor.horizontal.alignment || anchor.vertical.alignment) {
-    return reviewBox(row, 'OFFSET_UNSUPPORTED');
-  }
-  return { kind: 'column-leading-offset', xPt: x / EMU_PER_POINT, yPt: y / EMU_PER_POINT };
+type AnchorAxis = NonNullable<SourceRow['anchor']>['horizontal'];
+
+function offsetPoints(row: SourceRow, axis: AnchorAxis, reference: 'column' | 'paragraph'): number {
+  if (axis?.relativeTo !== reference) return reviewBox(row, 'REFERENCE_UNSUPPORTED');
+  if (axis.alignment || axis.offsetEmu === null) return reviewBox(row, 'OFFSET_UNSUPPORTED');
+  const points = axis.offsetEmu / EMU_PER_POINT;
+  if (Math.abs(points) > 2000) return reviewBox(row, 'OFFSET_UNSUPPORTED');
+  return points;
 }
 
-function projectBoxDecoration(row: SourceRow): NativeBox['decoration'] {
-  const geometry = row.geometry;
-  if (!geometry) return undefined;
-  const { paint, insetsEmu } = geometry;
-  if (geometry.rotationUnits !== 0 || !paint?.rectangular || !paint.fillRgb || !paint.strokeRgb || paint.strokeWidthEmu === null ||
-      !insetsEmu || insetsEmu.length !== 4 || insetsEmu.some(inset => inset === null || inset < 0)) {
+function projectBoxPlacement(row: SourceRow): NativeBox['placement'] {
+  if (row.anchor?.kind === 'inline') return undefined;
+  if (!row.anchor || row.bodyAnchorUtf16 !== 0 || row.wrapMode !== 'none') return reviewBox(row, 'REFERENCE_UNSUPPORTED');
+  return {
+    kind: 'column-leading-offset',
+    xPt: offsetPoints(row, row.anchor.horizontal, 'column'),
+    yPt: offsetPoints(row, row.anchor.vertical, 'paragraph'),
+  };
+}
+
+function validMeasure(emu: number | null, maxPt: number): emu is number {
+  return emu !== null && emu >= 0 && emu <= maxPt * EMU_PER_POINT;
+}
+
+type Dimensions = Pick<NativeBox, 'widthPt' | 'heightPt'>;
+type Decoration = NonNullable<NativeBox['decoration']>;
+type BoxContent = NonNullable<ReturnType<typeof readWordTextBoxSources>['contents'][number]>;
+
+function dimensionPoints(row: SourceRow, value: number | null) {
+  if (!value || !validMeasure(value, 2000)) return reviewBox(row, 'DIMENSIONS_UNSUPPORTED');
+  return value / EMU_PER_POINT;
+}
+
+function projectBoxInsets(row: SourceRow, size: Dimensions): Decoration['insetPt'] {
+  const insets = row.geometry?.insetsEmu;
+  if (insets?.length !== 4 || !insets.every(inset => validMeasure(inset, 100))) {
     return reviewBox(row, 'DECORATION_UNSUPPORTED');
   }
-  const [top, left, bottom, right] = insetsEmu;
+  const [top, left, bottom, right] = insets.map(inset => inset / EMU_PER_POINT);
+  if (top + bottom >= size.heightPt || left + right >= size.widthPt) return reviewBox(row, 'DECORATION_UNSUPPORTED');
+  return [top, left, bottom, right];
+}
+
+function projectBoxDecoration(row: SourceRow, size: Dimensions): Decoration {
+  if (row.geometry?.rotationUnits !== 0) return reviewBox(row, 'DECORATION_UNSUPPORTED');
+  const paint = row.geometry.paint;
+  if (!paint?.rectangular) return reviewBox(row, 'DECORATION_UNSUPPORTED');
+  if (!paint.fillRgb || !paint.strokeRgb) return reviewBox(row, 'DECORATION_UNSUPPORTED');
+  if (!validMeasure(paint.strokeWidthEmu, 50)) return reviewBox(row, 'DECORATION_UNSUPPORTED');
   return {
-    insetPt: [top! / EMU_PER_POINT, left! / EMU_PER_POINT, bottom! / EMU_PER_POINT, right! / EMU_PER_POINT],
-    fillRgb: paint.fillRgb, strokeRgb: paint.strokeRgb, strokeWidthPt: paint.strokeWidthEmu / EMU_PER_POINT,
+    insetPt: projectBoxInsets(row, size), fillRgb: paint.fillRgb, strokeRgb: paint.strokeRgb,
+    strokeWidthPt: paint.strokeWidthEmu / EMU_PER_POINT,
   };
 }
 
-function projectBox(row: SourceRow, paragraphs: readonly string[] | null): NativeBox {
-  if (!paragraphs || !row.anchor || row.bodyAnchorUtf16 === null) return reviewBox(row, 'CONTENT_UNSUPPORTED');
-  if (!row.nativeLayoutRepresentable) return reviewBox(row, 'LAYOUT_UNSUPPORTED');
-  const { widthEmu, heightEmu } = row.anchor;
-  if (!widthEmu || widthEmu < 0 || !heightEmu || heightEmu < 0) return reviewBox(row, 'DIMENSIONS_UNSUPPORTED');
+function projectBox(row: SourceRow, content: BoxContent | null): NativeBox {
+  if (!content || row.bodyAnchorUtf16 === null) return reviewBox(row, 'CONTENT_UNSUPPORTED');
+  if (!row.anchor || !row.nativeLayoutRepresentable) return reviewBox(row, 'LAYOUT_UNSUPPORTED');
+  const size = {
+    widthPt: dimensionPoints(row, row.anchor.widthEmu),
+    heightPt: dimensionPoints(row, row.anchor.heightEmu),
+  };
   const placement = projectBoxPlacement(row);
-  const decoration = projectBoxDecoration(row);
   return {
-    anchorUtf16: row.bodyAnchorUtf16, widthPt: widthEmu / EMU_PER_POINT, heightPt: heightEmu / EMU_PER_POINT, paragraphs,
-    ...(placement ? { placement } : {}), ...(decoration ? { decoration } : {}),
+    anchorUtf16: row.bodyAnchorUtf16, ...size, paragraphs: content.paragraphs,
+    ...(content.emphasis.length ? { emphasis: content.emphasis } : {}),
+    ...(placement ? { placement } : {}), decoration: projectBoxDecoration(row, size),
   };
 }
 
-function selectRepresentations(rows: readonly SourceRow[]): SourceRow[] {
-  const direct = rows.filter(row => row.variant === 'direct' && row.alternativeGroup === null);
-  const groupIds = new Set(rows.flatMap(row => row.alternativeGroup === null ? [] : [row.alternativeGroup]));
-  for (const id of groupIds) {
-    const group = rows.filter(row => row.alternativeGroup === id);
-    const choice = group.find(row => row.variant === 'choice');
-    const fallback = group.find(row => row.variant === 'fallback');
-    if (group.length !== 2 || !choice || !fallback || choice.structureSha256 !== fallback.structureSha256 ||
-        choice.bodyPosition !== fallback.bodyPosition || choice.bodyAnchorUtf16 !== fallback.bodyAnchorUtf16) {
-      return reviewBox(choice ?? fallback, 'ALTERNATIVES_DIFFER');
+function sameSourceBox(choice: SourceRow, fallback: SourceRow) {
+  return choice.structureSha256 === fallback.structureSha256 && choice.part === fallback.part &&
+    choice.bodyPosition === fallback.bodyPosition && choice.bodyAnchorUtf16 === fallback.bodyAnchorUtf16;
+}
+
+function assertMatchingAlternatives(group: readonly SourceRow[]) {
+  const [choice, fallback] = group;
+  if (group.length !== 2) return reviewBox(choice, 'ALTERNATIVES_DIFFER');
+  if (choice.variant !== 'choice' || fallback.variant !== 'fallback') return reviewBox(choice, 'ALTERNATIVES_DIFFER');
+  if (!choice.anchor || fallback.anchor) return reviewBox(choice, 'ALTERNATIVES_DIFFER');
+  if (!sameSourceBox(choice, fallback)) return reviewBox(choice, 'ALTERNATIVES_DIFFER');
+}
+
+function selectRepresentations(rows: readonly SourceRow[]) {
+  const groups = new Map<number, SourceRow[]>();
+  for (const row of rows) {
+    if (row.alternativeGroup === null) {
+      if (row.variant !== 'direct') reviewBox(row, 'ALTERNATIVE_UNBOUND');
+      continue;
     }
-    direct.push(choice);
+    const group = groups.get(row.alternativeGroup) ?? [];
+    group.push(row);
+    groups.set(row.alternativeGroup, group);
   }
-  if (rows.some(row => row.variant !== 'direct' && row.alternativeGroup === null)) reviewBox(undefined, 'ALTERNATIVE_UNBOUND');
-  return direct.sort((a, b) => a.ordinal - b.ordinal);
+  for (const group of groups.values()) assertMatchingAlternatives(group);
+  return rows.filter(row => row.variant !== 'fallback');
+}
+
+// Editorial coverage counts XML occurrences, including both sides of an admitted alternate.
+function coverageCounts(rows: readonly SourceRow[], contents: readonly (BoxContent | null)[]) {
+  const fallbacks = rows.filter(row => row.variant === 'fallback').length;
+  const counts = new Map<string, number>([
+    ['text_box', rows.length], ['drawing', rows.length - fallbacks],
+    ['legacy_graphic', fallbacks], ['alternate_content', fallbacks],
+  ]);
+  for (const content of contents) {
+    for (const { position } of content?.emphasis ?? []) {
+      if (position) counts.set(position, (counts.get(position) ?? 0) + 1);
+    }
+  }
+  return counts;
 }
 
 export async function projectNativeWordTextBoxes(bytes: Buffer) {
@@ -75,22 +129,15 @@ export async function projectNativeWordTextBoxes(bytes: Buffer) {
     archiveLabel: 'DOCX', maxCompressedBytes: 25 * 1024 * 1024, maxUncompressedBytes: 60 * 1024 * 1024,
     maxSingleEntryUncompressedBytes: 25 * 1024 * 1024, maxEntries: 1000, maxCompressionRatio: 120,
   });
-  const { rows, plainParagraphs, omitted } = readWordTextBoxSources(scanArchiveXmlEntries(entries));
+  const { rows, contents, omitted } = readWordTextBoxSources(scanArchiveXmlEntries(entries));
   if (omitted || !rows.length) reviewBox(undefined, 'INVENTORY_INCOMPLETE');
   const boxesByPosition = new Map<number, NativeBox[]>();
   for (const row of selectRepresentations(rows)) {
     if (row.part !== 'word/document.xml' || row.bodyPosition === null) reviewBox(row, 'BODY_BINDING_REQUIRED');
     const boxes = boxesByPosition.get(row.bodyPosition) ?? [];
-    boxes.push(projectBox(row, plainParagraphs[row.ordinal - 1] ?? null));
+    if (boxes.length >= 128) reviewBox(row, 'COUNT_UNSUPPORTED');
+    boxes.push(projectBox(row, contents[row.ordinal - 1] ?? null));
     boxesByPosition.set(row.bodyPosition, boxes);
   }
-  return {
-    boxesByPosition,
-    counts: new Map<string, number>([
-      ['text_box', rows.length],
-      ['drawing', rows.filter(row => row.anchor).length],
-      ['legacy_graphic', rows.filter(row => row.variant === 'fallback').length],
-      ['alternate_content', new Set(rows.flatMap(row => row.alternativeGroup === null ? [] : [row.alternativeGroup])).size],
-    ]),
-  };
+  return { boxesByPosition, counts: coverageCounts(rows, contents) };
 }
