@@ -53,6 +53,7 @@ import {
   verifyPersistedApplicationPayloadForPublication,
   verifyPersistedLocalPayloadForPublication,
 } from './backup-inventory.ts';
+import { assertApplicationBackupQuiescent } from './backup-quiescence.ts';
 import { acquireLocalDataLease } from './local-data-lease.ts';
 
 interface ArchiveEndpointLabels {
@@ -382,6 +383,7 @@ export async function createApplicationBackup(
   });
   const lease = await acquireLocalDataLease(source);
   try {
+    await assertApplicationBackupQuiescent(source);
     await assertBackupReady(source);
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
@@ -435,6 +437,7 @@ export async function createApplicationBackup(
       ...(authorizationBoundary ? { authorizationBoundary } : {}),
     });
     checkTransferCancellation(options);
+    await assertApplicationBackupQuiescent(source);
     await assertBackupReady(source);
     await writePrivateFile(join(target, APPLICATION_MANIFEST), Buffer.from(JSON.stringify(manifest)));
     await syncDirectory(target);

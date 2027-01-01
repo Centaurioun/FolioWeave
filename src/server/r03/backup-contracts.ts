@@ -38,7 +38,7 @@ const ProductionRecoverySchema = z.object({
 }).strict();
 export type ProductionRecovery = z.infer<typeof ProductionRecoverySchema>;
 
-export const APP_DISPOSITIONS = [
+export const LEGACY_APP_DISPOSITIONS_V1 = [
   { id: 'projects', disposition: 'included-and-validated' },
   { id: 'artifacts', disposition: 'included-and-validated' },
   { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
@@ -51,10 +51,32 @@ export const APP_DISPOSITIONS = [
   { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
 ] as const;
 
+export const APP_DISPOSITIONS = [
+  { id: 'projects', disposition: 'included-and-validated' },
+  { id: 'artifacts', disposition: 'included-and-validated' },
+  { id: 'native-jobs', disposition: 'included-recovered-no-replay' },
+  { id: 'native-job-writer-lock', disposition: 'refuse-if-present' },
+  { id: 'approvals', disposition: 'excluded-reauthorize' },
+  { id: 'execution-authority', disposition: 'excluded-reprovision-offline' },
+  { id: 'approval-claims', disposition: 'excluded-reconcile-before-backup' },
+  { id: 'approval-hmac-key', disposition: 'excluded-reprovision-offline' },
+  { id: 'native-discovery', disposition: 'excluded-recreate-empty' },
+  { id: 'native-materializations', disposition: 'excluded-regenerable-copies' },
+  { id: 'native-worker-locks', disposition: 'excluded-ephemeral' },
+  { id: 'external-configured-stores', disposition: 'excluded-not-under-data-root' },
+  { id: 'other-data-root-entries', disposition: 'excluded-unclassified' },
+] as const;
+
 export function applicationDispositions(recovery?: ProductionRecovery) {
   return recovery
     ? [...APP_DISPOSITIONS, { id: PRODUCTION_RECOVERY, disposition: 'included-history-only-no-replay' }]
     : APP_DISPOSITIONS;
+}
+
+export function legacyApplicationDispositionsV1(recovery?: ProductionRecovery) {
+  return recovery
+    ? [...LEGACY_APP_DISPOSITIONS_V1, { id: PRODUCTION_RECOVERY, disposition: 'included-history-only-no-replay' }]
+    : LEGACY_APP_DISPOSITIONS_V1;
 }
 
 export const LOCAL_DATA_LEASE_BOUNDARY = {
@@ -95,10 +117,15 @@ export const ApplicationManifestSchema = z.object({
   totalBytes: z.number().int().nonnegative().max(DEFAULT_MAX_BYTES),
   productionRecovery: ProductionRecoverySchema.optional(),
   stores: z.array(z.object({ id: z.string().min(1).max(64), disposition: z.string().min(1).max(64) }).strict())
-    .min(APP_DISPOSITIONS.length).max(APP_DISPOSITIONS.length + 1),
+    .min(LEGACY_APP_DISPOSITIONS_V1.length)
+    .max(APP_DISPOSITIONS.length + 1),
   files: z.array(BackupFileSchema).min(1).max(DEFAULT_MAX_FILES),
   authorizationBoundary: AuthorizationBoundarySchema.optional(),
-}).strict().refine(manifest => manifest.stores.length === applicationDispositions(manifest.productionRecovery).length);
+}).strict().refine(
+  manifest =>
+    manifest.stores.length === applicationDispositions(manifest.productionRecovery).length ||
+    manifest.stores.length === legacyApplicationDispositionsV1(manifest.productionRecovery).length,
+);
 
 export type BackupManifest = z.infer<typeof BackupManifestSchema>;
 export type AuthorizationBoundary = z.infer<typeof AuthorizationBoundarySchema>;
