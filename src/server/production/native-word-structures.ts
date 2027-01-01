@@ -82,6 +82,7 @@ function assertSupportedStructure(artifact: CompiledArticleArtifact, ctx: Projec
   const { boxes } = ctx;
   if (boxes && artifact.compilation.ir.mediaLibrary.assets.length) reviewRequired();
   const equations = new Set(artifact.lossReport.findings.filter(f=>f.construct==='m:oMath').map(f=>f.sourcePath));
+  const frozen = ctx.typography.properties.includes('metadata/frozen-field');
   const boxIndex = boxFindingIndex(artifact, boxes);
   for (const finding of artifact.lossReport.findings) {
     if (ctx.typography.equations && equations.has(finding.sourcePath)) {
@@ -89,6 +90,7 @@ function assertSupportedStructure(artifact: CompiledArticleArtifact, ctx: Projec
       // The loss report repeats an unsupported paragraph's classification on its note references.
       if (finding.blockId && ['endnote-reference','footnote-reference'].includes(finding.construct)) continue;
     }
+    if (frozen && ['simple-field-instruction','unsupported-field-instruction','field:unknown'].includes(finding.construct)) continue;
     if (isReplacedFolio(finding, ctx)) continue;
     if (isAccountedBoxFinding(finding, boxIndex)) continue;
     if (finding.disposition === 'unsupported' || !isAccountedProperty(finding.construct, ctx)) reviewRequired();

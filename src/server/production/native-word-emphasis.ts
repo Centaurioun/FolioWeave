@@ -1,3 +1,4 @@
+import {confirmFrozenField, frozenMetadata} from './frozen-word-fields.ts';
 import type { ContentLedgerFieldReference, ContentLedgerRun } from '../../../packages/docx-core/src/content-ledger.ts';
 import type { NativeWordEmphasis } from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import { IssueError } from './issue.ts';
@@ -80,7 +81,11 @@ export function projectWordRuns(
   templateTypography: boolean,
   fields: readonly ContentLedgerFieldReference[] = [],
 ) {
-  const links = staticLinks(fields);
+  const links = staticLinks(fields.filter(field=>{
+    if (!frozenMetadata(field.instruction)) return true;
+    if (!confirmFrozenField(field,paragraphs)) reviewRequired();
+    return false;
+  }));
   const emphasis: NativeWordEmphasis[] = [];
   let index = 0;
   let base = 0;

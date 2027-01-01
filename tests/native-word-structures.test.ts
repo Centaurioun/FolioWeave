@@ -275,3 +275,11 @@ test('multi-run field links preserve formatting and stop at the exact cached bou
     {startUtf16:1,endUtf16:3,hyperlink:url,italic:true},
   ]);
 });
+
+test('only author-locked metadata is materialized from its exact cache', async () => {
+  const body='<w:p><w:fldSimple w:instr="DATE" w:fldLock="true"><w:r><w:t>Ocak</w:t></w:r></w:fldSimple></w:p>';
+  assert.equal((await projectSource(body))[0].text,'Ocak');
+  for (const invalid of [body.replace('true','false'),body.replace('DATE','PAGE'),body.replace('DATE','INCLUDETEXT'),body.replace('Ocak','')]) {
+    await assert.rejects(projectSource(invalid),/REQUIRES_REVIEW/);
+  }
+});

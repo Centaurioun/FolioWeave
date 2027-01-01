@@ -1,3 +1,4 @@
+import {frozenMetadata} from '../production/frozen-word-fields.ts';
 import {scriptEquation} from '../../../packages/docx-core/src/script-equation.ts';
 import { createHash } from 'node:crypto';
 import { loadAndValidateZipArchive, scanArchiveXmlEntries } from '../../../packages/idml-core/src/index.ts';
@@ -457,7 +458,12 @@ function inspectLink(node: OrderedXmlNode, state: TransferInspectionState) {
 
 function inspectStaticField(child: OrderedXmlNode, state: TransferInspectionState) {
   const runs = childElements(child);
-  if (Object.keys(child[':@'] ?? {}).some(k=>k!=='@_w:instr')) refuseTransfer();
+  const attrs = child[':@'] ?? {};
+  if (Object.keys(attrs).some(k=>k!=='@_w:instr' && k!=='@_w:fldLock')) refuseTransfer();
+  if (frozenMetadata(String(attrs['@_w:instr'] ?? ''))) {
+    if (!['true','1','on'].includes(String(attrs['@_w:fldLock']))) refuseTransfer();
+    state.properties.add('metadata/frozen-field');
+  }
   if (!runs.length || runs.some(run=>getTagName(run)!=='w:r')) refuseTransfer();
   return runs.map(run=>inspectNativeRun(run,state)).join('');
 }
