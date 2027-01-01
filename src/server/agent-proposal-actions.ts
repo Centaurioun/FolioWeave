@@ -547,7 +547,7 @@ export interface AutomaticProposalExecutionInput {
  */
 export async function applyAutomaticProposal(
   input: AutomaticProposalExecutionInput,
-): Promise<ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' }> {
+): Promise<ProposalReceipt | { requestId: string; state: 'pending' | 'expired' | 'claimed_or_uncertain' }> {
   const claim = (requestId: string, actorId: string, decision: string) =>
     input.proposalWriter
       ? input.proposalWriter.claim(requestId, actorId, decision)
@@ -562,6 +562,8 @@ export async function applyAutomaticProposal(
       return currentStatus as ProposalReceipt | { requestId: string; state: 'expired' | 'claimed_or_uncertain' };
     }
     const loaded = await loadProposal(input.root, input.requestId);
+    // A mode switch or UUID replay cannot turn a manual review into a draft grant.
+    if (loaded.manualOnly) return currentStatus;
     if (input.retireStale || !canAutoApplyProposalAction(loaded.action)) {
       return finish({ requestId: input.requestId, state: 'stale' });
     }

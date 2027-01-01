@@ -28,6 +28,17 @@ export function isExplicitAutoLocalMode(
   return rawMode === 'auto';
 }
 
+// Discovery can supply the default only if the operator did not select a mode.
+export async function automaticDraftMode(
+  root: string,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+): Promise<boolean> {
+  if (env.FOLIOWEAVE_LOCAL_MODE?.trim() || env.FOLIOWEAVE_LOCAL_PAIRING_SECRET?.trim()) {
+    return isExplicitAutoLocalMode(env);
+  }
+  return localDraftWriterRunning(root);
+}
+
 export async function waitForExternalDraftWriter(root: string, requestId: string) {
   let receipt = await proposalStatus(root, requestId);
   for (
