@@ -11,6 +11,13 @@ import {
   extractStoryParagraphsFromXml,
 } from '../../packages/idml-core/src/composer/multi-frame.ts';
 import {
+  invertTransform,
+  parseAffineTransform,
+  polygonBounds,
+  transformBounds,
+  transformPolygon,
+} from '../../packages/idml-core/src/geometry.ts';
+import {
   inspectIdmlArchiveSession,
   withIdmlArchiveSessionScope,
 } from '../../packages/idml-core/src/index.ts';
@@ -25,7 +32,11 @@ import {
   type CompositionProfileRef,
   type IssueCompositionRequest,
 } from '../../packages/contracts/src/index.ts';
-import type { StructuredArticle } from '../../packages/contracts/src/index.ts';
+import type {
+  IdmlSpreadRecord,
+  IdmlTextFrameRecord,
+  StructuredArticle,
+} from '../../packages/contracts/src/index.ts';
 import {
   CompositionRefusalError,
   hasCompiledBlockContent,
@@ -49,12 +60,13 @@ export const OVERFLOW_SAFE_V1_PROFILE_CONTENT = Object.freeze({
     insetPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.insetPt }),
     fontSizePt: 10,
     leadingPt: 14,
-    marginsPt: Object.freeze({ top: 56, right: 56, bottom: 56, left: 56 }),
+    marginsPt: Object.freeze({ ...DEFAULT_TURKISH_TYPOGRAPHY_LOCK.marginsPt }),
     paragraphSpaceAfterPt: 6,
     avgCharWidthRatio: 0.56,
   }),
   geometry: Object.freeze({
     continuationPage: 'match-inspected-initial-page-v1',
+    marginPolicy: 'idml-margin-preference-with-36pt-fallback-v1',
     allowFrameExpansion: false,
     allowPageExpansion: true,
     maxContinuationFrames: 0,
@@ -152,6 +164,56 @@ export interface OverflowSafeCompositionResult {
     verifiedStories: string[];
     unchangedEntryCount: number;
     nativeLayoutVerified: false;
+  };
+}
+
+const roundPt = (value: number): number => {
+  const rounded = Number(value.toFixed(4));
+  return rounded === 0 ? 0 : rounded;
+};
+
+function resolvePageLocalInitialFrame(params: {
+  frameId: string;
+  frame: IdmlTextFrameRecord | undefined;
+  page: IdmlSpreadRecord['pages'][number] | undefined;
+  pageIndex: number;
+  previousPage: number;
+  columnGutterPt: number;
+}) {
+  const { frameId, frame, page, pageIndex, previousPage, columnGutterPt } = params;
+  if (!frame?.pageId || !frame.parentStoryResolved || frame.nestingDepth || frame.resolutionConfidence !== 'exact' ||
+      pageIndex < previousPage || !frame.worldBounds) {
+    throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
+  }
+  if (!page?.rawBounds || !page.itemTransform) {
+    throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  }
+  const pageTransformResolution = parseAffineTransform(page.itemTransform);
+  if (pageTransformResolution.status !== 'resolved') {
+    throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  }
+  const inversePageTransform = invertTransform(pageTransformResolution.transform);
+  if (inversePageTransform.status !== 'resolved') {
+    throw new CompositionRefusalError('OVERFLOW_INITIAL_PAGE_GEOMETRY_UNAVAILABLE');
+  }
+  const pageLocalFrameBounds =
+    frame.geometry?.polygon && frame.geometry.polygon.length >= 3
+      ? polygonBounds(transformPolygon(inversePageTransform.transform, frame.geometry.polygon))
+      : transformBounds(inversePageTransform.transform, frame.worldBounds);
+  const frameTopPt = roundPt(pageLocalFrameBounds.top);
+  const frameLeftPt = roundPt(pageLocalFrameBounds.left);
+  const frameWidthPt = roundPt(pageLocalFrameBounds.right - pageLocalFrameBounds.left);
+  const frameHeightPt = roundPt(pageLocalFrameBounds.bottom - pageLocalFrameBounds.top);
+  const currentPageWidthPt = roundPt(page.rawBounds.right - page.rawBounds.left);
+  const currentPageHeightPt = roundPt(page.rawBounds.bottom - page.rawBounds.top);
+  if (frameWidthPt <= 0 || frameHeightPt <= 0 || currentPageWidthPt <= 0 || currentPageHeightPt <= 0) {
+    throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
+  }
+  return {
+    frameId, pageIndex, pageId: frame.pageId as string, spreadId: frame.spreadId as string,
+    widthPt: frameWidthPt, heightPt: frameHeightPt, columnCount: (frame.columnCount ?? 1) as number,
+    columnGutterPt, topPt: frameTopPt, leftPt: frameLeftPt,
+    pageBoundsPt: page.rawBounds as { top: number; left: number; bottom: number; right: number },
   };
 }
 
@@ -278,26 +340,27 @@ export async function composeOverflowSafeV1(input: {
   const initialFrames = sourceChain.orderedFrameIds.map(frameId => {
     const frame = activeFrames.find(f => f.frameId === frameId);
     const pageIndex = pages.findIndex(p => p.page.pageId === frame?.pageId && p.spreadId === frame?.spreadId);
-    const page = pages[pageIndex]?.page;
-    const box = frame?.worldBounds, origin = page?.worldBounds;
-    if (!frame?.pageId || !frame.parentStoryResolved || frame.nestingDepth || frame.resolutionConfidence !== 'exact' ||
-        pageIndex < previousPage || !page || !box || !origin || box.bottom <= box.top || box.right <= box.left ||
-        origin.bottom <= origin.top || origin.right <= origin.left) {
-      throw new CompositionRefusalError('OVERFLOW_INITIAL_FRAME_GEOMETRY_UNAVAILABLE');
-    }
+    const resolved = resolvePageLocalInitialFrame({
+      frameId,
+      frame,
+      page: pages[pageIndex]?.page,
+      pageIndex,
+      previousPage,
+      columnGutterPt: profile.geometry.columnGutterPt,
+    });
     previousPage = pageIndex;
-    return { frameId, pageIndex, pageId: frame.pageId, spreadId: frame.spreadId,
-      widthPt: box.right - box.left, heightPt: box.bottom - box.top, columnCount: frame.columnCount ?? 1,
-      columnGutterPt: profile.geometry.columnGutterPt, topPt: box.top - origin.top, leftPt: box.left - origin.left,
-      pageBoundsPt: { top: 0, left: 0, bottom: origin.bottom - origin.top, right: origin.right - origin.left } };
+    return resolved;
   });
   const initialFrame = initialFrames[0]!;
+  const initialPage = pages[initialFrame.pageIndex]!.page;
   const frameWidthPt = initialFrame.widthPt, frameHeightPt = initialFrame.heightPt;
-  const pageWidthPt = initialFrame.pageBoundsPt.right, pageHeightPt = initialFrame.pageBoundsPt.bottom;
-  const typography = { ...profile.typography, marginsPt: { ...profile.typography.marginsPt }, insetPt: { ...profile.typography.insetPt } };
   const reservedFrameIds = new Set(report.textFrames.map((frame) => frame.frameId));
   const reservedPageIds = new Set(report.spreads.flatMap((candidate) => candidate.pages.map((candidatePage) => candidatePage.pageId)));
   const reservedSpreadIds = new Set(report.spreads.map((candidate) => candidate.spreadId));
+  const pageWidthPt = roundPt(initialPage.rawBounds!.right - initialPage.rawBounds!.left);
+  const pageHeightPt = roundPt(initialPage.rawBounds!.bottom - initialPage.rawBounds!.top);
+  const resolvedMarginsPt = initialPage.marginsPt ?? profile.typography.marginsPt;
+  const typography = { ...profile.typography, marginsPt: { ...resolvedMarginsPt }, insetPt: { ...profile.typography.insetPt } };
   const layout = solveOverflowLayout({
     storyId: item.targetStoryId, blocks,
     initialFrames, typography, existingTotalPageCount: report.counts.pages, pageBoundsPt: initialFrame.pageBoundsPt,

@@ -22,6 +22,10 @@ import {
   type StagedPreviewInfo,
 } from './OptimizationPreviewPanel.tsx';
 import {
+  StoryFlowContinuationBanner,
+  type StoryFlowContinuationHandoffContext,
+} from './StoryFlowContinuationBanner.tsx';
+import {
   applyArticleSectionChange,
   applyOptionalSectionNumber,
   buildReviewedTransitionPayload,
@@ -107,6 +111,8 @@ interface IssuePlannerViewProps {
   onUnsavedChangesChange?: (hasUnsavedChanges: boolean) => void;
   isBusy: boolean;
   onOpenLayoutSelection?: (selection: DesignerWorkspaceSelection) => void;
+  continuationHandoff?: StoryFlowContinuationHandoffContext | null;
+  onDismissContinuationHandoff?: () => void;
 }
 
 export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
@@ -124,6 +130,8 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
   onUnsavedChangesChange,
   isBusy,
   onOpenLayoutSelection,
+  continuationHandoff,
+  onDismissContinuationHandoff,
 }) => {
   const [issueTitle, setIssueTitle] = useState(plan?.issueTitle ?? '');
   const [issueNumber, setIssueNumber] = useState(plan?.issueNumber ?? '1');
@@ -672,6 +680,9 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
       )}
 
       {/* Feedback Banner */}
+      {continuationHandoff && continuationHandoff.planId === plan.planId && onDismissContinuationHandoff && (
+        <StoryFlowContinuationBanner context={continuationHandoff} onDismiss={onDismissContinuationHandoff} />
+      )}
       <PlanFeedbackBanners
         saveMessage={saveMessage}
         saveError={saveError}
@@ -807,17 +818,7 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
             <span>expectedVersion: {plan.version}</span>
           </div>
           <pre className="text-xs font-mono tabular-nums leading-relaxed">
-            {JSON.stringify(
-              {
-                ...plan,
-                issueTitle,
-                issueNumber,
-                targetPageBudget,
-                articles: items,
-              },
-              null,
-              2
-            )}
+            {JSON.stringify({ ...plan, issueTitle, issueNumber, targetPageBudget, articles: items }, null, 2)}
           </pre>
         </div>
       )}
@@ -868,6 +869,10 @@ export const IssuePlannerView: React.FC<IssuePlannerViewProps> = ({
                     isBusy={isBusy}
                     isSaving={isSaving}
                     externalPlanChanged={externalPlanChanged}
+                    isContinuationTarget={
+                      continuationHandoff?.planId === plan.planId &&
+                      continuationHandoff.articleId === item.articleId
+                    }
                     onSectionLabelChange={handleArticleSectionLabelChange}
                     onSectionChange={handleArticleSectionChange}
                     onOpenReassignMembershipDialog={openReassignMembershipDialog}

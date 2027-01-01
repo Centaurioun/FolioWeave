@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import type { BackupPayloadFileEntry, RepositoryDryRunResult } from '../backup-verifier.ts';
+import type { ExcludedOrphanArtifactRecord } from '../local-backup-artifact-orphans.ts';
 import { PROJECT_SOURCE_FILE_ID } from '../project-store-contract.ts';
+
+export type { ExcludedOrphanArtifactRecord };
 
 export const BACKUP_MANIFEST = 'backup-manifest-v1.json';
 export const WORKSPACE = 'workspace-v1.json';
@@ -150,6 +153,8 @@ export interface LocalBackupOptions {
   dryRunRepositoryLoad?: boolean;
   maxDryRunBlobBytes?: number;
   onRepositoryDryRun?: (result: RepositoryDryRunResult) => void;
+  /** Opt-in for createApplicationBackup only: skip verified unmanifested artifact blobs without mutating dataRoot. */
+  excludeOrphanArtifacts?: boolean;
   /** Deterministic fault points used by focused recovery/atomicity tests. */
   fault?: (point: RestoreFaultPoint) => void | Promise<void>;
 }
@@ -182,6 +187,8 @@ export interface LocalBackupResult {
     verifiedBlobTotalBytes: number;
     repositoryDryRun: RepositoryDryRunResult;
   };
+  /** Present for createApplicationBackup when excludeOrphanArtifacts is enabled. */
+  excludedOrphanArtifacts?: ExcludedOrphanArtifactRecord[];
 }
 
 export interface LocalDataLease {

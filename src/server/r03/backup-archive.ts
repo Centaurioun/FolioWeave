@@ -11,6 +11,13 @@ import {
 } from '../backup-verifier.ts';
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
 import { inspectExecutionAuthority } from '../execution-authority-store.ts';
+import {
+  prepareArtifactOrphanExclusion,
+  sortExcludedOrphanArtifacts,
+  tryRecordExcludedOrphanArtifact,
+  verifyArtifactManifestUnchanged,
+  type ArtifactOrphanExclusionContext,
+} from '../local-backup-artifact-orphans.ts';
 import { loadNativeApprovalKey } from '../native-approval-key.ts';
 import { projectSourceBlobFileName } from '../project-store-contract.ts';
 import {
@@ -90,6 +97,7 @@ async function collectApplicationStore(
   maxBytes: number,
   maxFiles: number,
   onFileHashed?: LocalBackupOptions['onFileHashed'],
+  orphanExclusion?: ArtifactOrphanExclusionContext,
 ): Promise<void> {
   await mkdir(destination, { mode: 0o700 });
   const visit = async (current: string, relativePath: string): Promise<void> => {
@@ -98,6 +106,9 @@ async function collectApplicationStore(
       throw new Error(`Unsafe ${storeRoot} backup path`);
     }
     if (metadata.isDirectory()) {
+      if (storeRoot === 'artifacts-v1' && relativePath.startsWith('objects/') && relativePath.split('/').length > 2) {
+        throw new Error(`Unsafe ${storeRoot} backup path`);
+      }
       validateApplicationPath(`${storeRoot}/${relativePath}`);
       for (const name of (await readdir(current)).sort()) {
         const nextRelative = relativePath ? `${relativePath}/${name}` : name;
@@ -108,6 +119,9 @@ async function collectApplicationStore(
     }
     if (!metadata.isFile() || metadata.nlink !== 1) {
       throw new Error(`Backup payload must be a single-link regular file: ${relativePath}`);
+    }
+    if (orphanExclusion && await tryRecordExcludedOrphanArtifact(orphanExclusion, current, relativePath, DEFAULT_MAX_BYTES)) {
+      return;
     }
     const path = `${storeRoot}/${relativePath}`;
     if (state.fileMap.size + 1 > maxFiles) {
@@ -120,6 +134,9 @@ async function collectApplicationStore(
     const destinationPath = join(destination, ...relativePath.split('/'));
     await mkdir(dirname(destinationPath), { recursive: true, mode: 0o700 });
     const copied = await streamCopyAndHashPrivateFileWithIdentity(current, destinationPath, remainingBytes, path);
+    if (orphanExclusion && relativePath === 'artifact-manifest-v1.json') {
+      verifyArtifactManifestUnchanged(orphanExclusion, copied);
+    }
     onFileHashed?.({ path, phase: 'transfer' });
     state.totalBytes += copied.sizeBytes;
     state.fileMap.set(path, { path, sizeBytes: copied.sizeBytes, sha256: copied.sha256 });
@@ -137,13 +154,23 @@ async function collectApplicationStore(
 async function collectApplicationPayload(ctx: {
   source: string; payload: string; state: ApplicationTransferState;
   maxBytes: number; maxFiles: number; options: LocalBackupOptions;
+  orphanExclusion?: ArtifactOrphanExclusionContext;
 }) {
-  const { source, payload, state, maxBytes, maxFiles, options } = ctx;
+  const { source, payload, state, maxBytes, maxFiles, options, orphanExclusion } = ctx;
   for (const storeRoot of APP_STORE_ROOTS) {
     const from = join(source, storeRoot);
     const to = join(payload, storeRoot);
     await requirePrivateDirectory(from, `${storeRoot} store`);
-    await collectApplicationStore(from, to, storeRoot, state, maxBytes, maxFiles, options.onFileHashed);
+    await collectApplicationStore(
+      from,
+      to,
+      storeRoot,
+      state,
+      maxBytes,
+      maxFiles,
+      options.onFileHashed,
+      storeRoot === 'artifacts-v1' ? orphanExclusion : undefined,
+    );
   }
   // A previously recovered history stays inert through subsequent backup cycles.
   const prior = join(source, PRODUCTION_RECOVERY);
@@ -315,6 +342,9 @@ export async function createLocalBackup(
   destination: string,
   options: LocalBackupOptions = {},
 ): Promise<LocalBackupResult> {
+  if (options.excludeOrphanArtifacts) {
+    throw new Error('excludeOrphanArtifacts is only supported for createApplicationBackup');
+  }
   options = withTransferCancellation(options);
   const source = requireAbsolute(sourceRoot, 'source workspace');
   const lease = await acquireLocalDataLease(dirname(source), { adjustRootPermissions: false });
@@ -385,12 +415,15 @@ export async function createApplicationBackup(
   try {
     await assertApplicationBackupQuiescent(source);
     await assertBackupReady(source);
+    const orphanExclusion = options.excludeOrphanArtifacts
+      ? await prepareArtifactOrphanExclusion(join(source, 'artifacts-v1'))
+      : undefined;
     await mkdir(target, { mode: 0o700 });
     await chmod(target, 0o700);
     const payload = join(target, 'payload');
     await mkdir(payload, { mode: 0o700 });
     const state: ApplicationTransferState = { fileMap: new Map(), identityMap: new Map(), totalBytes: 0 };
-    await collectApplicationPayload({ source, payload, state, maxBytes, maxFiles, options });
+    await collectApplicationPayload({ source, payload, state, maxBytes, maxFiles, options, orphanExclusion });
     if (state.fileMap.size === 0) throw new Error('Application backup has no durable payload');
     if (state.totalBytes > maxBytes || state.fileMap.size > maxFiles) {
       throw new Error('Application backup exceeds configured file or byte limit');
@@ -446,6 +479,7 @@ export async function createApplicationBackup(
       fileCount: manifest.fileCount,
       totalBytes: state.totalBytes,
       manifestPath: join(target, APPLICATION_MANIFEST),
+      ...(orphanExclusion ? { excludedOrphanArtifacts: sortExcludedOrphanArtifacts(orphanExclusion.excludedOrphanArtifacts) } : {}),
       productionRecovery,
     };
   } finally {

@@ -18,9 +18,11 @@ import { DEFAULT_MAX_XML_DEPTH, type SafeXmlInput, type SafeXmlParser } from '..
 import { resolveCanonicalSpreadEntries, type CanonicalSpreadEntry } from '../spread-order.ts';
 import {
   isVisibleAttribute,
+  parseMarginPreference,
   toArray,
   type AddFindingFn,
   type BoundsBox,
+  type IdmlMarginsPt,
   type StoryReferenceMaps,
 } from './shared.ts';
 import {
@@ -242,7 +244,11 @@ function resolveSinglePageGeometry(pageNode: Record<string, any>): {
   }
 }
 
-function buildSpreadPages(pageNodes: Array<Record<string, any>>, spreadId: string): IdmlSpreadRecord['pages'] {
+function buildSpreadPages(
+  pageNodes: Array<Record<string, any>>,
+  spreadId: string,
+  documentMarginsPt: IdmlMarginsPt | null,
+): IdmlSpreadRecord['pages'] {
   return pageNodes.map((p, idx) => {
     const geom = resolveSinglePageGeometry(p);
     return {
@@ -255,6 +261,11 @@ function buildSpreadPages(pageNodes: Array<Record<string, any>>, spreadId: strin
       worldBounds: geom.worldBounds,
       coordinateFrame: 'raw-object' as const,
       polygon: geom.polygon,
+      itemTransform:
+        typeof p['@_ItemTransform'] === 'string' && p['@_ItemTransform'].trim() !== ''
+          ? p['@_ItemTransform'].trim()
+          : null,
+      marginsPt: parseMarginPreference(p.MarginPreference) ?? documentMarginsPt,
     };
   });
 }
@@ -519,6 +530,7 @@ function resolveSingleSpreadEntry(params: {
   rawFiles: ReadonlyMap<string, SafeXmlInput>;
   xmlParser: SafeXmlParser;
   layerVisibility: ReadonlyMap<string, boolean>;
+  documentMarginsPt: IdmlMarginsPt | null;
   addFinding: AddFindingFn;
   spreads: IdmlSpreadRecord[];
   textFrames: IdmlTextFrameRecord[];
@@ -541,7 +553,7 @@ function resolveSingleSpreadEntry(params: {
     recordDocumentSpreadPageTransforms(pageNodes, params.spreadPageTransforms, params.duplicateSpreadPageIds);
   }
 
-  const pages = buildSpreadPages(pageNodes, spreadId);
+  const pages = buildSpreadPages(pageNodes, spreadId, params.documentMarginsPt);
   const discoveredFrames = collectFramesRecursively(spreadNode, null, 0, []);
   for (const pNode of pageNodes) collectFramesRecursively(pNode, null, 0, discoveredFrames);
 
@@ -570,6 +582,7 @@ export function resolveSpreadsAndFrames(params: {
   rawFiles: ReadonlyMap<string, SafeXmlInput>;
   xmlParser: SafeXmlParser;
   layerVisibility: ReadonlyMap<string, boolean>;
+  documentMarginsPt?: IdmlMarginsPt | null;
   addFinding: AddFindingFn;
 }): ResolvedSpreadsAndFrames {
   const {
@@ -581,6 +594,7 @@ export function resolveSpreadsAndFrames(params: {
     layerVisibility,
     addFinding,
   } = params;
+  const documentMarginsPt = params.documentMarginsPt ?? null;
   const spreads: IdmlSpreadRecord[] = [];
   const textFrames: IdmlTextFrameRecord[] = [];
   const imageFrames: IdmlImageFrameRecord[] = [];
@@ -597,7 +611,7 @@ export function resolveSpreadsAndFrames(params: {
   reportUndeclaredSpreadEntries(undeclaredSpreadEntries, addFinding);
   for (const entry of spreadEntries) {
     nestedGroupFramesCount += resolveSingleSpreadEntry({
-      entry, rawFiles, xmlParser, layerVisibility, addFinding,
+      entry, rawFiles, xmlParser, layerVisibility, documentMarginsPt, addFinding,
       spreads, textFrames, imageFrames, spreadPageTransforms,
       duplicateSpreadPageIds, storyReferences,
     });

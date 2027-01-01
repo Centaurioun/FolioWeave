@@ -21,6 +21,46 @@ export function extractPageGeometries(
     const widthMm = widthPt === null ? null : Number((widthPt * PT_TO_MM).toFixed(2));
     const heightMm = heightPt === null ? null : Number((heightPt * PT_TO_MM).toFixed(2));
 
+    const mp = page.marginsPt;
+    const hasValidMargins = Boolean(
+      valid &&
+      widthPt !== null &&
+      heightPt !== null &&
+      mp &&
+      Number.isFinite(mp.top) && mp.top >= 0 &&
+      Number.isFinite(mp.bottom) && mp.bottom >= 0 &&
+      Number.isFinite(mp.left) && mp.left >= 0 &&
+      Number.isFinite(mp.right) && mp.right >= 0 &&
+      widthPt - mp.left - mp.right > 0 &&
+      heightPt - mp.top - mp.bottom > 0
+    );
+    const marginsPt = hasValidMargins && mp
+      ? {
+          top: Number(mp.top.toFixed(2)),
+          bottom: Number(mp.bottom.toFixed(2)),
+          inside: Number(mp.left.toFixed(2)),
+          outside: Number(mp.right.toFixed(2)),
+        }
+      : null;
+    const marginsMm = hasValidMargins && mp
+      ? {
+          top: Number((mp.top * PT_TO_MM).toFixed(2)),
+          bottom: Number((mp.bottom * PT_TO_MM).toFixed(2)),
+          inside: Number((mp.left * PT_TO_MM).toFixed(2)),
+          outside: Number((mp.right * PT_TO_MM).toFixed(2)),
+        }
+      : null;
+    const liveAreaBounds = hasValidMargins && mp && bounds
+      ? {
+          top: Number((bounds.top + mp.top).toFixed(2)),
+          left: Number((bounds.left + mp.left).toFixed(2)),
+          bottom: Number((bounds.bottom - mp.bottom).toFixed(2)),
+          right: Number((bounds.right - mp.right).toFixed(2)),
+        }
+      : null;
+    const liveAreaPt2 = hasValidMargins && mp && widthPt !== null && heightPt !== null
+      ? Number(((widthPt - mp.left - mp.right) * (heightPt - mp.top - mp.bottom)).toFixed(2))
+      : null;
     return {
       pageId: page.pageId,
       pageName: page.name,
@@ -34,11 +74,10 @@ export function extractPageGeometries(
       // are not evidence for recto/verso assignment.
       parity: spread.pages.length === 1 ? 'single' : 'unknown',
       pageBounds: valid ? { ...bounds } : null,
-      // Page bounds alone do not describe the publication's margin guides or live area.
-      marginsPt: null,
-      marginsMm: null,
-      liveAreaBounds: null,
-      liveAreaPt2: null,
+      marginsPt,
+      marginsMm,
+      liveAreaBounds,
+      liveAreaPt2,
       totalAreaPt2: widthPt === null || heightPt === null ? null : Number((widthPt * heightPt).toFixed(2)),
     };
   });
