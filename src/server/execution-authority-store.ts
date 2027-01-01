@@ -640,6 +640,12 @@ export function openExecutionAuthority(options: {
         return retireInternal(runId, actorId, p, a, r, now(), 'reservation-recovered', true);
       });
     },
+    recoveryState() {
+      return transaction(() => ({
+        pending: !!get("SELECT 1 FROM runs WHERE state IN ('queued','reserved','retiring','dispatching','unknown') LIMIT 1"),
+        hasHistory: !!get('SELECT 1 FROM runs LIMIT 1') || !!get('SELECT 1 FROM approvals LIMIT 1'),
+      }));
+    },
     getRun(runId: string, actorId: string) {
       return transaction(() => {
         const row = owned(runId, actorId);
