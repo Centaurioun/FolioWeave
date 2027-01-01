@@ -146,25 +146,20 @@ function validatePreflightCheckEntries(
 
     if (check.status === 'PASS') {
       validatePassCheckBinaryGate(check, i, report, ctx);
-    } else if (check.status === 'FAIL') {
-      actualFailIds.push(check.checkId);
-      if (!check.blocking) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['checks', i, 'blocking'],
-          message: `FAIL check "${check.checkId}" must be blocking.`,
-        });
-      }
-    } else {
-      actualNotTestedIds.push(check.checkId);
-      if (check.blocking) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['checks', i, 'blocking'],
-          message: `NOT_TESTED check "${check.checkId}" cannot be blocking.`,
-        });
-      }
+      continue;
     }
+
+    const failed = check.status === 'FAIL';
+    const ids = failed ? actualFailIds : actualNotTestedIds;
+    ids.push(check.checkId);
+    if (check.blocking === failed) continue;
+    ctx.addIssue({
+      code: 'custom',
+      path: ['checks', i, 'blocking'],
+      message: failed
+        ? `FAIL check "${check.checkId}" must be blocking.`
+        : `NOT_TESTED check "${check.checkId}" cannot be blocking.`,
+    });
   }
 
   return { seenCheckIds, actualFailIds, actualNotTestedIds };
