@@ -35,6 +35,7 @@
     "hygiene:check": "tsx scripts/check-toolchain-hygiene.ts",
     "lint": "tsc --noEmit && tsx scripts/check-toolchain-hygiene.ts && eslint .",
     "test": "tsx scripts/run-unit-tests.ts",
+    "test:browser-security": "tsx --test tests/e2e/file-download-security.test.ts",
     "e2e": "node tests/e2e/run.mjs"
   },
   "dependencies": {

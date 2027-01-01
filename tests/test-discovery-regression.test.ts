@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -329,4 +329,27 @@ test('runDiscoveredTests preserves node --import tsx --test with process isolati
     rmSync(root, { recursive: true, force: true });
     rmSync(emptyRepo, { recursive: true, force: true });
   }
+});
+
+test('browser download security test is excluded from unit-test discovery and unit shards never invoke Playwright', () => {
+  const discovered = discoverUnitTestFiles(repositoryRoot);
+  assert.equal(
+    discovered.some((file) => file.endsWith('file-download-security.test.ts')),
+    false,
+    'file-download-security.test.ts must run in the cached browser job, not unit-test shards',
+  );
+  for (const file of discovered) {
+    const source = readFileSync(join(repositoryRoot, file), 'utf8');
+    assert.doesNotMatch(
+      source,
+      /from\s+['"](?:@playwright\/test|playwright)['"]/,
+      `discovered unit test "${file}" must not import Playwright`,
+    );
+  }
+  const runnerSource = readFileSync(join(repositoryRoot, 'scripts', 'run-unit-tests.ts'), 'utf8');
+  assert.doesNotMatch(
+    runnerSource,
+    /playwright['",\s]+install|--with-deps/,
+    'scripts/run-unit-tests.ts must never invoke Playwright browser or OS dependency installation',
+  );
 });

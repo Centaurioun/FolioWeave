@@ -9,10 +9,10 @@ import test from 'node:test';
 import {
   buildSampleSourceProofPdfBuffer,
   buildSyntheticDocxBuffer,
-} from '../packages/fixtures/src/index.ts';
-import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
-import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
-import { createAppServer } from '../server.ts';
+} from '../../packages/fixtures/src/index.ts';
+import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from '../helpers/project-repository.ts';
+import { LOCAL_API_TOKEN_COOKIE, LOCAL_API_TOKEN_HEADER } from '../../src/server/local-api-token.ts';
+import { createAppServer } from '../../server.ts';
 
 async function listen(app: Express) {
   const server: Server = createServer(app as unknown as import('node:http').RequestListener);
