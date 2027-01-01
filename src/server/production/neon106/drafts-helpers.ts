@@ -153,7 +153,7 @@ export function buildImageCandidates(ctx: {
 
       const file = plannedImageSource(repo, plan.projectId, row.fileId, row.sourceSha256);
       totalBytes += file.sizeBytes;
-      if (totalBytes > 128 * 1024 * 1024 || prior.length + sources.length > 100) {
+      if (totalBytes > 256 * 1024 * 1024 || prior.length + sources.length > 4997) {
         throw new IssueError('NATIVE_IMAGE_LIMIT');
       }
 
