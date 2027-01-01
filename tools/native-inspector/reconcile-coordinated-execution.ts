@@ -7,7 +7,7 @@ import { probeProcessState } from '../../packages/native-bridge/src/durable-host
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../../src/server/execution-authority-reconciliation.js';
 import { createCoordinatedRecoveryReceipts } from '../../src/server/coordinated-recovery-verifier.js';
 import type { openExecutionAuthority } from '../../src/server/execution-authority-store.js';
-import type { NativeJobStore } from '../../src/server/native-job-store.js';
+import { reloadNativeJobStore, type NativeJobStore } from '../../src/server/native-job-store.js';
 
 type Quiescence = NonNullable<Parameters<typeof reconcileJob>[1]>['operatorQuiescence'];
 type Authority = ReturnType<typeof openExecutionAuthority>;
@@ -187,7 +187,7 @@ export async function synchronizeVerifiedNativeJob(
   outcome: 'succeeded' | 'failed',
 ): Promise<{ jobId: string; projectId: string; state: 'succeeded' | 'failed'; jobVersion: number }> {
   try {
-    await jobStore.reloadAndReconcile();
+    await reloadNativeJobStore(jobStore, 'reconcile');
     const current = await jobStore.get(binding.jobId);
     if (!current || current.jobId !== binding.jobId || current.projectId !== expectedProjectId) {
       throw new Error('COORDINATED_RECOVERY_JOB_MISMATCH');
@@ -205,7 +205,7 @@ export async function synchronizeVerifiedNativeJob(
     } catch (error) {
       // A post-append fault can report an error after the journal committed.
       try {
-        await jobStore.reloadAndReconcile();
+        await reloadNativeJobStore(jobStore, 'reconcile');
       } catch (diagnostic) {
         throw new Error('COORDINATED_RECOVERY_JOB_SYNC_FAILED', { cause: new AggregateError([error, diagnostic]) });
       }

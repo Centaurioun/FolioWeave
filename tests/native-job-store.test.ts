@@ -3,7 +3,7 @@ import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { NativeJobStore } from '../src/server/native-job-store.ts';
+import { NativeJobStore, reloadNativeJobStore } from '../src/server/native-job-store.ts';
 
 const digest = (ch: string) => ch.repeat(64);
 const input = (overrides: Record<string, unknown> = {}) => ({
@@ -294,34 +294,64 @@ test('store rejects non-private roots and symlinked snapshot, journal and writer
   assert.equal(await (await import('node:fs/promises')).readFile(lockTarget, 'utf8'), '123\n');
 });
 
-test('reload stays fail-closed when poisoned while reloadAndReconcile clears poisoning across write, sync, snapshot, and stale-head faults', async (t) => {
-  for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
-    let shouldFail = false;
+for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
+  test(`reloadNativeJobStore enforces fail-closed vs reconcile policies after ${faultPoint} poisoning`, async (t) => {
+    let injectFault = true;
     const { store } = await fixture(t, {
-      snapshotEvery: faultPoint === 'snapshot-write' ? 2 : 32,
+      snapshotEvery: 1,
       fault: (point) => {
-        if (shouldFail && point === faultPoint) {
-          shouldFail = false;
+        if (injectFault && point === faultPoint) {
+          injectFault = false;
           throw new Error(`injected ${faultPoint} failure`);
         }
       },
     });
-    const job = await store.create(input());
-    shouldFail = true;
-    await assert.rejects(store.transition(job.jobId, 'running'), new RegExp(`injected ${faultPoint} failure`));
-    assert.equal(store.isPoisoned(), true, `${faultPoint} must poison store`);
-    await assert.rejects(store.reload(), /poison/i);
-    assert.equal(store.isPoisoned(), true, 'routine reload must not clear poisoning');
+    const cleanReload = await reloadNativeJobStore(store, 'fail-closed');
+    assert.equal(cleanReload.clearedPoisoned, false);
 
-    await store.reloadAndReconcile();
-    assert.equal(store.isPoisoned(), false, `reloadAndReconcile must clear poisoning after ${faultPoint}`);
-    assert.equal((await store.get(job.jobId))?.state, 'running');
+    await assert.rejects(store.create(input()), new RegExp(faultPoint));
+    assert.equal(store.isPoisoned(), true);
+    await assert.rejects(store.reload(), /poisoned/i);
+    await assert.rejects(reloadNativeJobStore(store, 'fail-closed'), /poisoned/i);
 
-    const completed = await store.transition(job.jobId, 'succeeded');
-    assert.equal(completed.state, 'succeeded');
-  }
+    const reconciled = await reloadNativeJobStore(store, 'reconcile');
+    assert.equal(reconciled.clearedPoisoned, true);
+    assert.ok(Array.isArray(reconciled.diagnostics));
+    assert.equal(store.isPoisoned(), false);
+    assert.equal((await store.list()).length, 1);
 
-  // Stale-head fault
+    const secondReconcile = await reloadNativeJobStore(store, 'reconcile');
+    assert.equal(secondReconcile.clearedPoisoned, false);
+  });
+}
+
+test('reloadNativeJobStore keeps store poisoned when recovery-journal-sync fails', async (t) => {
+  let failWrite = true;
+  let failRecoverySync = true;
+  const { store } = await fixture(t, {
+    fault: (point) => {
+      if (failWrite && point === 'journal-write') {
+        failWrite = false;
+        throw new Error('injected write failure');
+      }
+      if (failRecoverySync && point === 'recovery-journal-sync') {
+        throw new Error('injected recovery sync failure');
+      }
+    },
+  });
+  await assert.rejects(store.create(input()), /injected write failure/);
+  assert.equal(store.isPoisoned(), true);
+
+  await assert.rejects(reloadNativeJobStore(store, 'reconcile'), /injected recovery sync failure/);
+  assert.equal(store.isPoisoned(), true);
+
+  failRecoverySync = false;
+  const reconciled = await reloadNativeJobStore(store, 'reconcile');
+  assert.equal(reconciled.clearedPoisoned, true);
+  assert.equal(store.isPoisoned(), false);
+});
+
+test('reloadAndReconcile clears stale-head poisoning while routine reload stays fail-closed', async (t) => {
   const { root, store: stale } = await fixture(t);
   const other = new NativeJobStore(root);
   await other.load();

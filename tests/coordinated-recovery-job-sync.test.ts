@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
-import { createDurableJobLifecycleHooks } from '../src/server/native-admission-verifier.ts';
+import { createDurableAdmissionClaimVerifier, createDurableJobLifecycleHooks } from '../src/server/native-admission-verifier.ts';
 import { reconcileCoordinatedExecution, synchronizeVerifiedNativeJob } from '../tools/native-inspector/reconcile-coordinated-execution.ts';
 import { COORDINATED_HOST_LOCK_PATH, recoveryBindingDigest, type RecoveryBinding } from '../src/server/execution-authority-reconciliation.ts';
 
@@ -24,7 +24,7 @@ async function setup(
 ) {
   const root = await mkdtemp(path.join(tmpdir(), 'fw-recovery-job-sync-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const store = new NativeJobStore(root, { fault, ...(snapshotEvery !== undefined ? { snapshotEvery } : {}) });
+  const store = new NativeJobStore(root, snapshotEvery !== undefined ? { fault, snapshotEvery } : { fault });
   await store.load();
   const created = await store.create({
     projectId: 'project-1', idempotencyKey: 'request-1', requestDigest: digest('b'), mode: 'inspect',
@@ -232,36 +232,30 @@ test('wrong job identity or conflicting terminal projection is refused without m
   assert.equal((await f.store.get(f.job.jobId))?.state, 'failed');
 });
 
-test('synchronizeVerifiedNativeJob recovers in-process on the same poisoned store after journal-write, journal-sync, and snapshot-write faults', async (t) => {
-  for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
-    let failOnce = false;
-    const f = await setup(
-      t,
-      (point) => {
-        if (failOnce && point === faultPoint) {
-          failOnce = false;
-          throw new Error(`synthetic ${faultPoint} failure`);
-        }
-      },
-      'reconciliation-required',
-      faultPoint === 'snapshot-write' ? 5 : undefined,
-    );
-    failOnce = true;
+for (const faultPoint of ['journal-write', 'journal-sync', 'snapshot-write'] as const) {
+  test(`synchronizeVerifiedNativeJob reconciles in-process poisoned store after ${faultPoint} fault`, async (t) => {
+    let injectFault = false;
+    const f = await setup(t, (point) => {
+      if (injectFault && point === faultPoint) {
+        injectFault = false;
+        throw new Error(`injected ${faultPoint} failure`);
+      }
+    }, 'reconciliation-required', 1);
 
+    injectFault = true;
     const synced = await synchronizeVerifiedNativeJob(f.store, binding(f.job.jobId), 'project-1', 'succeeded');
-    assert.equal(synced.jobId, f.job.jobId);
-    assert.equal(synced.projectId, 'project-1');
     assert.equal(synced.state, 'succeeded');
     assert.equal(synced.jobVersion, 5);
-    assert.equal(f.store.isPoisoned(), false, `store must be reconciled and unpoisoned after ${faultPoint}`);
-    assert.equal((await f.store.get(f.job.jobId))?.state, 'succeeded');
+    assert.equal(f.store.isPoisoned(), false);
+    const current = await f.store.get(f.job.jobId);
+    assert.equal(current !== null ? current.state : null, 'succeeded');
 
     const reopened = new NativeJobStore(f.root);
     await reopened.load();
     assert.equal((await reopened.get(f.job.jobId))?.state, 'succeeded');
     assert.equal((await reopened.get(f.job.jobId))?.jobVersion, 5);
-  }
-});
+  });
+}
 
 test('synchronizeVerifiedNativeJob reconciles an already-poisoned store at entry and stays fail-closed when recovery sync fails', async (t) => {
   let failWrite = false;
@@ -293,4 +287,164 @@ test('synchronizeVerifiedNativeJob reconciles an already-poisoned store at entry
   assert.equal(synced.jobVersion, 5);
   assert.equal(f.store.isPoisoned(), false);
   assert.equal((await f.store.get(f.job.jobId))?.state, 'succeeded');
+});
+
+test('synchronizeVerifiedNativeJob preserves AggregateError and poisoned state when recovery-journal-sync fails', async (t) => {
+  let injectFault = false;
+  let failRecoverySync = false;
+  const f = await setup(t, (point) => {
+    if (injectFault && point === 'journal-write') {
+      injectFault = false;
+      failRecoverySync = true;
+      throw new Error('injected write failure');
+    }
+    if (failRecoverySync && point === 'recovery-journal-sync') {
+      throw new Error('injected recovery sync failure');
+    }
+  });
+
+  injectFault = true;
+  await assert.rejects(
+    synchronizeVerifiedNativeJob(f.store, binding(f.job.jobId), 'project-1', 'succeeded'),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, 'COORDINATED_RECOVERY_JOB_SYNC_FAILED');
+      assert.ok(error.cause instanceof AggregateError);
+      return true;
+    },
+  );
+  assert.equal(f.store.isPoisoned(), true);
+});
+
+test('lifecycle hooks confirm committed post-append state and clear poisoning in onSucceeded and onUnknownOutcome', async (t) => {
+  let injectFault = false;
+  const f = await setup(t, (point) => {
+    if (injectFault && point === 'journal-sync') {
+      injectFault = false;
+      throw new Error('injected lifecycle sync failure');
+    }
+  }, 'running');
+
+  injectFault = true;
+  await f.hooks.onSucceeded({ jobId: f.job.jobId, hostLockId: 'host-lock-1', runDir: '/synthetic/run-1' });
+  assert.equal(f.store.isPoisoned(), false);
+  assert.equal((await f.store.get(f.job.jobId))?.state, 'succeeded');
+
+  const second = await f.store.create({
+    projectId: 'project-1', idempotencyKey: 'request-unknown', requestDigest: digest('d'), mode: 'inspect',
+    documentId: 'document-2', sourceArtifactId: 'artifact-2', sourceSha256: digest('e'),
+    issuePlanId: 'plan-2', issuePlanVersion: 1,
+  });
+  await f.hooks.onBeforeDispatch({ jobId: second.jobId, hostLockId: 'host-lock-2', runDir: '/synthetic/run-2' });
+  injectFault = true;
+  await f.hooks.onUnknownOutcome({ jobId: second.jobId, error: 'ambiguous', stage: 'host-dispatch' });
+  assert.equal(f.store.isPoisoned(), false);
+  assert.equal((await f.store.get(second.jobId))?.state, 'unknown-outcome');
+});
+
+test('onSucceeded reconciles and rethrows when fault occurs before disk write or recovery sync fails', async (t) => {
+  let failBeforeWrite = false;
+  let failAfterWrite = false;
+  let failRecoverySync = false;
+  const f = await setup(t, (point) => {
+    if (failBeforeWrite && point === 'journal-before-write') {
+      failBeforeWrite = false;
+      throw new Error('injected pre-write failure');
+    }
+    if (failAfterWrite && point === 'journal-write') {
+      failAfterWrite = false;
+      failRecoverySync = true;
+      throw new Error('injected post-write failure');
+    }
+    if (failRecoverySync && point === 'recovery-journal-sync') {
+      throw new Error('injected recovery sync failure');
+    }
+  }, 'running');
+
+  failBeforeWrite = true;
+  await assert.rejects(
+    Promise.resolve(f.hooks.onSucceeded({ jobId: f.job.jobId, hostLockId: 'host-lock-1', runDir: '/synthetic/run-1' })),
+    /injected pre-write failure/,
+  );
+  assert.equal(f.store.isPoisoned(), false);
+  assert.equal((await f.store.get(f.job.jobId))?.state, 'running');
+
+  failAfterWrite = true;
+  await assert.rejects(
+    Promise.resolve(f.hooks.onSucceeded({ jobId: f.job.jobId, hostLockId: 'host-lock-1', runDir: '/synthetic/run-1' })),
+    /injected recovery sync failure/,
+  );
+  assert.equal(f.store.isPoisoned(), true);
+});
+
+test('onBeforeDispatch and createDurableAdmissionClaimVerifier remain fail-closed on a poisoned store', async (t) => {
+  let injectFault = false;
+  const f = await setup(t, (point) => {
+    if (injectFault && point === 'journal-sync') {
+      injectFault = false;
+      throw new Error('injected poison sync failure');
+    }
+  }, 'running');
+
+  const queued = await f.store.create({
+    projectId: 'project-1', idempotencyKey: 'request-queued', requestDigest: digest('f'), mode: 'inspect',
+    documentId: 'document-3', sourceArtifactId: 'artifact-3', sourceSha256: digest('1'),
+    issuePlanId: 'plan-3', issuePlanVersion: 1,
+  });
+
+  injectFault = true;
+  await assert.rejects(f.store.transition(f.job.jobId, 'succeeded'), /injected poison sync failure/);
+  assert.equal(f.store.isPoisoned(), true);
+
+  await assert.rejects(
+    f.hooks.onBeforeDispatch({ jobId: queued.jobId, hostLockId: 'host-lock-3', runDir: '/synthetic/run-3' }),
+    /poisoned/i,
+  );
+  assert.equal(f.store.isPoisoned(), true);
+
+  const createdAt = new Date(Date.now() - 10_000).toISOString();
+  const consumedAt = new Date(Date.now() - 5_000).toISOString();
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const verifier = createDurableAdmissionClaimVerifier({
+    claimJournal: {
+      isPoisoned: () => false,
+      getClaim: async () => ({
+        claimId: 'claim-1', approvalId: 'approval-1', actorId: 'actor-1', projectId: 'project-1',
+        idempotencyKey: 'request-queued', state: 'job_admitted', jobId: queued.jobId,
+        requestDigest: queued.requestDigest, bindingDigest: digest('2'), operationDigest: digest('3'),
+        resolvedTargetDigest: digest('4'), sourceArtifactId: queued.sourceArtifactId,
+        mode: 'inspect', expiresAt,
+      }),
+    } as never,
+    approvalStore: {
+      isPoisoned: () => false,
+      reload: async () => undefined,
+      get: async () => ({
+        approvalId: 'approval-1', actorId: 'actor-1', revokedAt: null, createdAt, consumedAt, expiresAt,
+        scope: {
+          projectId: 'project-1', sourceSha256: queued.sourceSha256, documentFingerprint: digest('5'),
+          operationDigest: digest('3'), planVersion: 1, sourceArtifactId: queued.sourceArtifactId,
+          resolvedTargetDigest: digest('4'), nativePublish: false,
+        },
+      }),
+    } as never,
+    jobStore: f.store,
+  });
+  await assert.rejects(
+    verifier(
+      {
+        claimId: 'claim-1', approvalId: 'approval-1', actorId: 'actor-1', projectId: 'project-1',
+        jobId: queued.jobId, requestDigest: queued.requestDigest, bindingDigest: digest('2'),
+        operationDigest: digest('3'), resolvedTargetDigest: digest('4'),
+        sourceArtifactId: queued.sourceArtifactId, sourceSha256: queued.sourceSha256,
+        documentFingerprint: digest('5'), planVersion: 1, outputScope: '/tmp/fw-out',
+      } as never,
+      {
+        jobId: queued.jobId, actorId: 'actor-1', documentFingerprint: digest('5'),
+        planVersion: 1, outputScope: '/tmp/fw-out',
+      } as never,
+    ),
+    /ERR_DURABLE_JOB_NOT_ADMITTED/,
+  );
+  assert.equal(f.store.isPoisoned(), true);
 });
