@@ -3,7 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
+import { type ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
+import { openReadOnlyWorkspace, type ReadOnlyWorkspaceHandle } from '../workspace-access.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerComposition } from './composition.ts';
 import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
@@ -59,11 +60,13 @@ export interface StartStdioMcpServerOptions extends PreflightMcpDataDirOptions {
   createTransport?: () => Transport;
 }
 
-async function openInitializedReadOnlyRepository(preflight: ValidatedMcpDataDir): Promise<ProjectRepository> {
-  const repository = new ProjectRepository(preflight.projectsRoot, undefined, { accessMode: 'read-only' });
+async function openInitializedReadOnlyWorkspace(
+  preflight: ValidatedMcpDataDir,
+): Promise<ReadOnlyWorkspaceHandle> {
   try {
-    await repository.ensureInitialized();
-    return repository;
+    return await openReadOnlyWorkspace(preflight.canonicalDataDir, {
+      projectsRoot: preflight.projectsRoot,
+    });
   } catch (error) {
     if (error instanceof WorkspaceNotInitializedError) {
       throw new McpPreflightError('WORKSPACE_NOT_INITIALIZED', error.message, preflight.source);
@@ -86,9 +89,10 @@ function createPinnedSnapshotReader(preflight: ValidatedMcpDataDir): () => Promi
     ) {
       throw new Error('WORKSPACE_REPLACED');
     }
-    const latest = new ProjectRepository(fresh.projectsRoot, undefined, { accessMode: 'read-only' });
-    await latest.ensureInitialized();
-    return latest;
+    const workspace = await openReadOnlyWorkspace(fresh.canonicalDataDir, {
+      projectsRoot: fresh.projectsRoot,
+    });
+    return workspace.repository;
   }
   return () => {
     loading ??= openSnapshot().finally(() => {
@@ -136,15 +140,23 @@ async function shouldEnableProposals(
 
 export async function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
-): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
+): Promise<{
+  server: McpServer;
+  repository: ProjectRepository;
+  preflight: ValidatedMcpDataDir;
+  restoreQuarantine: boolean;
+}> {
   const env = options.env ?? process.env;
   const preflight = preflightMcpDataDir({ env, homeDir: options.homeDir });
-  const repository = await openInitializedReadOnlyRepository(preflight);
+  const workspace = await openInitializedReadOnlyWorkspace(preflight);
+  const repository = workspace.repository;
   const read = createPinnedSnapshotReader(preflight);
   const server = createFolioWeaveMcpServer(repository, read);
   const allowedTools = trackRegisteredTools(server);
 
-  const proposalsEnabled = await shouldEnableProposals(env, preflight.canonicalDataDir);
+  const proposalsEnabled = workspace.restoreQuarantine
+    ? false
+    : await shouldEnableProposals(env, preflight.canonicalDataDir);
   if (!proposalsEnabled) enforceReadOnlyRegistrations(server);
 
   registerManuscriptTools(server, read);
@@ -175,7 +187,7 @@ export async function startStdioMcpServer(
   registerProductionGuide(server, workflowSettings, allowedTools, env);
   const transport = resolveStdioTransport(options, allowedTools);
   await server.connect(transport);
-  return { server, repository, preflight };
+  return { server, repository, preflight, restoreQuarantine: workspace.restoreQuarantine };
 }
 
 function isDirectRun(): boolean {

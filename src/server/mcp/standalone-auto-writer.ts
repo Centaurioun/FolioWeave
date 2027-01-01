@@ -1,20 +1,11 @@
-import path from 'node:path';
 import {
   createArtifactPersistenceHelpers,
   createServerCompositionService,
-  initializeAutoModeAuthority,
-  initializeBoundServerStores,
-  resolveDefaultExecutionAuthorityRoot,
 } from '../../../r01/server-startup-helpers.ts';
 import { applyAutomaticProposal } from '../agent-proposal-actions.ts';
 import { localDraftWriterRunning, proposalStatus } from '../agent-proposal-store.ts';
-import { ProjectRepository } from '../repository.ts';
-import {
-  assertProjectRepositoryWritable,
-  bindProjectRepository,
-  getLeaseWriterFenceToken,
-  tryAcquireProjectWriterLease,
-} from '../writer-authority.ts';
+import { tryOpenWritableWorkspace } from '../workspace-access.ts';
+import { assertProjectRepositoryWritable } from '../writer-authority.ts';
 
 export function isExplicitAutoLocalMode(
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
@@ -61,35 +52,26 @@ export async function executeStandaloneAutoDraft(
     return waitForExternalDraftWriter(root, requestId);
   }
 
-  const leaseAttempt = await tryAcquireProjectWriterLease(root, { createRoot: false });
-  if (!leaseAttempt.acquired) {
-    if (leaseAttempt.reason === 'lock-held') {
+  const openAttempt = await tryOpenWritableWorkspace({
+    dataRoot: root,
+    createRoot: false,
+    initializeAuthority: {
+      automaticLocal: true,
+      explicitAuthorityRoot: false,
+    },
+    initializeStores: true,
+  });
+  if (!openAttempt.acquired) {
+    if (openAttempt.reason === 'lock-held') {
       return waitForExternalDraftWriter(root, requestId);
     }
     return null;
   }
 
+  const { workspace } = openAttempt;
   try {
-    const repository = new ProjectRepository(path.join(root, 'projects-v1'));
-    bindProjectRepository(leaseAttempt.lease, repository);
-    await repository.ensureInitialized();
-    const writerFenceToken = getLeaseWriterFenceToken(leaseAttempt.lease);
-    const executionAuthorityRoot = resolveDefaultExecutionAuthorityRoot(root);
-    await initializeAutoModeAuthority({
-      dataRoot: root,
-      executionAuthorityRoot,
-      explicitAuthorityRoot: false,
-      automaticLocal: true,
-      readOnly: false,
-      repository,
-      writerFenceToken,
-    });
-    const stores = await initializeBoundServerStores({
-      dataRoot: root,
-      readOnly: false,
-      writerFenceToken,
-      repository,
-    });
+    const { repository, writerFenceToken } = workspace;
+    const stores = workspace.stores!;
     const composition = createServerCompositionService({
       repository,
       artifactStore: stores.artifactStore,
@@ -111,6 +93,6 @@ export async function executeStandaloneAutoDraft(
     });
     return await proposalStatus(root, requestId);
   } finally {
-    await leaseAttempt.lease.release();
+    await workspace.release();
   }
 }

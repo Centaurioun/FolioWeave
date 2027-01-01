@@ -15,11 +15,8 @@ import type { ApprovalClaimJournal } from './src/server/approval-claim-journal.t
 import { LocalPairing, resolveLocalExecutionMode, type LocalExecutionMode } from './src/server/local-pairing.ts';
 import type { LocalArtifactStore } from './src/server/artifact-store.ts';
 import {
-  acquireProjectWriterLease,
   assertProjectRepositoryWritable,
-  bindProjectRepository,
   getLeaseWriterFenceToken,
-  getProjectWriterFenceToken,
   getProjectWriterLockIdentity,
   isProjectRepositoryBound,
   withProjectWriterOperation,
@@ -27,6 +24,10 @@ import {
   type WriterFencePolicy,
   type WriterFenceToken,
 } from './src/server/writer-authority.ts';
+import {
+  openReadOnlyWorkspace,
+  openWritableWorkspace,
+} from './src/server/workspace-access.ts';
 import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/server/graceful-shutdown.ts';
 import type { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
@@ -62,9 +63,7 @@ import {
   createServerCompositionService,
   getDefaultDataRoot,
   initializeAutoModeAuthority,
-  initializeBoundServerStores,
   resolveApprovalStorePath,
-  resolveStartupRestoreQuarantine,
 } from './r01/server-startup-helpers.ts';
 import {
   createApiAuthMiddleware,
@@ -195,11 +194,6 @@ async function initializeServerRuntimeState(options: AppServerOptions, repositor
   assertRepositoryAccessMode(readOnly, repository);
 
   const dataRoot = path.resolve(options.dataRoot ?? getDefaultDataRoot());
-  const { restoreQuarantine, executionAuthorityRoot } = resolveStartupRestoreQuarantine({
-    dataRoot,
-    readOnly,
-    explicitExecutionAuthorityRoot: options.executionAuthorityRoot,
-  });
   const modeResolution = resolveLocalExecutionMode({
     mode: options.localMode,
     automaticLocal: options.automaticLocal,
@@ -208,27 +202,50 @@ async function initializeServerRuntimeState(options: AppServerOptions, repositor
   });
   const automaticLocal = modeResolution.automaticLocal;
 
-  if (!readOnly) assertProjectRepositoryWritable(repository);
-  await repository.ensureInitialized();
-  if (!readOnly) assertProjectRepositoryWritable(repository);
+  if (readOnly) {
+    const workspace = await openReadOnlyWorkspace(dataRoot, {
+      repository,
+      explicitExecutionAuthorityRoot: options.executionAuthorityRoot,
+      initializeStores: true,
+      now: options.now,
+      jobStore: options.jobStore,
+      artifactStore: options.artifactStore,
+      approvalStore: options.approvalStore,
+      claimJournal: options.claimJournal,
+    });
+    const approvalHmacKey = await initializeAutoModeAuthority({
+      dataRoot,
+      executionAuthorityRoot: workspace.executionAuthorityRoot,
+      explicitAuthorityRoot: options.executionAuthorityRoot !== undefined,
+      envApprovalHmacKey: options.approvalHmacKey,
+      automaticLocal,
+      readOnly: true,
+      restoreQuarantine: workspace.restoreQuarantine,
+      repository,
+    });
+    return {
+      readOnly: true,
+      dataRoot: workspace.dataRoot,
+      restoreQuarantine: workspace.restoreQuarantine,
+      executionAuthorityRoot: workspace.executionAuthorityRoot,
+      automaticLocal,
+      localMode: modeResolution.mode,
+      writerFenceToken: undefined,
+      approvalHmacKey,
+      ...workspace.stores!,
+    };
+  }
 
-  const writerFenceToken = readOnly ? undefined : getProjectWriterFenceToken(repository);
-  const approvalHmacKey = await initializeAutoModeAuthority({
+  const workspace = await openWritableWorkspace({
     dataRoot,
-    executionAuthorityRoot,
-    explicitAuthorityRoot: options.executionAuthorityRoot !== undefined,
-    envApprovalHmacKey: options.approvalHmacKey,
-    automaticLocal,
-    readOnly,
-    restoreQuarantine,
     repository,
-    writerFenceToken,
-  });
-  const stores = await initializeBoundServerStores({
-    dataRoot,
-    readOnly,
-    writerFenceToken,
-    repository,
+    explicitExecutionAuthorityRoot: options.executionAuthorityRoot,
+    initializeAuthority: {
+      automaticLocal,
+      explicitAuthorityRoot: options.executionAuthorityRoot !== undefined,
+      envApprovalHmacKey: options.approvalHmacKey,
+    },
+    initializeStores: true,
     now: options.now,
     jobStore: options.jobStore,
     artifactStore: options.artifactStore,
@@ -237,15 +254,15 @@ async function initializeServerRuntimeState(options: AppServerOptions, repositor
   });
 
   return {
-    readOnly,
-    dataRoot,
-    restoreQuarantine,
-    executionAuthorityRoot,
+    readOnly: false,
+    dataRoot: workspace.dataRoot,
+    restoreQuarantine: workspace.restoreQuarantine,
+    executionAuthorityRoot: workspace.executionAuthorityRoot,
     automaticLocal,
     localMode: modeResolution.mode,
-    writerFenceToken,
-    approvalHmacKey,
-    ...stores,
+    writerFenceToken: workspace.writerFenceToken,
+    approvalHmacKey: workspace.approvalHmacKey,
+    ...workspace.stores!,
   };
 }
 
@@ -571,9 +588,13 @@ function registerServerShutdown(params: {
 
 async function startServer() {
   const dataRoot = getDefaultDataRoot();
-  const lease = await acquireProjectWriterLease(dataRoot, { createRoot: true });
-  const repository = new ProjectRepository(path.join(dataRoot, 'projects-v1'));
-  bindProjectRepository(lease, repository);
+  const workspace = await openWritableWorkspace({
+    dataRoot,
+    createRoot: true,
+    ensureInitialized: false,
+  });
+  const lease = workspace.lease!;
+  const repository = workspace.repository;
   const tokenFilePath = path.join(dataRoot, 'local-api-token');
   let tokenFileIdentity: LocalApiTokenFileIdentity | undefined;
   const cleanupTokenFile = () => {
