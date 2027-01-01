@@ -6,7 +6,7 @@ import {
   ZipSecurityLimits,
 } from '../../../idml-core/src/index.ts';
 import { buildDocxContentLedgerFromEntries, type ContentLedgerBlock, type DocxContentLedger } from '../content-ledger.ts';
-import { parseSafeDocxXml } from '../safe-xml-parser.ts';
+import { parseDocxDocumentBody } from '../document-body.ts';
 import { prepareCharacterRunMapping } from '../run-fidelity.ts';
 import { prepareDocxTablePlacement } from '../table-preparation.ts';
 import { prepareDocxNotePlacement } from '../note-preparation.ts';
@@ -349,11 +349,7 @@ export async function compileDocxFidelity(
   }
   const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
   const decodedXmlEntries = scanArchiveXmlEntries(entries, xmlOptions);
-  const parsedDoc = parseSafeDocxXml<XmlNode[]>(
-    decodedXmlEntries.get('word/document.xml')!,
-    'word/document.xml',
-    xmlOptions,
-  );
+  const parsedDoc = parseDocxDocumentBody(decodedXmlEntries, xmlOptions) as XmlNode[];
 
   const ledger: DocxContentLedger = buildDocxContentLedgerFromEntries(
     { entries, sourceBytesSha256: initialHash, byteLength: docxBuffer.length, parsedDocumentXml: parsedDoc },

@@ -15,10 +15,11 @@ import {
   formatDocxSourceBlockId,
   inferDocxParagraphRoleAndHeading,
 } from '../paragraph-projection.ts';
-import type {
-  ExtractedNoteData,
-  ParagraphExtraction,
-  TableExtractionSummary,
+import {
+  TEXT_BOX_REVIEW_FLAG,
+  type ExtractedNoteData,
+  type ParagraphExtraction,
+  type TableExtractionSummary,
 } from './inline-capture.ts';
 
 export interface DocxAccountingState {
@@ -335,7 +336,7 @@ export const embeddedObjectLabel = '[Gömülü Nesne / Görsel Bloğu]';
 export const unsupportedBlockLabel = (tag: string) => `[Desteklenmeyen Yapı: <${tag}>]`;
 
 function resolveParagraphDisplayText(acc: ParagraphExtraction, rawText: string): string {
-  if (rawText.length > 0) return rawText;
+  if (rawText.length > 0 || acc.unsupportedFlags.has(TEXT_BOX_REVIEW_FLAG)) return rawText;
   return acc.revisions.some((r) => r.type === 'deletion') ? '' : embeddedObjectLabel;
 }
 

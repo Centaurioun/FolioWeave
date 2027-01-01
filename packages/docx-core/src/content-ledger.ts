@@ -1,3 +1,4 @@
+import { parseDocxDocumentBody } from './document-body.ts';
 import crypto from 'node:crypto';
 import {
   loadAndValidateZipArchive,
@@ -251,48 +252,54 @@ function parseTable(input: {
   return toLedgerTable(traversed);
 }
 
-function parseNotes(input: {
+type NoteSource = {
   entries: ArchiveEntries;
   partPath: 'word/footnotes.xml' | 'word/endnotes.xml';
   kind: 'footnote' | 'endnote';
   unsupported: ContentLedgerUnsupportedEntry[];
-}): DocxContentLedger['notes'] {
-  const { entries, partPath, kind, unsupported } = input;
-  const output: DocxContentLedger['notes'] = [];
-  for (const rawNote of extractRawNotes(entries, partPath, kind)) {
-    const text: string[] = [];
-    const runs: ContentLedgerRun[] = [];
-    const hyperlinks: ContentLedgerNote['hyperlinks'] = [];
-    const fieldReferences: ContentLedgerFieldReference[] = [];
-    const noteReferences: ContentLedgerNote['noteReferences'] = [];
-    const media: ContentLedgerMedia[] = [];
-    const revisions: ContentLedgerBlockRevision[] = [];
-    const unsupportedConstructs: string[] = [];
+};
 
-    for (const p of rawNote.paragraphs) {
-      const sourcePath = `${partPath}/${kind}[${rawNote.id}]/p[${text.length}]`;
-      const parsed = parseLedgerParagraph(p, `${kind}-${rawNote.id}-p-${text.length}`, sourcePath, rawNote.rels, unsupported);
-      text.push(parsed.text);
-      runs.push(...parsed.runs);
-      hyperlinks.push(...parsed.hyperlinks);
-      fieldReferences.push(...parsed.fieldReferences);
-      noteReferences.push(...parsed.noteReferences);
-      for (const mediaRef of parsed.mediaIds) {
-        const asset = describeLedgerMedia({ mediaRef, sourcePart: partPath, text: parsed.text, styleName: parsed.styleName, rels: rawNote.rels, entries });
-        media.push(asset);
-        if (!asset.target || !asset.sha256) {
-          markLedgerConstruct(sourcePath, `media-target-unresolved:${mediaRef.relationshipId}`, 'review-required', unsupported, parsed.unsupported);
-        }
-      }
-      revisions.push(...parsed.revisions.map((revision) => ({ ...revision, sourcePath })));
-      unsupportedConstructs.push(...parsed.unsupported);
-    }
-    output.push({
-      kind, id: rawNote.id, text: text.join('\n'), referencedBy: [], runs, hyperlinks,
-      fieldReferences, noteReferences, media, revisions, unsupportedConstructs: [...new Set(unsupportedConstructs)],
-    });
+function parseNote(input: NoteSource, rawNote: ReturnType<typeof extractRawNotes>[number]): ContentLedgerNote {
+  const { entries, partPath, kind, unsupported } = input;
+  const text: string[] = [];
+  const runs: ContentLedgerRun[] = [];
+  const hyperlinks: ContentLedgerNote['hyperlinks'] = [];
+  const fieldReferences: ContentLedgerFieldReference[] = [];
+  const noteReferences: ContentLedgerNote['noteReferences'] = [];
+  const media: ContentLedgerMedia[] = [];
+  const revisions: ContentLedgerBlockRevision[] = [];
+  const unsupportedConstructs: string[] = [];
+
+  if (rawNote.unmappedContent) {
+    const sourcePath = `${partPath}/${kind}[${rawNote.id}]`;
+    markLedgerConstruct(sourcePath, 'unmapped-note-content', 'unsupported', unsupported, unsupportedConstructs);
   }
-  return output;
+  for (const p of rawNote.paragraphs) {
+    const sourcePath = `${partPath}/${kind}[${rawNote.id}]/p[${text.length}]`;
+    const parsed = parseLedgerParagraph(p, `${kind}-${rawNote.id}-p-${text.length}`, sourcePath, rawNote.rels, unsupported);
+    text.push(parsed.text);
+    runs.push(...parsed.runs);
+    hyperlinks.push(...parsed.hyperlinks);
+    fieldReferences.push(...parsed.fieldReferences);
+    noteReferences.push(...parsed.noteReferences);
+    for (const mediaRef of parsed.mediaIds) {
+      const asset = describeLedgerMedia({ mediaRef, sourcePart: partPath, text: parsed.text, styleName: parsed.styleName, rels: rawNote.rels, entries });
+      media.push(asset);
+      if (!asset.target || !asset.sha256) {
+        markLedgerConstruct(sourcePath, `media-target-unresolved:${mediaRef.relationshipId}`, 'review-required', unsupported, parsed.unsupported);
+      }
+    }
+    revisions.push(...parsed.revisions.map((revision) => ({ ...revision, sourcePath })));
+    unsupportedConstructs.push(...parsed.unsupported);
+  }
+  return {
+    kind, id: rawNote.id, text: text.join('\n'), referencedBy: [], runs, hyperlinks,
+    fieldReferences, noteReferences, media, revisions, unsupportedConstructs: [...new Set(unsupportedConstructs)],
+  };
+}
+
+function parseNotes(input: NoteSource): DocxContentLedger['notes'] {
+  return extractRawNotes(input.entries, input.partPath, input.kind).map(note => parseNote(input, note));
 }
 
 export interface PreUnpackedDocxArchive {
@@ -500,12 +507,9 @@ export function buildDocxContentLedgerFromEntries(
   const partPath = 'word/document.xml';
   if (!entries.has(partPath)) throw new Error('Invalid DOCX: word/document.xml is missing.');
   const rels = parseRelationships(entries, partPath, options.maxXmlDepth);
+  const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
   const document = (archive.parsedDocumentXml ??
-    parseSafeDocxXml<XmlNode[]>(
-      entries.get(partPath)!.buffer,
-      partPath,
-      options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined
-    )) as XmlNode[];
+    parseDocxDocumentBody(scanArchiveXmlEntries(entries, xmlOptions), xmlOptions)) as XmlNode[];
   const body = findDocumentBody(document);
   if (!body) throw new Error('Invalid DOCX: w:body is missing.');
   const unsupported: ContentLedgerUnsupportedEntry[] = [];
@@ -554,12 +558,10 @@ export async function buildDocxContentLedger(buffer: Buffer, options: ContentLed
   };
   const { entries } = await loadAndValidateZipArchive(buffer, limits);
   if (!entries.has('word/document.xml')) throw new Error('Invalid DOCX: word/document.xml is missing.');
-  scanArchiveXmlEntries(
-    entries,
-    options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined
-  );
+  const xmlOptions = options.maxXmlDepth !== undefined ? { maxDepth: options.maxXmlDepth } : undefined;
+  const parsedDocumentXml = parseDocxDocumentBody(scanArchiveXmlEntries(entries, xmlOptions), xmlOptions);
   return buildDocxContentLedgerFromEntries(
-    { entries, sourceBytesSha256: digest(buffer), byteLength: buffer.length },
+    { entries, parsedDocumentXml, sourceBytesSha256: digest(buffer), byteLength: buffer.length },
     options,
   );
 }
