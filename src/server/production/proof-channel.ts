@@ -1,5 +1,6 @@
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
-import { chmod, lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
+import { rmdirSync, unlinkSync } from 'node:fs';
+import { chmod, lstat, mkdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { fingerprint } from '../agent-proposal-store.ts';
@@ -46,8 +47,28 @@ function authenticate(grant: string, domain: 'request' | 'response', message: un
   return { nonce, data: JSON.parse(payload) as unknown };
 }
 
-const active = new Map<string, { actor: string; stop: () => void }>();
+interface ActiveProofChannel {
+  readonly actor: string;
+  readonly stop: () => Promise<void>;
+  readonly stopSync: () => void;
+}
+
+const active = new Map<string, ActiveProofChannel>();
+const closingChannels = new Set<Promise<void>>();
+const pendingFolders = new Set<string>();
 const dir = (grant: string) => '/tmp/fw-proof-' + fingerprint(ProofGrant.parse(grant)).slice(0, 48);
+
+async function cleanupProofFolder(folder: string): Promise<void> {
+  await unlink(folder + '/p').catch(() => {});
+  await rmdir(folder).catch(() => {});
+  pendingFolders.delete(folder);
+}
+
+function cleanupProofFolderSync(folder: string): void {
+  try { unlinkSync(folder + '/p'); } catch { /* best-effort exit cleanup */ }
+  try { rmdirSync(folder); } catch { /* best-effort exit cleanup */ }
+  pendingFolders.delete(folder);
+}
 
 function receive(socket: Socket, limit: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -130,6 +151,50 @@ async function listenAndSecureProofServer(
   server.unref();
 }
 
+function createProofTeardown(params: {
+  readonly grant: string;
+  readonly folder: string;
+  readonly server: Server;
+  readonly sockets: Set<Socket>;
+  readonly markRevoked: () => void;
+  readonly clearTimer: () => void;
+}) {
+  const { grant, folder, server, sockets, markRevoked, clearTimer } = params;
+  let closing: Promise<void> | undefined;
+  const destroySockets = () => {
+    clearTimer();
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+  };
+  const stop = (): Promise<void> => {
+    if (closing) return closing;
+    markRevoked();
+    active.delete(grant);
+    destroySockets();
+    const pending = new Promise<void>((resolve) => {
+      if (!server.listening) {
+        void cleanupProofFolder(folder).finally(resolve);
+        return;
+      }
+      server.close(() => {
+        void cleanupProofFolder(folder).finally(resolve);
+      });
+    });
+    closing = pending;
+    closingChannels.add(pending);
+    void pending.finally(() => closingChannels.delete(pending));
+    return pending;
+  };
+  const stopSync = (): void => {
+    markRevoked();
+    active.delete(grant);
+    try { destroySockets(); } catch { /* never throw during process exit */ }
+    try { server.close(); } catch { /* never throw during process exit */ }
+    cleanupProofFolderSync(folder);
+  };
+  return { stop, stopSync };
+}
+
 // A paired browser gives one local agent temporary access to one verified output.
 // No credentials, workspace paths or user-provided filenames cross this channel.
 export async function shareProof(
@@ -147,6 +212,7 @@ export async function shareProof(
   let busy = false;
   let remaining = 120;
   let revoked = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const sockets = new Set<Socket>();
   const used = new Set<string>();
   const allowed = () => {
@@ -183,28 +249,58 @@ export async function shareProof(
       }
     })();
   });
-  const stop = () => {
-    if (revoked) return;
-    revoked = true;
-    active.delete(grant);
-    for (const socket of sockets) socket.destroy();
-    server.close(() => void rmdir(folder).catch(() => {}));
+  const clearTimer = () => {
+    if (!timer) return;
+    clearTimeout(timer);
+    timer = undefined;
   };
+  const { stop, stopSync } = createProofTeardown({
+    grant,
+    folder,
+    server,
+    sockets,
+    markRevoked: () => { revoked = true; },
+    clearTimer,
+  });
   await mkdir(folder, { mode: 0o700 });
+  pendingFolders.add(folder);
   try {
-    await listenAndSecureProofServer(server, folder, stop, allowed);
-    active.set(grant, { actor, stop });
-    setTimeout(stop, 600000).unref();
+    await listenAndSecureProofServer(server, folder, () => { void stop(); }, allowed);
+    active.set(grant, { actor, stop, stopSync });
+    timer = setTimeout(() => { void stop(); }, 600000);
+    timer.unref();
     return { grant, expiresAt, allowPages };
   } catch (e) {
-    stop();
+    await stop();
     throw e;
   }
 }
 
-export function revokeProof(actor: string, grant: string) {
+export function revokeProof(actor: string, grant: string): void {
   const entry = active.get(grant);
-  if (entry?.actor === actor) entry.stop();
+  if (entry?.actor === actor) void entry.stop();
+}
+
+export async function closeAllProofChannels(): Promise<void> {
+  const entries = [...active.values()];
+  const pending: Promise<void>[] = [...closingChannels];
+  for (const entry of entries) {
+    pending.push(entry.stop());
+  }
+  await Promise.allSettled(pending);
+}
+
+export function closeAllProofChannelsSync(): void {
+  for (const entry of [...active.values()]) {
+    try {
+      entry.stopSync();
+    } catch {
+      /* never throw inside process exit handlers */
+    }
+  }
+  for (const folder of [...pendingFolders]) {
+    cleanupProofFolderSync(folder);
+  }
 }
 
 async function assertSecureProofEndpoint(folder: string): Promise<void> {

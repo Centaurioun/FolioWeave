@@ -1,13 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdtempSync,rmSync,realpathSync} from 'node:fs';
+import {existsSync,mkdtempSync,rmSync,realpathSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {spawnSync} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {createLeasedTestProjectRepository,releaseLeasedTestProjectRepository} from './helpers/project-repository.ts';
 import {buildSyntheticDocxBuffer,buildSyntheticIdmlBuffer} from '../packages/fixtures/src/index.ts';
-import {shareProof,revokeProof,requestProof} from '../src/server/production/proof-channel.ts';
+import {
+  shareProof,
+  revokeProof,
+  requestProof,
+  closeAllProofChannels,
+  closeAllProofChannelsSync,
+} from '../src/server/production/proof-channel.ts';
+import {fingerprint} from '../src/server/agent-proposal-store.ts';
+import {isProofGrantAuthorityValid} from '../r01/neon106/execution-authority-proof-routes.ts';
+import {LocalPairing} from '../src/server/local-pairing.ts';
 import {PagePolicy} from '../src/server/production/pages.ts';
 import {measuredPagePlan} from '../src/server/production/native-pages.ts';
 import {rtfText} from '../src/server/production/editable-word.ts';
@@ -157,4 +166,157 @@ test('Word headers, footers and bookmarks stay visible without shifting body pos
   assert.ok(codes.includes('header_text') && codes.includes('footer_text') && codes.includes('bookmark'));
   assert.ok(!codes.includes('paragraph_alignment'));
   assert.ok(!JSON.stringify(report).includes('Private'));
+});
+
+const proofSelection = {
+  planId: 'plan',
+  compositionId: 'composition',
+  expectedVersion: 1,
+  derivativeSha256: 'a'.repeat(64),
+  offset: 0,
+  action: 'summary' as const,
+};
+
+function proofFolderForGrant(grant: string): string {
+  return '/tmp/fw-proof-' + fingerprint(grant).slice(0, 48);
+}
+
+test('closeAllProofChannels destroys active sockets, closes servers and removes /tmp/fw-proof-* directories', async (t) => {
+  t.after(() => closeAllProofChannels());
+  let enteredLoad!: () => void;
+  const loadStarted = new Promise<void>((resolve) => { enteredLoad = resolve; });
+  const neverResolves = new Promise<unknown>(() => {});
+  const first = await shareProof(process.cwd(), 'editor-a', false, () => true, async () => {
+    enteredLoad();
+    return neverResolves;
+  });
+  const second = await shareProof(process.cwd(), 'editor-b', false, () => true, async () => ({ ok: true }));
+  const firstDir = proofFolderForGrant(first.grant);
+  const secondDir = proofFolderForGrant(second.grant);
+  assert.equal(existsSync(firstDir), true);
+  assert.equal(existsSync(secondDir), true);
+
+  const inFlight = assert.rejects(requestProof(process.cwd(), first.grant, proofSelection));
+  await loadStarted;
+  await closeAllProofChannels();
+  await inFlight;
+  assert.equal(existsSync(firstDir), false);
+  assert.equal(existsSync(secondDir), false);
+  await assert.rejects(requestProof(process.cwd(), second.grant, proofSelection));
+});
+
+test('closeAllProofChannelsSync synchronously removes active proof socket directories without throwing', async (t) => {
+  t.after(() => closeAllProofChannelsSync());
+  const { grant } = await shareProof(process.cwd(), 'editor-sync', false, () => true, async () => ({ ok: true }));
+  const folder = proofFolderForGrant(grant);
+  assert.equal(existsSync(join(folder, 'p')), true);
+  assert.doesNotThrow(() => closeAllProofChannelsSync());
+  assert.equal(existsSync(folder), false);
+  assert.doesNotThrow(() => closeAllProofChannelsSync());
+  await assert.rejects(requestProof(process.cwd(), grant, proofSelection));
+});
+
+test('unbinding the project repository invalidates proof grant validity and rejects subsequent proof queries', async (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'fw-proof-lease-')));
+  t.after(async () => {
+    await closeAllProofChannels();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const repo = await createLeasedTestProjectRepository(root);
+  await repo.ensureInitialized();
+  const secret = 'test-secret-for-proof-lease-verification-0123456789';
+  const pairing = new LocalPairing(secret);
+  const paired = pairing.pair(secret);
+  assert.ok(paired);
+  const session = paired.sessionToken;
+  const actorId = paired.identity.actorId;
+  const plan = { planId: 'plan', expectedVersion: 1 };
+  const fakeRepo = Object.assign(repo, {
+    getIssuePlan: (id: string) => (id === 'plan' ? { version: 1 } : undefined),
+  });
+  const ctx = { readOnly: false, repository: fakeRepo, localPairing: pairing };
+  const valid = () => isProofGrantAuthorityValid(ctx, session, actorId, plan);
+
+  assert.equal(valid(), true);
+  const { grant } = await shareProof(root, actorId, false, valid, async () => ({ ok: true }));
+  assert.deepEqual((await requestProof(root, grant, proofSelection)).data, { ok: true });
+
+  await releaseLeasedTestProjectRepository(repo);
+  assert.equal(valid(), false);
+  await assert.rejects(requestProof(root, grant, proofSelection));
+
+  const readOnlyCtx = { readOnly: true, repository: fakeRepo, localPairing: pairing };
+  assert.equal(isProofGrantAuthorityValid(readOnlyCtx, session, actorId, plan), true);
+});
+
+async function runShutdownProbe(mode: 'sigterm' | 'exit', root: string) {
+  const script = `
+    import { createServer } from 'node:http';
+    import path from 'node:path';
+    import { registerServerShutdown } from './server.ts';
+    import { shareProof } from './src/server/production/proof-channel.ts';
+    import { fingerprint } from './src/server/agent-proposal-store.ts';
+    import { acquireProjectWriterLease, bindProjectRepository } from './src/server/writer-authority.ts';
+    import { ProjectRepository } from './src/server/repository.ts';
+    const root = process.env.FW_PROBE_ROOT;
+    const lease = await acquireProjectWriterLease(root, { createRoot: true });
+    const repo = new ProjectRepository(path.join(root, 'projects-v1'));
+    bindProjectRepository(lease, repo);
+    const listener = createServer();
+    await new Promise((r) => listener.listen(0, '127.0.0.1', r));
+    registerServerShutdown({
+      app: { locals: {} },
+      listener,
+      spa: { close: async () => undefined },
+      lease,
+      cleanupTokenFile: () => undefined,
+    });
+    const { grant } = await shareProof(root, 'editor', false, () => true, async () => ({ ok: true }));
+    process.stdout.write('/tmp/fw-proof-' + fingerprint(grant).slice(0, 48) + '\\n');
+    if (process.env.FW_PROBE_MODE === 'exit') process.exit(0);
+    setInterval(() => {}, 60_000);
+  `;
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, FW_PROBE_ROOT: root, FW_PROBE_MODE: mode },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+  const folder = await new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`probe timeout: ${stderr}`)), 10_000);
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      stdout += chunk;
+      const line = stdout.split('\n')[0]?.trim();
+      if (line?.startsWith('/tmp/fw-proof-')) { clearTimeout(timer); resolve(line); }
+    });
+    child.once('exit', () => { clearTimeout(timer); reject(new Error(`probe exited early: ${stderr}`)); });
+  });
+  if (mode === 'sigterm') child.kill('SIGTERM');
+  const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve({ code: child.exitCode, signal: child.signalCode });
+      return;
+    }
+    child.once('exit', (code, signal) => resolve({ code, signal }));
+  });
+  return { folder, exit, stderr };
+}
+
+test('registerServerShutdown closes active proof channels on SIGTERM and process exit', async (t) => {
+  const sigtermRoot = realpathSync(mkdtempSync(join(tmpdir(), 'fw-shutdown-sigterm-')));
+  const exitRoot = realpathSync(mkdtempSync(join(tmpdir(), 'fw-shutdown-exit-')));
+  t.after(() => {
+    rmSync(sigtermRoot, { recursive: true, force: true });
+    rmSync(exitRoot, { recursive: true, force: true });
+  });
+
+  const sigtermRun = await runShutdownProbe('sigterm', sigtermRoot);
+  assert.equal(sigtermRun.exit.signal, 'SIGTERM', sigtermRun.stderr);
+  assert.equal(existsSync(sigtermRun.folder), false);
+
+  const exitRun = await runShutdownProbe('exit', exitRoot);
+  assert.equal(exitRun.exit.code, 0, exitRun.stderr);
+  assert.equal(existsSync(exitRun.folder), false);
 });
