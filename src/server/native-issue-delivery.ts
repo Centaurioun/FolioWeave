@@ -8,7 +8,10 @@ import {
   SupportedNonFontLinkExtensionSchema,
 } from '@folioweave/contracts';
 import { LinkRoots, type NativePublishingEngineReceipt } from '@folioweave/native-bridge';
-import { readBounded, sha256Hex, verifyArtifactDigestAndSize } from './production/delivery-files.ts';
+import {
+  includePackageAsset, isValidLinkMtimeMs, readBounded, sha256Hex, verifyArtifactDigestAndSize, type DesiredLinkAsset,
+} from './production/delivery-files.ts';
+import { NativeDraftManifestSchema } from './production/native-draft-delivery.ts';
 import { type VerifiedFontLicense } from './production/delivery-inventory.ts';
 import { diagnoseLink } from './production/link-evidence.ts';
 import { readDeliveryArchive, restoreDelivery, type PackageEntry } from './production/restore-delivery.ts';
@@ -91,23 +94,11 @@ interface ContinuityWithAssets {
   verifiedFonts?: z.infer<typeof VerifiedFontSchema>[];
 }
 
-interface DesiredLinkAsset {
-  name: string;
-  sha256: string;
-  size?: number;
-  mtimeMs?: number;
-}
-
 function computeReceiptMac(params: { key: string; body: string }): Buffer {
   return createHmac('sha256', params.key)
     .update('folioweave-native-delivery-v1\0')
     .update(params.body)
     .digest();
-}
-
-function isValidLinkMtimeMs(mtimeMs: number | undefined): mtimeMs is number {
-  if (mtimeMs === undefined || !Number.isSafeInteger(mtimeMs)) return false;
-  return mtimeMs >= Date.UTC(1980, 0) && mtimeMs < Date.UTC(2108, 0);
 }
 
 async function resolveConfiguredDataDirRunPath(runId: string): Promise<string | undefined> {
@@ -317,56 +308,6 @@ function collectDesiredLinkEntries(receipt: DeliveryReceipt): DesiredLinkAsset[]
   return [...desired.values()];
 }
 
-async function readAndCheckPackageEntryBytes(params: {
-  dir: string;
-  entry: DesiredLinkAsset;
-  maxBytes: number;
-}): Promise<{ bytes: Buffer; mtimeMs: number | undefined }> {
-  const { dir, entry, maxBytes } = params;
-  let mtimeMs: number | undefined;
-  const isLink = entry.name.startsWith('Links/');
-  const bytes = await readBounded({
-    captureTime: (ms) => { if (isLink) mtimeMs = ms; },
-    path: join(dir, entry.name),
-    limit: Math.min(maxBytes, entry.size ?? 128 * 1024 * 1024),
-  });
-  verifyArtifactDigestAndSize({ bytes, sha256: entry.sha256, size: entry.size });
-  if (isLink && !isValidLinkMtimeMs(mtimeMs)) throw new Error('INVALID_LINK_DATE');
-  if (entry.mtimeMs !== undefined && entry.mtimeMs !== mtimeMs) throw new Error('LINK_DATE_CHANGED');
-  return { bytes, mtimeMs };
-}
-
-async function includePackageAsset(params: {
-  dir: string;
-  entry: DesiredLinkAsset;
-  zip: JSZip;
-  expected: PackageEntry[];
-  included: Map<string, number | undefined>;
-  remaining: { bytes: number };
-  defaultDate: Date;
-}): Promise<void> {
-  const { dir, entry, zip, expected, included, remaining, defaultDate } = params;
-  if (included.has(entry.name)) {
-    if (entry.mtimeMs !== undefined && entry.mtimeMs !== included.get(entry.name)) {
-      throw new Error('LINK_DATE_CHANGED');
-    }
-    return;
-  }
-  const { bytes, mtimeMs } = await readAndCheckPackageEntryBytes({
-    dir,
-    entry,
-    maxBytes: remaining.bytes,
-  });
-  remaining.bytes -= bytes.length;
-  included.set(entry.name, mtimeMs);
-  expected.push({ name: entry.name, mtimeMs, sizeBytes: bytes.length, sha256: entry.sha256 });
-  zip.file(entry.name, bytes, {
-    date: mtimeMs === undefined ? defaultDate : new Date(mtimeMs),
-    createFolders: false,
-    compression: 'STORE',
-  });
-}
-
 function buildPackageManifestBuffer(receipt: DeliveryReceipt, expected: readonly PackageEntry[]): Buffer {
   const fontsIncluded = receipt.verifiedFonts.length > 0;
   const coverage = receipt.templateAssets.length > 0 ? 'full-non-font-assets' : 'approved-images-only';
@@ -562,28 +503,36 @@ async function readAndVerifyPackageManifest(archivePath: string, expectedSha256:
   if (sha256Hex(bytes) !== expectedSha256) throw new Error('DELIVERY_BYTES_CHANGED');
   const manifest = (await readDeliveryArchive(bytes, 5000)).entries.get('manifest.json')?.buffer;
   if (!manifest || manifest.length > 4 * 1024 * 1024) throw new Error('INVALID_DELIVERY_MANIFEST');
-  const data = RestoredManifestSchema.parse(JSON.parse(manifest.toString('utf8')));
+  const raw = JSON.parse(manifest.toString('utf8'));
+  if (raw?.packageScope === 'native-stage-draft') {
+    const data = NativeDraftManifestSchema.parse(raw);
+    return { bytes, manifest, data, entries: [data.indd, data.pdf, ...data.linkInventory], verifiedFontLicenses: undefined };
+  }
+  const data = RestoredManifestSchema.parse(raw);
   verifyLinkInventoryMatchesManifest(data);
   const verifiedFontLicenses = verifyFontInventoryMatchesManifest(data);
-  return { bytes, manifest, data, verifiedFontLicenses };
+  const entries = [
+    { name: `derivative-${data.runId}.indd`, ...data.indd },
+    { name: `proof-${data.runId}.pdf`, ...data.pdf },
+    ...data.linkInventory,
+    ...data.fontInventory,
+  ];
+  return { bytes, manifest, data, entries, verifiedFontLicenses };
 }
 
-// Local editor only. The package hash is supplied separately by get_delivery_package.
+// Local editor only. The expected digest must come separately from the producer.
 export async function restoreDownloadedDelivery(
   archivePath: string,
   expectedSha256: string,
   options: { destinationParent?: string } = {},
 ) {
-  const { bytes, manifest, data, verifiedFontLicenses } = await readAndVerifyPackageManifest(archivePath, expectedSha256);
+  const { bytes, manifest, data, entries, verifiedFontLicenses } = await readAndVerifyPackageManifest(archivePath, expectedSha256);
 
   const restored = await restoreDelivery(
     bytes,
     [
       { name: 'manifest.json', sha256: sha256Hex(manifest), sizeBytes: manifest.length },
-      { name: `derivative-${data.runId}.indd`, ...data.indd },
-      { name: `proof-${data.runId}.pdf`, ...data.pdf },
-      ...data.linkInventory,
-      ...data.fontInventory,
+      ...entries,
     ],
     {
       destinationParent: options.destinationParent,
@@ -593,6 +542,9 @@ export async function restoreDownloadedDelivery(
   );
   return {
     ...restored,
+    ...(data.packageScope === 'native-stage-draft' ? {
+      packageScope: data.packageScope, publicationApproved: false as const, requiresEditorialApproval: true as const,
+    } : {}),
     sha256: expectedSha256,
     validationStatus: 'inventory-verified' as const,
     coverage: data.coverage,

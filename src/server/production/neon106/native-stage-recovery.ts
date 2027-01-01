@@ -1,0 +1,176 @@
+import path from 'node:path';
+import { lstat, realpath } from 'node:fs/promises';
+import { z } from 'zod';
+import {
+  COORDINATED_HOST_LOCK_PATH, DurableHostLockHandle, probeProcessState,
+} from '@folioweave/native-bridge';
+import { createOsascriptAppleEventRunner, verifyAndHashRegularFile } from '@folioweave/native-bridge';
+import { assertHostIdleAndClean } from '@folioweave/native-bridge';
+import { isAppProcessRunning } from '@folioweave/native-bridge';
+import { createMacOSHostInventorySource, inspectLocalInDesignHost } from '@folioweave/native-bridge';
+import { ProposalHash } from '@folioweave/contracts';
+import { isExplicitAutoLocalMode } from '../../mcp/standalone-auto-writer.ts';
+import { inspectAuthorityStorage } from '../../execution-authority-files.ts';
+import { loadNativeApprovalKey } from '../../native-approval-key.ts';
+import { ProjectRepository } from '../../repository.ts';
+import { tryAcquireProjectWriterLease } from '../../writer-authority.ts';
+import { IssueError } from '../issue.ts';
+import { resolveNativeRun } from './native-stage-executor.ts';
+import { type NativeStageRecord } from './native-run-stages.ts';
+import { NATIVE_RUN_STEPS, readValidatedPrivateJsonFile, type RunSelectionData } from './run-storage.ts';
+
+const ipcFailure = 'RunnerSandboxError: RUNNER_PROCESS_FAILED: Host runtime reported an IPC error.';
+const openTimeout = /^RunnerSandboxError: RUNNER_TIMEOUT_UNKNOWN_OUTCOME: Runner timed out after (30000|60000)ms; outcome unknown\.$/;
+const stoppedLock = z.object({
+  lockId: z.uuid(), pid: z.number().int().positive(), sessionId: z.uuid(),
+  jobId: z.string().min(1), hostIdentity: z.string().min(1), worktreePath: z.string().min(1),
+  acquiredAt: z.iso.datetime(), heartbeatAt: z.iso.datetime(),
+  state: z.literal('reconciliation-required'), barrier: z.literal(false).optional(),
+  details: z.object({
+    stage: z.enum(NATIVE_RUN_STEPS), digest: ProposalHash,
+    step: z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/),
+    error: z.union([z.literal(ipcFailure), z.string().regex(openTimeout)]),
+  }),
+});
+const rejectedCommand = z.object({
+  ok: z.literal(false), capturedAt: z.iso.datetime(), error: z.string().min(1),
+});
+
+interface RecoveryRequest {
+  executionRunId: string;
+  expectedDigest: string;
+}
+
+interface LockRecovery extends RecoveryRequest {
+  runDir: string;
+  lockPath: string;
+  record: NativeStageRecord;
+  selectedAppName: () => Promise<string | undefined>;
+  isRunning: typeof isAppProcessRunning;
+  checkIdle: (hostIdentity: string) => Promise<void>;
+}
+
+type StoppedLock = z.infer<typeof stoppedLock>;
+function assertScope(matches: boolean) {
+  if (!matches) throw new IssueError('NATIVE_RECOVERY_SCOPE_CHANGED');
+}
+
+function checkAttempt({ record, executionRunId, expectedDigest }: LockRecovery, lock: StoppedLock) {
+  const timedOut = lock.details.error !== ipcFailure;
+  assertScope(record.status === 'reconciliation-required');
+  assertScope(record.errorCode === (timedOut ? 'RUNNER_TIMEOUT_UNKNOWN_OUTCOME' : 'RUNNER_PROCESS_FAILED'));
+  if (timedOut) assertScope(record.stage === 'native_compose' && lock.details.step === 'open-composed-idml');
+  assertScope(record.stage === lock.details.stage && record.hostIdentity === lock.hostIdentity && record.jobId === lock.jobId);
+  assertScope(record.executionRunId === lock.lockId && record.digest === lock.details.digest);
+  assertScope(executionRunId === lock.lockId && expectedDigest === record.digest);
+  if (probeProcessState(lock.pid) !== 'dead') throw new IssueError('NATIVE_HOST_BUSY');
+}
+
+async function requirePrivateRunDir(runDir: string) {
+  const dir = await lstat(runDir);
+  if (!dir.isDirectory() || dir.uid !== process.getuid?.()) throw new IssueError('RUN_DIR_NOT_PRIVATE');
+  if ((dir.mode & 0o077) !== 0 || await realpath(runDir) !== runDir) throw new IssueError('RUN_DIR_NOT_PRIVATE');
+}
+
+const openRequest = z.object({
+  operation: z.literal('open-target-document'), filePath: z.string(), allowedFolder: z.string(), allowUnsaved: z.literal(true),
+}).strict();
+const lateOpen = z.object({
+  ok: z.literal(true), operation: z.literal('open-target-document'), capturedAt: z.iso.datetime(),
+  name: z.string().regex(/^composed-[a-f0-9]{12}$/), documentId: z.string().regex(/^[1-9][0-9]*$/),
+  saved: z.literal(false), filePath: z.null(), pageCount: z.number().int().positive(),
+});
+
+// An open-only conversion can finish after osascript exits. A complete reply
+// for that exact derivative plus an idle host proves the unsaved draft is gone.
+async function verifyLateOpen(runDir: string, lock: StoppedLock) {
+  const prefix = path.join(runDir, 'open-composed-idml-');
+  const request = await readValidatedPrivateJsonFile(prefix + 'params.json', openRequest);
+  const reply = await readValidatedPrivateJsonFile(prefix + 'result.json', lateOpen);
+  assertScope(request.allowedFolder === runDir && request.filePath === path.join(runDir, reply.name + '.idml'));
+  const working = await verifyAndHashRegularFile(request.filePath);
+  assertScope(working.canonicalPath === request.filePath && reply.name === 'composed-' + working.sha256.slice(0, 12));
+  const captured = Date.parse(reply.capturedAt);
+  assertScope(captured >= Date.parse(lock.acquiredAt) && captured <= Date.now());
+  return { ...reply, workingSha256: working.sha256 };
+}
+
+async function failedCommandReceipt(input: LockRecovery, lock: StoppedLock) {
+  await requirePrivateRunDir(input.runDir);
+  if (lock.details.error !== ipcFailure) return verifyLateOpen(input.runDir, lock);
+  const receipt = await readValidatedPrivateJsonFile(path.join(input.runDir, lock.details.step + '-result.json'), rejectedCommand);
+  const captured = Date.parse(receipt.capturedAt);
+  const recorded = Date.parse(input.record.updatedAt);
+  if (!(Date.parse(lock.acquiredAt) <= captured && captured <= recorded && recorded <= Date.parse(lock.heartbeatAt))) {
+    throw new IssueError('NATIVE_RECOVERY_RECEIPT_STALE');
+  }
+  return receipt;
+}
+
+// No retries. Missing replies and ambiguous host state remain blocked.
+export async function releaseStoppedDraftLock(input: LockRecovery) {
+  const identity = await lstat(input.lockPath);
+  const lock = await readValidatedPrivateJsonFile(input.lockPath, stoppedLock);
+  checkAttempt(input, lock);
+  const receipt = await failedCommandReceipt(input, lock);
+  if (await input.selectedAppName() !== lock.hostIdentity) throw new IssueError('NATIVE_HOST_IDENTITY_CHANGED');
+  // The idle AppleEvent can launch a closed application. Recovery must never start it.
+  if (!await input.isRunning(lock.hostIdentity)) throw new IssueError('NATIVE_HOST_UNAVAILABLE');
+  await input.checkIdle(lock.hostIdentity);
+  const after = await readValidatedPrivateJsonFile(input.lockPath, stoppedLock);
+  if (JSON.stringify(after) !== JSON.stringify(lock) ||
+      JSON.stringify(await failedCommandReceipt(input, lock)) !== JSON.stringify(receipt)) {
+    throw new IssueError('NATIVE_RECOVERY_SCOPE_CHANGED');
+  }
+  checkAttempt(input, after);
+  const handle = new DurableHostLockHandle(lock, input.lockPath, 0, identity);
+  await handle.transitionState('reconciled', { outcome: 'draft-failed', capturedAt: receipt.capturedAt });
+  await handle.release('confirmed-failed-draft-host-idle');
+  return { released: true, executionRunId: lock.lockId, stage: lock.details.stage, publicationApproved: false,
+    printReady: false, resumable: false, next: 'start_issue_run' } as const;
+}
+
+async function selectedAppName() {
+  const host = await inspectLocalInDesignHost(createMacOSHostInventorySource());
+  return host.installation === 'installed' ? host.selectedAppName : undefined;
+}
+
+async function checkDraftHost(appName: string) {
+  await assertHostIdleAndClean(createOsascriptAppleEventRunner({ appName }))
+    .catch(() => { throw new IssueError('NATIVE_HOST_NOT_IDLE'); });
+}
+
+async function authorizeRecovery(root: string, env: NodeJS.ProcessEnv) {
+  if (!isExplicitAutoLocalMode(env) || inspectAuthorityStorage(path.join(root, 'execution-authority-v1')) !== 'present' ||
+      !await loadNativeApprovalKey({ dataRoot: root })) throw new IssueError('NATIVE_HOST_UNAVAILABLE');
+}
+
+async function readFailedStage(root: string, selection: RunSelectionData) {
+  const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  await repo.ensureInitialized();
+  const { ledger, composition } = await resolveNativeRun(root, repo, selection);
+  const records = Object.values(ledger?.stages ?? {}).filter(r => r.status === 'reconciliation-required' || r.status === 'running');
+  const record = records[0];
+  if (!record || !composition) throw new IssueError('NATIVE_RECOVERY_SCOPE_CHANGED');
+  assertScope(records.length === 1 && record.jobId === composition.jobId);
+  return record;
+}
+
+export async function reconcileFailedNativeDraft(root: string, selection: RunSelectionData, input: RecoveryRequest, env: NodeJS.ProcessEnv) {
+  await authorizeRecovery(root, env);
+  const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
+  if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
+  try {
+    const record = await readFailedStage(root, selection);
+    const runDir = path.join(await realpath(root), '.local', 'artifacts', 'publishing', 'run-' + selection.runRef.slice(0, 16));
+    return await releaseStoppedDraftLock({
+      ...input, record, runDir, lockPath: COORDINATED_HOST_LOCK_PATH,
+      selectedAppName, isRunning: isAppProcessRunning, checkIdle: checkDraftHost,
+    }).catch(error => {
+      if (error instanceof IssueError) throw error;
+      throw new IssueError('NATIVE_RECOVERY_EVIDENCE_UNAVAILABLE');
+    });
+  } finally {
+    await lease.lease.release();
+  }
+}

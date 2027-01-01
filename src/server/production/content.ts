@@ -10,7 +10,7 @@ import { editorialDelivery } from '../editorial-delivery.ts';
 import { loadLayout } from '../agent-layout.ts';
 import type { ProjectRepository } from '../repository.ts';
 import { issue, IssueError, IssueKey, Window, windowOf } from './issue.ts';
-import { readNativeStageLedger } from './neon106/native-run-stages.ts';
+import { currentNativeOverset, hasVerifiedNativeLayout, readNativeStageLedger } from './neon106/native-run-stages.ts';
 
 export const ContentSelection = IssueKey.extend({
   ...Window,
@@ -169,6 +169,7 @@ export async function contentLedger(root: string, repo: ProjectRepository, input
       }).catch(() => null)
     : null;
   const details: unknown[] = evidence ?? rows;
+  const requiresRevision = plan.derivedFrom?.purpose === 'manuscript-revision';
   return {
     ...windowOf(details, input, [plan, report.sha256, ledger.outputSha256, rows, input.position ?? null], 8),
     scope: 'compiled-word-paragraphs-to-structural-idml',
@@ -180,10 +181,8 @@ export async function contentLedger(root: string, repo: ProjectRepository, input
     view: evidence ? 'paragraphs' : 'articles',
     position: input.position,
     proofOfVisibleText: false,
-    nativeLayoutVerified: Boolean(nativeLedger?.stages.native_proof_render?.status === 'completed'),
-    overset: nativeLedger?.stages.native_reflow
-      ? (nativeLedger.stages.native_reflow.oversetAfter ? 'overset-remaining' : 'measured-clear')
-      : 'not-measured',
+    nativeLayoutVerified: hasVerifiedNativeLayout(nativeLedger, requiresRevision),
+    overset: currentNativeOverset(nativeLedger, requiresRevision),
     ...(nativeLedger?.stages.native_compose
       ? {
           nativeComposeStage: {

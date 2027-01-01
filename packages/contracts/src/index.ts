@@ -411,6 +411,7 @@ export {
   NativeStoryTargetCheckSchema,
   NativeStyleBindingMappingSchema,
   NativeArticlePlacementSpecSchema,
+  NativeArticleStartSchema,
   NativeFontReconciliationEntrySchema,
   NativeImageCropBoundsSchema,
   NativeImagePlacementSpecSchema,

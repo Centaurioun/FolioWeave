@@ -60,3 +60,16 @@ test('proof findings expose root problems, uncertain pages and unsuccessful flow
   receipt.graphicReview!.measured=2;
   assert.throws(()=>proofReview(receipt,0,300),/INCONSISTENT_GRAPHIC/);
 });
+
+test('fixed PDF assets must target distinct reserved physical pages', () => {
+  const cover = { page: 2, fileId: 'cover-pdf', sourceSha256: 'a'.repeat(64), role: 'cover' };
+  const valid = PagePolicy.parse({ reservedPages: [2], fixedPageAssets: [cover], scenario: 'compact' });
+  const scheduled = planPages(plan(), valid);
+  assert.equal(scheduled.complete, true);
+  assert.ok(scheduled.placements.every(({ start, end }) => end < 2 || start > 2));
+
+  for (const fixedPageAssets of [[{ ...cover, page: 3 }], [cover, cover]]) {
+    const invalid = PagePolicy.parse({ ...valid, fixedPageAssets });
+    assert.equal(planPages(plan(), invalid).conflicts[0]?.code, 'INVALID_RESERVATIONS_OR_PLAN');
+  }
+});

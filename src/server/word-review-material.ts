@@ -214,6 +214,19 @@ function buildReviewSummary(params: {
   };
 }
 
+async function compileValidatedWordSource(ref: WordSourceRef) {
+  const { article, bytes } = loadValidatedWordSource(ref);
+  const artifact = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
+  if (artifact.compilation.ir.fingerprints.sourceBytesSha256 !== ref.sourceSha256) throw new Error('SOURCE_CHANGED');
+  return { bytes, artifact };
+}
+
+export async function wordNativeTransferReview(repo: ProjectRepository, projectId: string, fileId: string, sourceSha256: string) {
+  const { bytes, artifact } = await compileValidatedWordSource({ repo, projectId, fileId, sourceSha256 });
+  const { reviewNativeTransfer } = await import('./production/native-word-transfer-review.ts');
+  return reviewNativeTransfer(bytes, artifact);
+}
+
 async function buildWordReviewMaterialCore(
   repo: ProjectRepository,
   projectId: string,
@@ -221,15 +234,14 @@ async function buildWordReviewMaterialCore(
   sourceSha256: string,
 ) {
   const ref: WordSourceRef = { repo, projectId, fileId, sourceSha256 };
-  const { article, bytes } = loadValidatedWordSource(ref);
+  const { bytes, artifact } = await compileValidatedWordSource(ref);
   const {
     compilation: { ir },
     lossReport,
     lossReportDigest,
     coverage,
     reconciliation,
-  } = await compileArticleForComposition({ article, sourceDocxBytes: bytes });
-  if (ir.fingerprints.sourceBytesSha256 !== sourceSha256) throw new Error('SOURCE_CHANGED');
+  } = artifact;
 
   const projectImages = indexProjectImages(ref);
   const notes = mapReviewNotes(ir);
@@ -253,6 +265,8 @@ async function buildWordReviewMaterialCore(
       media,
       objects,
       reviewFragments: coverage.reviewFragments,
+      textBoxes: coverage.textBoxes.rows,
+      omittedTextBoxes: coverage.textBoxes.omitted,
       paragraphs: coverage.paragraphs,
       ir,
       lossReport,

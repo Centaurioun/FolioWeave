@@ -5,7 +5,7 @@ export * from './composed-idml-verification.ts';
 export * from './durable-host-lock.ts';
 export * from './host-channel-protocol.ts';
 export * from './host-discovery-protocol.ts';
-export { NativeHostLock, type LockStatus } from './host-lock.ts';
+export { NativeHostLock, withDurableHostLock, type LockStatus } from './host-lock.ts';
 export * from './idml-indd-lineage.ts';
 export * from './indd-derivative-service.ts';
 export * from './local-inspector.ts';
@@ -28,14 +28,21 @@ export {
 export * from './controlled-fit.ts';
 export * from './issue-images.ts';
 export * from './staged-link-guard.ts';
+export { validateRunnerPreflight } from './r04/param-validation.ts';
+export { stageRunnerIpcArtifacts } from './r04/subprocess-lifecycle.ts';
 export {
   hasAuthenticatedPopplerBrand,
   inspectExportedPdfFile,
   inspectProofFonts,
   nativeProofDependencies,
+  renderAllProofPagesToPng,
   renderProofPage,
   summarizePdfFonts,
 } from './r05/pdf-inspector.ts';
+export {
+  normalizeRenderedFootnoteLabels,
+  verifyOrderedPdfTextCoverage,
+} from './r05/pdf-text-coverage.ts';
 export {
   ComposedIdmlVerificationError,
   LinkRoots,
@@ -51,11 +58,13 @@ export {
   reconcileTimedOutStepArtifacts,
   saveAndVerifyReopenInddDerivative,
   updateTocAndFolios,
+  verifyReopenedArticleStories,
   type ComposeMultiArticleBlockInput,
   type ComposeMultiArticleInput,
   type ComposeMultiArticleReceipt,
   type ExportIdmlFromInddInput,
   type ExportIdmlFromInddReceipt,
+  type NativeWordEmphasis,
   type TimedOutStepReconciliationResult,
 } from './r14/native-composition-primitives.ts';
 export type {

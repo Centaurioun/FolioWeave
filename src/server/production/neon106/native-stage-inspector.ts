@@ -1,52 +1,20 @@
 import path from 'node:path';
-import {
-  isIssueCompositionRecordComplete,
-  SUPPORTED_NON_FONT_LINK_EXTENSIONS,
-  type IssueCompositionRecordV2,
-} from '@folioweave/contracts';
+import { SUPPORTED_NON_FONT_LINK_EXTENSIONS } from '@folioweave/contracts';
 import { loadLayout } from '../../agent-layout.ts';
 import { sanitizeUntrustedLabel } from '../../mcp/untrusted-label.ts';
 import type { ProjectRepository } from '../../repository.ts';
-import { IssueError } from '../issue.ts';
 import { retouchedLayout } from '../retouched-layout.ts';
-import {
-  readNativeStageLedger,
-  resolveNextNativeStageFromLedger,
-  resolvePlanIdFromSavedRecipe,
-} from './native-run-stages.ts';
-import { computeNativeStageDigest } from './native-stage-executor.ts';
+import { currentNativeProof, hasVerifiedNativeLayout, resolveNextNativeStageFromLedger, type NativeStageRecord } from './native-run-stages.ts';
+import { computeNativeStageDigest, resolveNativeRun } from './native-stage-executor.ts';
+import { nativeStageBlockReason } from './native-stage-preconditions.ts';
 import { lookupPastStep, NATIVE_RUN_STEPS, PROPOSAL_RUN_STEPS, RUN_STEPS, type RunSelectionData } from './run-storage.ts';
-
-async function resolveRunPlanAndComposition(root: string, repo: ProjectRepository, selection: RunSelectionData) {
-  const existingPlanId = await resolvePlanIdFromSavedRecipe(root, selection);
-  const creation = existingPlanId ? null : await lookupPastStep(root, selection, 'create_issue');
-  const createdPlanId = creation && 'planId' in creation ? creation.planId : undefined;
-  const planId = existingPlanId ?? createdPlanId;
-  if (!planId) throw new IssueError('PLAN_REQUIRED');
-  const plan = repo.getIssuePlan(planId);
-  if (!plan || plan.isSampleData || plan.projectId !== selection.projectId) {
-    throw new IssueError('PLAN_REQUIRED');
-  }
-  const composeReceipt = await lookupPastStep(root, selection, 'compose_idml');
-  const composeId = composeReceipt && 'compositionId' in composeReceipt ? composeReceipt.compositionId : undefined;
-  const rawComp = composeId
-    ? repo.getIssueComposition(composeId)
-    : repo.listIssueCompositions(plan.projectId).find(
-        (r) => isIssueCompositionRecordComplete(r) && r.planId === plan.planId && r.planVersion === plan.version && Boolean(r.derivativeSha256),
-      );
-  const composition: (IssueCompositionRecordV2 & { derivativeSha256: string }) | undefined =
-    isIssueCompositionRecordComplete(rawComp) && rawComp.derivativeSha256
-      ? (rawComp as IssueCompositionRecordV2 & { derivativeSha256: string })
-      : undefined;
-  return { plan, composeReceipt, composition };
-}
 
 export async function inspectNativeStages(
   root: string,
   repo: ProjectRepository,
   selection: RunSelectionData,
 ) {
-  const { plan, composition } = await resolveRunPlanAndComposition(root, repo, selection);
+  const { plan, composition, ledger } = await resolveNativeRun(root, repo, selection);
   const proposalStages = await Promise.all(
     PROPOSAL_RUN_STEPS.map(async (step) => {
       const receipt = await lookupPastStep(root, selection, step);
@@ -60,14 +28,6 @@ export async function inspectNativeStages(
   );
   const compId = composition?.compositionId ?? null;
   const compSha = composition?.derivativeSha256 ?? null;
-  const ledger = compId && compSha
-    ? await readNativeStageLedger(root, selection, {
-        planId: plan.planId,
-        planVersion: plan.version,
-        compositionId: compId,
-        derivativeSha256: compSha,
-      })
-    : null;
   const requiresThreeWay = plan.derivedFrom?.purpose === 'manuscript-revision';
   const nextNativeStage = compId && compSha
     ? resolveNextNativeStageFromLedger({ ledger, requiresThreeWayRevision: requiresThreeWay })
@@ -99,13 +59,22 @@ export async function inspectNativeStages(
       rolledBack: rec?.rolledBack ?? false,
       oversetAfter: rec?.oversetAfter ?? null,
       tocConverged: rec?.tocConvergence?.converged ?? null,
+      tocContentVerified: rec?.tocConvergence?.tocContentVerified === true,
       errorCode: rec?.errorCode ?? null,
+      ...(rec?.status === 'reconciliation-required' && rec.executionRunId && {
+        executionRunId: rec.executionRunId,
+        expectedDigest: rec.digest,
+      }),
       reason: rec?.reason ?? null,
     };
   });
-  const blocked = Object.values(ledger?.stages ?? {}).some(
+  const needsReconciliation = Object.values(ledger?.stages ?? {}).some(
     (rec) => rec && (rec.status === 'running' || rec.status === 'reconciliation-required'),
   );
+  const reason = !needsReconciliation && nextNativeStage && expectedDigest
+    ? await nativeStageBlockReason(root, repo, selection, nextNativeStage, expectedDigest)
+    : null;
+  const blocked = needsReconciliation || reason !== null;
   return {
     projectId: selection.projectId,
     runRef: selection.runRef,
@@ -113,15 +82,30 @@ export async function inspectNativeStages(
     planVersion: plan.version,
     compositionId: compId,
     derivativeSha256: compSha,
+    compositionInput: composition && 'inputKind' in composition ? 'bound-template' : compId ? 'composed-idml' : null,
     totalSteps: RUN_STEPS.length,
     stages: [...proposalStages, ...nativeStages],
     blocked,
+    ...(reason && { reason, next: 'resume_issue_run' }),
     nextNativeStage: blocked ? null : nextNativeStage,
     expectedDigest: blocked ? null : expectedDigest,
-    resumable: !blocked && Boolean(nextNativeStage || proposalStages.some((s) => s.status === 'pending')),
-    nativeLayoutVerified: Boolean(ledger?.stages.native_proof_render?.status === 'completed'),
+    resumable: !blocked && (composition ? Boolean(nextNativeStage) : proposalStages.some((s) => s.status === 'pending')),
+    nativeLayoutVerified: hasVerifiedNativeLayout(ledger, requiresThreeWay),
     publicationApproved: false,
     printReady: false,
+  };
+}
+
+function revisionSummary(record: NativeStageRecord | undefined) {
+  if (!record) return null;
+  const { proofPages, fontReconciliation, imageQc, tocConvergence, ...summary } = record;
+  return {
+    ...summary,
+    proofPageCount: proofPages?.length,
+    fontCheckCount: fontReconciliation?.length,
+    imageWarningCount: imageQc?.warnings.length,
+    tocConverged: tocConvergence?.converged,
+    tocContentVerified: tocConvergence?.tocContentVerified === true,
   };
 }
 
@@ -131,16 +115,10 @@ export async function inspectNativeImageQc(
   selection: RunSelectionData,
   minimumPpiOverride?: number,
 ) {
-  const { plan, composition } = await resolveRunPlanAndComposition(root, repo, selection);
-  const minimumPpi = minimumPpiOverride ?? 300;
-  const ledger = composition?.derivativeSha256
-    ? await readNativeStageLedger(root, selection, {
-        planId: plan.planId,
-        planVersion: plan.version,
-        compositionId: composition.compositionId,
-        derivativeSha256: composition.derivativeSha256,
-      })
-    : null;
+  const { plan, ledger } = await resolveNativeRun(root, repo, selection);
+  const { savedRecipe } = await import('../run.ts');
+  const recipe = await savedRecipe(root, selection);
+  const minimumPpi = Math.max(minimumPpiOverride ?? 300, recipe.images?.minimumPpi ?? 0);
   const planned = plan.plannedImages ?? [];
   const items = planned.map((image) => {
     const file = repo.getFile(image.fileId);
@@ -157,6 +135,10 @@ export async function inspectNativeImageQc(
     };
   });
   const missingCount = items.filter((item) => !item.bytesPresent).length;
+  const revision = ledger?.stages.three_way_revision;
+  const revisedQc = revision?.imageQc
+    ? { ...revisionSummary(revision), imageQc: revision.imageQc, fontReconciliation: revision.fontReconciliation }
+    : null;
   return {
     projectId: selection.projectId,
     runRef: selection.runRef,
@@ -166,7 +148,7 @@ export async function inspectNativeImageQc(
     supportedExtensions: [...SUPPORTED_NON_FONT_LINK_EXTENSIONS],
     totalPlannedImages: items.length,
     missingBytesCount: missingCount,
-    nativeStage: ledger?.stages.native_image_qc ?? null,
+    nativeStage: revision && revision.status !== 'skipped' ? revisedQc : ledger?.stages.native_image_qc ?? null,
     items: items.slice(0, 50),
     publicationApproved: false,
     printReady: false,
@@ -177,33 +159,46 @@ export async function inspectNativeTocAndFolios(
   root: string,
   repo: ProjectRepository,
   selection: RunSelectionData,
+  { offset = 0, limit = 10 }: { offset?: number; limit?: number } = {},
 ) {
-  const { plan, composition } = await resolveRunPlanAndComposition(root, repo, selection);
-  const ledger = composition?.derivativeSha256
-    ? await readNativeStageLedger(root, selection, {
-        planId: plan.planId,
-        planVersion: plan.version,
-        compositionId: composition.compositionId,
-        derivativeSha256: composition.derivativeSha256,
-      })
-    : null;
-  const tocRecord = ledger?.stages.native_toc_convergence ?? null;
-  const articles = [...plan.articles]
-    .sort((a, b) => a.position - b.position)
-    .map((item) => ({
-      position: item.position,
-      articleId: item.articleId,
-      sectionLabel: sanitizeUntrustedLabel(item.sectionLabel, 80),
-      estimatedPages: item.estimatedPages,
-      targetStoryId: item.targetStoryId ?? null,
-    }));
+  const { plan, ledger } = await resolveNativeRun(root, repo, selection);
+  const tocRecord = plan.derivedFrom?.purpose === 'manuscript-revision'
+    ? currentNativeProof(ledger, true)
+    : ledger?.stages.native_toc_convergence;
+  const convergence = tocRecord?.tocConvergence;
+  const { articleStarts = [], mismatchedFolios = [], ...metrics } = convergence ?? {};
+  const checks = ledger?.stages.native_compose?.storyChecks ?? [];
+  const total = plan.articles.length;
+  const current = convergence?.converged && tocRecord?.status === 'completed' && checks.length === total && articleStarts.length === total &&
+    articleStarts.every((start, i) => start.storyId === checks[i]?.storyId);
+  const articles = [...plan.articles].sort((a, b) => a.position - b.position)
+    .slice(offset, offset + limit).map((item, i) => {
+      const start = current ? articleStarts[offset + i] : undefined;
+      return {
+        position: item.position,
+        articleId: item.articleId,
+        untrustedTitle: sanitizeUntrustedLabel(repo.getArticle(item.articleId)?.title, 160),
+        sectionLabel: sanitizeUntrustedLabel(item.sectionLabel, 80),
+        estimatedPages: item.estimatedPages,
+        targetStoryId: item.targetStoryId ?? null,
+        physicalPage: start ? start.pageIndex + 1 : null,
+        pageLabel: start ? sanitizeUntrustedLabel(start.pageLabel, 64) : null,
+      };
+    });
   return {
     projectId: selection.projectId,
     runRef: selection.runRef,
     planId: plan.planId,
     planVersion: plan.version,
     tocStageStatus: tocRecord?.status ?? 'pending',
-    convergence: tocRecord?.tocConvergence ?? null,
+    convergence: convergence ? {
+      ...metrics, tocContentVerified: convergence.tocContentVerified === true,
+      mismatchCount: mismatchedFolios.length,
+      mismatchedFolios: mismatchedFolios.slice(offset, offset + limit),
+    } : null,
+    offset, total,
+    nextOffset: offset + limit < Math.max(total, mismatchedFolios.length) ? offset + limit : null,
+    measuredArticleCount: current ? articleStarts.length : 0,
     articles,
     publicationApproved: false,
     printReady: false,
@@ -216,16 +211,8 @@ export async function inspectThreeWayRevision(
   selection: RunSelectionData,
   retouched?: { layoutFileId: string; layoutSha256: string },
 ) {
-  const { plan, composition } = await resolveRunPlanAndComposition(root, repo, selection);
+  const { plan, composition, ledger } = await resolveNativeRun(root, repo, selection);
   const isRevision = plan.derivedFrom?.purpose === 'manuscript-revision';
-  const ledger = composition?.derivativeSha256
-    ? await readNativeStageLedger(root, selection, {
-        planId: plan.planId,
-        planVersion: plan.version,
-        compositionId: composition.compositionId,
-        derivativeSha256: composition.derivativeSha256,
-      })
-    : null;
   if (!isRevision) {
     return {
       projectId: selection.projectId,
@@ -277,7 +264,8 @@ export async function inspectThreeWayRevision(
     derivedFrom: plan.derivedFrom,
     layoutCounts: layoutMeta,
     retouchedPreview: formattedPreview,
-    nativeStage: ledger?.stages.three_way_revision ?? null,
+    nativeStage: revisionSummary(ledger?.stages.three_way_revision),
+    nativeLayoutVerified: hasVerifiedNativeLayout(ledger, true),
     publicationApproved: false,
   };
 }

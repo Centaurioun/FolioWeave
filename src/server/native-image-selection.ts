@@ -4,6 +4,9 @@ import type { IdmlInspectionReport, UploadedFileRecord, VersionedIssuePlan } fro
 import { ImageInstruction, type NativeImages } from '@folioweave/native-bridge';
 import { imageTargets, imagePlanState, plannedImageSource } from './issue-image-plan.ts';
 import type { ProjectRepository } from './repository.ts';
+import { eligibleStories, sourceForPlan, storyRef } from './agent-layout.ts';
+import { fingerprint } from './agent-proposal-store.ts';
+import { isLayoutConsistentWithSelection } from './neon106/agent-layout-helpers.ts';
 
 type PlannedImage = NonNullable<VersionedIssuePlan['plannedImages']>[number];
 type ApprovedChoice = { frameRef: string; sourceSha256: string; fit: string };
@@ -13,6 +16,44 @@ type BoundedImageFrame = ImageFrame & { worldBounds: NonNullable<ImageFrame['wor
 type AssetAccumulator = { assets: Map<string, Buffer>; size: number };
 
 const MAX_NATIVE_IMAGE_BYTES = 128 * 1024 * 1024;
+
+// IDML Self values can change on import. Carry a non-editorial label from
+// the source rectangle into the working document and its saved derivative.
+function imageAnchor(plan: VersionedIssuePlan, row: PlannedImage): string {
+  return fingerprint([
+    'native-image-v1', plan.projectId, plan.planId, plan.version, row.layoutFileId, row.layoutSha256,
+    row.frameRef, row.articleId, row.manuscriptSha256, row.storyId, row.fileId, row.sourceSha256, row.fit,
+  ]);
+}
+
+function verifiedSource(repo: ProjectRepository, plan: VersionedIssuePlan, layoutId: string) {
+  const report = repo.getIdmlReport(layoutId);
+  if (!report || !isLayoutConsistentWithSelection({
+    report, file: repo.getFile(layoutId), bytes: repo.getFileBuffer(layoutId),
+    selection: {
+      projectId: plan.projectId, planId: plan.planId, expectedVersion: plan.version,
+      layoutFileId: layoutId, layoutSha256: report.sha256,
+    },
+  })) throw new Error('IMAGE_LAYOUT_CHANGED');
+  return report;
+}
+
+export function nativeImageFrameAnchors(repo: ProjectRepository, plan: VersionedIssuePlan, layoutId: string) {
+  const anchors = new Map<string, string>();
+  if (!plan.plannedImages?.length) return anchors;
+  const report = verifiedSource(repo, plan, layoutId);
+  const targets = imageTargets(report);
+  const active = eligibleStories(report);
+  for (const row of plan.plannedImages) {
+    const frame = targets.get(row.frameRef);
+    if (!frame || frame.parentGroupId || anchors.has(frame.frameId) ||
+        !imagePlanState(plan, report, row) || !active.has(storyRef(report, row.storyId))) {
+      throw new Error('IMAGE_TARGET_CHANGED');
+    }
+    anchors.set(frame.frameId, imageAnchor(plan, row));
+  }
+  return anchors;
+}
 
 function extractDesignmapSpreadPaths(session: ValidatedArchiveSession): (string | undefined)[] {
   const design = session.entries.get('designmap.xml');
@@ -105,10 +146,15 @@ function buildSingleImageInstruction(params: {
   const before = targets.get(row.frameRef);
   const frame = before && frames.get(before.frameId);
   if (!doesApprovalMatchRow(row, choice) || !item) throw new Error('IMAGE_TARGET_CHANGED');
-  if (repo.getArticle(item.articleId)?.sourceSha256 !== row.manuscriptSha256) throw new Error('IMAGE_TARGET_CHANGED');
+  if (sourceForPlan(repo, plan.projectId, item.articleId).article.sourceSha256 !== row.manuscriptSha256) throw new Error('IMAGE_TARGET_CHANGED');
   if (!isFramePlacementUnchanged(before, frame)) throw new Error('IMAGE_TARGET_CHANGED');
 
   const { pageIndex, bounds: pageBounds } = resolveUniquePageBounds(pages, frame.pageId);
+  const sourcePages = source.spreads.filter(s => s.spreadType === 'document-spread').flatMap(s => s.pages);
+  const original = resolveUniquePageBounds(sourcePages, frame.pageId);
+  if (original.pageIndex !== pageIndex || JSON.stringify(original.bounds) !== JSON.stringify(pageBounds)) {
+    throw new Error('IMAGE_PAGE_CHANGED');
+  }
   const file = plannedImageSource(repo, plan.projectId, row.fileId, row.sourceSha256);
   cacheImageAsset(repo, file, assetState);
   const { empty, originalName } = resolveOriginalImageName(frame);
@@ -116,6 +162,8 @@ function buildSingleImageInstruction(params: {
   return ImageInstruction.parse({
     ...(empty ? { emptyGraphicRectangle: true } : {}),
     frameRef: row.frameRef,
+    frameAnchor: imageAnchor(plan, row),
+    articleId: item.articleId,
     sha256: file.sha256,
     ext: file.mimeType === 'image/png' ? 'png' : 'jpg',
     fit: row.fit,
@@ -143,7 +191,7 @@ export async function nativeImageSelection(
   approved: readonly ApprovedChoice[],
 ): Promise<NativeImages> {
   const rows = plan.plannedImages ?? [];
-  const source = repo.getIdmlReport(layoutId);
+  const source = verifiedSource(repo, plan, layoutId);
   assertValidSelectionInputs(source, rows, approved);
   const session = await inspectIdmlArchiveSession(bytes, { fileId: 'image-working-copy', fileName: 'working.idml' });
   const output = session.report;
