@@ -32,7 +32,7 @@ export function replaceableFrames(plan: VersionedIssuePlan, report: IdmlInspecti
 
     const name = parseDecodedImageName(frame.linkedResourceUri);
     if (name === null) return [];
-    if (frame.linkedResourceUri && (!ImageInstruction.shape.originalName.safeParse(name).success || !/\.(png|jpe?g)$/i.test(name))) {
+    if (frame.linkedResourceUri && (!ImageInstruction.shape.originalName.safeParse(name).success || !/\.(png|jpe?g|tiff?|psd|ai|eps)$/i.test(name))) {
       return [];
     }
 
