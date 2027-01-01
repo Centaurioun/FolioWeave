@@ -82,6 +82,7 @@ export interface NativePdfProofRequest {
   readonly destinationPdfPath: string;
   readonly allowedFolder: string;
   readonly pdfExportPreset?: string;
+  readonly prepareRevision?: boolean;
   readonly jobId: string;
   readonly sourceSha256: string;
   readonly derivativeSha256: string;
@@ -90,6 +91,14 @@ export interface NativePdfProofRequest {
   readonly timeoutMs?: number;
   readonly minPageCount?: number;
   readonly expectedTextParagraphs?: readonly string[];
+  readonly expectedEndnoteParagraphs?: readonly string[];
+  readonly expectedFootnoteParagraphs?: readonly string[];
+  readonly reopenedContents?: import('./pdf-contents.ts').ReopenedContents;
+  readonly expectedTextBoxParagraphGroups?: readonly (readonly string[])[];
+  readonly inlineFootnoteAnchors?: readonly {
+    readonly text: string;
+    readonly anchorsUtf16: readonly number[];
+  }[];
   readonly pdfInspector?: PdfFileInspector;
   readonly popplerSearchDirs?: readonly string[];
   readonly prohibitCustomInspector?: boolean;
@@ -99,6 +108,7 @@ export interface NativePdfProofRequest {
 }
 
 export interface NativePdfProofReceipt {
+  readonly continuationDocumentId?: string;
   readonly ok: true;
   readonly pdfPath: string;
   readonly pdfSha256: string;
