@@ -23,3 +23,14 @@ export {
   restoreApplicationBackup,
   restoreLocalBackup,
 } from './r03/restore-staging.ts';
+export {
+  quarantineOrphanArtifacts,
+  type QuarantinedArtifactEntry,
+  type QuarantineOrphanArtifactsOptions,
+  type QuarantineOrphanArtifactsResult,
+} from './r03/artifact-quarantine.ts';
+export {
+  completeRestoreReprovision,
+  type CompleteRestoreReprovisionOptions,
+  type CompleteRestoreReprovisionResult,
+} from './r03/restore-reprovision.ts';

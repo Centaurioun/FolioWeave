@@ -1,3 +1,4 @@
+import { guardStagedLinks } from '../staged-link-guard.ts';
 import { requireMeasuredFit, adjustParagraphFlow, correctMeasuredOverset, verifyFitChanges, type FitChange } from '../controlled-fit.ts';
 import { performance } from 'node:perf_hooks';
 import type {
@@ -215,8 +216,10 @@ export async function runComposedIdmlPublishingStage(params: {
   } = params;
 
   // Step C (composed-IDML mode): Pre-save inspection & verification (NEVER call placeDocxIntoNativeStory)
+  const staged = request.issueImages ? await guardStagedLinks(runDir, request.issueImages) : null;
   const placed = request.issueImages ? await placeOrInspectImages(runner, runDir,
     { nativeDocumentId: nativeDocId, filePath: null }, request.issueImages) : undefined;
+  await staged?.verify();
   const startPreSaveInspect = performance.now();
   let preSaveReport = await inspectComposedNativeDocument({
     runDir,
@@ -285,9 +288,11 @@ export async function runComposedIdmlPublishingStage(params: {
     allowedFolder: runDir,
     sourceFilesToProtect: [docxStat.canonicalPath, composedIdmlStatBefore.canonicalPath],
     runner: derivativeRunner,
+    stagedLinks: staged ?? undefined,
     timeoutMs: request.options?.timeoutMs,
     verifyReopen: true,
   });
+  const { linkRepairs } = state.derivativeReceipt;
   const activeDocHandle = {
     nativeDocumentId: state.derivativeReceipt.reopenedNativeDocumentId ?? nativeDocId,
     filePath: state.derivativeReceipt.derivativeInddPath,
@@ -306,6 +311,8 @@ export async function runComposedIdmlPublishingStage(params: {
     timeoutMs: request.options?.timeoutMs,
   });
   if (request.issueImages) {
+    if (!linkRepairs) throw new Error('IMAGE_REOPEN_NOT_MEASURED');
+    await staged?.verify();
     const inspected = await placeOrInspectImages(runner, runDir, activeDocHandle, request.issueImages);
     if (JSON.stringify(inspected) !== JSON.stringify(placed)) throw new Error('NATIVE_ISSUE_IMAGE_REFLOW_CHANGED');
   }
@@ -343,14 +350,16 @@ export async function runComposedIdmlPublishingStage(params: {
     expectedParagraphs,
     state,
   });
+  await staged?.verify();
   const proofPages = pdfReceipt.pageCount ?? pdfReceipt.pdfInspection?.pageCount;
   if (proofPages !== reopenedIssue.pages || pdfReceipt.pdfExportPreset !== approvedPdfExportPreset) {
     throw new ComposedIdmlVerificationError('NATIVE_COMPOSED_INSPECTION_FAILED', 'PROOF_PAGE_COUNT_OR_PRESET_MISMATCH');
   }
   state.issueContinuity = { ...reopenedIssue, articles: reopenedArticles,
+    ...(linkRepairs ? {linkRepairs} : {}),
     ...(flowAdjustments ? {flowAdjustments}:{}),
     ...(fitChanges.length ? { fitChanges } : {}),
     ...(placed && request.issueImages ? { images: request.issueImages.instructions.map(
-      ({ sha256, ext, fit, pageIndex, frameRef }) => ({ sha256, ext, fit, pageIndex, frameRef })) } : {}) };
+      ({ sha256, ext, fit, pageIndex, frameRef }, index) => ({ sha256, ext, fit, pageIndex, frameRef, mtimeMs: placed[index].mtimeMs })) } : {}) };
   state.pdfExportMs = Math.round((performance.now() - startPdf) * 100) / 100;
 }

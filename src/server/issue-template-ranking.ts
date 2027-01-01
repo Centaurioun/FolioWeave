@@ -8,8 +8,14 @@ import {
   type UploadedFileRecord,
   type VersionedIssuePlan,
 } from '../../packages/contracts/src/index.ts';
-import { eligibleStories, sourceForPlan, storyRef } from './agent-layout.ts';
+import { sourceForPlan, storyRef } from './agent-layout.ts';
 import { fingerprint } from './agent-proposal-store.ts';
+import { bodySamples } from './body-layouts.ts';
+import { countEditorialRoleSlots } from './design-slot-mapping.ts';
+import { alignTemplateStories, manuscriptRequirements, storyCompatibility } from './template-alignment.ts';
+import { templateRemainders } from './template-remainders.ts';
+import { templateStorySlots } from './template-story-slots.ts';
+import { articlePlaceholder, verifiedStoryFrames } from './template-targets.ts';
 import type { ProjectRepository } from './repository.ts';
 
 export const TemplateComparison = LayoutSelection.pick({ projectId: true, planId: true, expectedVersion: true }).extend({
@@ -21,7 +27,7 @@ export const TemplateComparison = LayoutSelection.pick({ projectId: true, planId
 
 type TemplateComparisonInput = z.infer<typeof TemplateComparison>;
 type DesignSignalRule = { kind: string; untrustedLabel: string; occurrences: number };
-type AddSignalFn = (kind: string, name: string, metric: unknown) => void;
+type AddSignalFn = (kind: string, name: string, metric: unknown, occurrences?: number) => void;
 type BoundsLike = { left: number; top: number; right: number; bottom: number };
 
 function hasPositiveBounds(bounds: BoundsLike | null | undefined): bounds is BoundsLike {
@@ -69,17 +75,45 @@ function collectTextFrameSignals(report: IdmlInspectionReport, add: AddSignalFn)
   }
 }
 
+function collectStorySignals(report: IdmlInspectionReport, add: AddSignalFn) {
+  const names = new Map(report.styles.map(style => [style.styleId, style.name]));
+  const frames = verifiedStoryFrames(report);
+  for (const story of report.stories) {
+    const chain = frames.get(story.storyId);
+    if (!chain) continue;
+    const styles = story.appliedParagraphStyles.map(id => names.get(id) ?? id.split('/').at(-1)!);
+    for (const observation of countEditorialRoleSlots(styles)) {
+      add('editorial-role', observation.role, null, observation.observationCount);
+    }
+    chain.forEach((frame, index) => add('story-flow', index === 0 ? 'opening' : 'continuation', frame.columnCount));
+  }
+}
+
+function collectLayoutSignals(report: IdmlInspectionReport, add: AddSignalFn) {
+  collectStorySignals(report, add);
+  for (const { size, box, columns } of bodySamples(1, report)) {
+    const margins = [box[0], box[1], size[0] - box[2], size[1] - box[3]].map(Math.round);
+    add('body-frame-insets', margins.join(' / ') + ' pt · ' + columns + ' columns', size);
+  }
+  for (const spread of report.spreads) {
+    if (spread.spreadType !== 'document-spread') continue;
+    const applied = spread.pages.filter(page => page.appliedMaster).length;
+    if (applied) add('parent-page', 'applied', null, applied);
+  }
+}
+
 export function designSignals(report: IdmlInspectionReport) {
   const rules = new Map<string, DesignSignalRule>();
-  const add: AddSignalFn = (kind, name, metric) => {
+  const add: AddSignalFn = (kind, name, metric, occurrences = 1) => {
     const key = fingerprint([kind, name, metric]);
     const existing = rules.get(key);
-    if (existing) existing.occurrences++;
-    else rules.set(key, { kind, untrustedLabel: name.slice(0, 100), occurrences: 1 });
+    if (existing) existing.occurrences += occurrences;
+    else rules.set(key, { kind, untrustedLabel: name.slice(0, 100), occurrences });
   };
   collectActiveStyleSignals(report, add);
   collectDocumentPageSizeSignals(report, add);
   collectTextFrameSignals(report, add);
+  collectLayoutSignals(report, add);
   return rules;
 }
 
@@ -185,7 +219,7 @@ function collectRecurringSignals(layouts: ReadonlyArray<{ signals: Map<string, D
     .sort(([a, x], [b, y]) => y.sources.length - x.sources.length || a.localeCompare(b));
 }
 
-function countComparableStoryLengths(remaining: readonly number[], sizes: readonly number[]): number {
+export function countComparableStoryLengths(remaining: readonly number[], sizes: readonly number[]): number {
   let similar = 0;
   let cursor = 0;
   for (const length of remaining) {
@@ -201,42 +235,66 @@ function countComparableStoryLengths(remaining: readonly number[], sizes: readon
 
 interface ManuscriptMetric {
   item: VersionedIssuePlan['articles'][number];
-  sha256: string;
-  length: number;
+  requirements: ReturnType<typeof manuscriptRequirements>;
 }
 
 function isPinnedManuscript(item: ManuscriptMetric['item'], plan: VersionedIssuePlan): boolean {
-  if (item.locked || item.bindingStatus === 'confirmed') return true;
+  if (item.locked || item.bindingStatus !== 'unassigned' || item.targetStoryId || item.targetIssueFileId) return true;
   return Boolean(plan.sectionConstraints?.some((s) => s.sectionId === item.sectionId && s.locked));
 }
 
-function consumePinnedManuscriptSlot(
-  item: ManuscriptMetric['item'],
-  report: IdmlInspectionReport,
-  slots: ReturnType<typeof eligibleStories>,
-): boolean {
-  if (!item.targetStoryId || item.targetIssueFileId !== report.fileId) return false;
-  return slots.delete(storyRef(report, item.targetStoryId));
-}
-
-function partitionManuscriptSlots(
+function planStoryMatches(
   manuscripts: readonly ManuscriptMetric[],
   plan: VersionedIssuePlan,
   report: IdmlInspectionReport,
-  slots: ReturnType<typeof eligibleStories>,
 ) {
+  const slots = templateStorySlots(report);
+  const available = new Map(slots.map(slot => [slot.ref, slot]));
+  const fixed = new Map<number, number>();
+  const claimed: string[] = [];
+  const pending = [];
   let conflicts = 0;
-  let fixed = 0;
-  const remaining: number[] = [];
-  for (const { item, length } of manuscripts) {
+  for (const { item, requirements } of manuscripts) {
     if (!isPinnedManuscript(item, plan)) {
-      remaining.push(length);
+      pending.push(requirements);
       continue;
     }
-    if (consumePinnedManuscriptSlot(item, report, slots)) fixed++;
-    else conflicts++;
+    const slot = item.targetIssueFileId === report.fileId && item.targetStoryId
+      ? available.get(storyRef(report, item.targetStoryId)) : undefined;
+    if (!slot || storyCompatibility(requirements, slot)) {
+      conflicts++;
+      continue;
+    }
+    available.delete(slot.ref);
+    claimed.push(slot.story.storyId);
+    fixed.set(item.position, slot.page);
   }
-  return { conflicts, fixed, remaining };
+  const allowed = new Map(pending.map(({ position }) => [position, new Set([...available.values()]
+    .filter(slot => [...fixed].every(([other, page]) => position < other ? slot.page <= page : slot.page >= page))
+    .map(slot => slot.ref))]));
+  const alignment = alignTemplateStories(pending, [...available.values()], allowed, report.stories.map(articlePlaceholder));
+  const reasons = new Set<string>();
+  for (const match of alignment) {
+    if (match.slot) claimed.push(match.slot.story.storyId);
+    if (match.reason) reasons.add(match.reason);
+  }
+  const { summary, imageRemainders } = templateRemainders(report, claimed);
+  return {
+    fixed: fixed.size,
+    conflicts,
+    comparableStoryLengths: countComparableStoryLengths(
+      pending.map(article => article.characters).sort((a, b) => b - a),
+      [...available.values()].filter(slot => !slot.reserved && slot.position === null)
+        .map(slot => slot.story.characterCount).filter(n => n > 0).sort((a, b) => b - a),
+    ),
+    unpaired: manuscripts.length - claimed.length,
+    matchScore: alignment.reduce((sum, pair) => sum + pair.score, 0),
+    numberedTargets: alignment.filter(pair => pair.slot?.position).length,
+    matchHolds: [...reasons].sort(),
+    remainingText: summary.reviewCount + summary.unresolvedFrames,
+    remainingImages: summary.unexplainedImageLeftovers,
+    unassignableImages: imageRemainders.filter(image => image.requiresReview && !image.assignable).length,
+  };
 }
 
 function scoreTemplateLayout(
@@ -246,38 +304,37 @@ function scoreTemplateLayout(
   recurring: ReadonlyArray<[string, unknown]>,
 ) {
   const { report, signals } = layout;
-  const slots = eligibleStories(report);
-  const { conflicts, fixed, remaining } = partitionManuscriptSlots(manuscripts, plan, report, slots);
-  const sizes = [...slots.values()]
-    .map((t) => t.story.characterCount)
-    .filter((n) => n > 0)
-    .sort((a, b) => b - a);
-  const similar = countComparableStoryLengths(remaining, sizes);
+  const matches = planStoryMatches(manuscripts, plan, report);
+  const { conflicts, unpaired, matchScore, remainingText, remainingImages } = matches;
+  const sharedSignals = recurring.filter(([key]) => signals.has(key)).length;
+  const pageDistance = Math.abs(report.counts.pages - plan.targetPageBudget);
+  const exceedsBudget = report.counts.pages > plan.targetPageBudget;
   return {
     fileId: report.fileId,
     layoutSha256: report.sha256,
     pages: report.counts.pages,
-    exceedsBudget: report.counts.pages > plan.targetPageBudget,
-    conflicts,
-    fixed,
-    comparableStoryLengths: similar,
-    unpaired: manuscripts.length - fixed - similar,
-    sharedSignals: recurring.filter(([key]) => signals.has(key)).length,
+    exceedsBudget,
+    ...matches,
+    sharedSignals,
     imageFrames: report.imageFrames.filter((f) => f.isVisible && f.spreadType === 'document-spread').length,
-    pageDistance: Math.abs(report.counts.pages - plan.targetPageBudget),
+    pageDistance,
+    selectionExplanation: `conflicts=${conflicts}, exceedsBudget=${exceedsBudget}, unpaired=${unpaired}, remainingText=${remainingText}, remainingImages=${remainingImages}, matchScore=${matchScore}, sharedSignals=${sharedSignals}, pageDistance=${pageDistance}`,
   };
 }
 
 type RankedLayoutScore = ReturnType<typeof scoreTemplateLayout>;
 
-function compareRankedLayouts(a: RankedLayoutScore, b: RankedLayoutScore): number {
+function compareLayoutEvidence(a: RankedLayoutScore, b: RankedLayoutScore): number {
   return (
     a.conflicts - b.conflicts ||
     Number(a.exceedsBudget) - Number(b.exceedsBudget) ||
     a.unpaired - b.unpaired ||
+    a.remainingText - b.remainingText ||
+    a.unassignableImages - b.unassignableImages ||
+    b.matchScore - a.matchScore ||
+    a.remainingImages - b.remainingImages ||
     b.sharedSignals - a.sharedSignals ||
-    a.pageDistance - b.pageDistance ||
-    a.layoutSha256.localeCompare(b.layoutSha256)
+    a.pageDistance - b.pageDistance
   );
 }
 
@@ -288,10 +345,10 @@ export function rankIssueTemplates(repo: ProjectRepository, input: TemplateCompa
 
   const manuscripts: ManuscriptMetric[] = plan.articles
     .map((item) => {
-      const { file, article } = sourceForPlan(repo, projectId, item.articleId);
-      return { item, sha256: file.sha256, length: article.segments.reduce((n, s) => n + s.text.length, 0) };
+      const { article } = sourceForPlan(repo, projectId, item.articleId);
+      return { item, requirements: manuscriptRequirements(article, item.position) };
     })
-    .sort((a, b) => b.length - a.length || a.item.position - b.item.position);
+    .sort((a, b) => a.item.position - b.item.position);
 
   const layouts = references.map((ref) => loadVerifiedReferenceLayout(repo, projectId, ref));
   if (input.view === 'openings') {
@@ -301,9 +358,13 @@ export function rankIssueTemplates(repo: ProjectRepository, input: TemplateCompa
   const recurring = collectRecurringSignals(layouts);
   const ranking = layouts
     .map((layout) => scoreTemplateLayout(layout, plan, manuscripts, recurring))
-    .sort(compareRankedLayouts);
+    .sort((a, b) => compareLayoutEvidence(a, b) || a.layoutSha256.localeCompare(b.layoutSha256))
+    .map((row, index, all) => ({
+      ...row,
+      equalScore: all.some((other, i) => i !== index && compareLayoutEvidence(row, other) === 0),
+    }));
 
-  const snapshot = fingerprint([plan, manuscripts.map((a) => a.sha256), references, input.view, ranking, recurring]);
+  const snapshot = fingerprint([plan, manuscripts.map(a => a.requirements), references, input.view, ranking, recurring]);
   assertPaginationSnapshot(snapshot, input);
   const rows = input.view === 'ranking' ? ranking : recurring.map(([reference, value]) => ({ reference, ...value }));
   const end = input.offset + 10;
@@ -316,9 +377,16 @@ export function rankIssueTemplates(repo: ProjectRepository, input: TemplateCompa
     recurringSignals: recurring.length,
     articleCount: manuscripts.length,
     evidence: 'heuristic-unmeasured',
-    editorialRolesChecked: false,
-    orderChecked: false,
+    editorialRolesChecked: true,
+    orderChecked: true,
     nativeLayoutVerified: false,
     editorApprovalRequired: true,
   };
+}
+
+/** A digest orders ties for presentation only. It cannot break a selection tie. */
+export function uniqueRankedTemplate(rows: ReturnType<typeof rankIssueTemplates>['items']) {
+  const best = rows.find(row => 'layoutSha256' in row && !row.conflicts && !row.exceedsBudget &&
+    !row.unpaired && !row.remainingText && !row.unassignableImages);
+  return best && 'layoutSha256' in best && !best.equalScore ? best : null;
 }
