@@ -35,7 +35,7 @@ import {
   type ArchiveSource,
 } from './agent-proposal-actions.ts';
 import type { ProjectRepository } from './repository.ts';
-import type { WriterFencePolicy } from './writer-authority.ts';
+import { isProjectWriterAuthorityError, type WriterFencePolicy } from './writer-authority.ts';
 
 type ProposalActor = (req: Request) => string | undefined;
 type PendingEntry = Awaited<ReturnType<typeof pendingProposals>>[number];
@@ -183,7 +183,8 @@ async function handleIssueIntent(req: Request, res: Response, ctx: ProposalRoute
     });
     if (!unchanged) return res.status(409).json({ error: 'REVIEW_CHANGED' });
     return res.json({ requestId: result.requestId });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'ISSUE_REVIEW_UNAVAILABLE' });
   }
 }
@@ -235,7 +236,8 @@ async function handleDesignIntent(req: Request, res: Response, ctx: ProposalRout
     });
     if (!requestId) return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     return res.json({ requestId });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'DESIGN_INTENT_UNAVAILABLE' });
   }
 }
@@ -258,7 +260,8 @@ async function handleContinuationIntent(req: Request, res: Response, ctx: Propos
     });
     if (!requestId) return res.status(409).json({ error: 'REVIEW_NOT_PENDING' });
     return res.json({ requestId });
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: 'CONTINUATION_UNAVAILABLE' });
   }
 }
@@ -286,6 +289,7 @@ async function handleImageIntent(req: Request, res: Response, ctx: ProposalRoute
     }
     return res.json(EditorImageConfirmation.parse({ requestId: result.requestId, review, expiresAt: proposal.created + lifetime }));
   } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return res.status(409).json({ error: mapImageIntentError(error) });
   }
 }
@@ -412,7 +416,8 @@ async function buildProposalCard(ctx: ProposalRouteContext, entry: PendingEntry)
     if (await applyCardDetails(ctx, proposal, card)) {
       card.stale = false;
     }
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     card.stale = true;
   }
   return card;
@@ -440,7 +445,8 @@ async function executeAcceptedDecision(
       input.proposal,
       ctx.composition,
     );
-  } catch {
+  } catch (error) {
+    if (isProjectWriterAuthorityError(error)) throw error;
     return { requestId: input.requestId, state: 'uncertain' };
   }
 }
@@ -456,7 +462,8 @@ function registerIntentRoutes(app: Express, ctx: ProposalRouteContext): void {
     if (!auth) return res;
     try {
       return res.json(profileSummary(ctx.repo, auth.data));
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'PROFILE_UNAVAILABLE' });
     }
   });
@@ -472,7 +479,8 @@ function registerIntentRoutes(app: Express, ctx: ProposalRouteContext): void {
     if (!auth) return res;
     try {
       return res.json(ImagePickerPage.parse(imagePickerPage(ctx.repo, auth.data)));
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'FRAME_SELECTION_UNAVAILABLE' });
     }
   });
@@ -514,7 +522,8 @@ function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContex
         cards.push(await buildProposalCard(ctx, entry));
       }
       return res.json(ProposalCard.array().parse(cards));
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'PROPOSALS_UNAVAILABLE' });
     }
   });
@@ -529,7 +538,8 @@ function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContex
       const page = await localRevisionPage(ctx.repo, ctx.root, auth.data);
       if (ctx.actor(req) !== auth.actorId) return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
       return res.json(page);
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'REVISION_PAGE_UNAVAILABLE' });
     }
   });
@@ -543,7 +553,8 @@ function registerListingAndDecisionRoutes(app: Express, ctx: ProposalRouteContex
     deciding = true;
     try {
       return await processProposalDecision(ctx, req, res, { actorId, decision: parsed.data });
-    } catch {
+    } catch (error) {
+      if (isProjectWriterAuthorityError(error)) throw error;
       return res.status(409).json({ error: 'DECISION_REQUIRES_RECONCILIATION' });
     } finally {
       deciding = false;
