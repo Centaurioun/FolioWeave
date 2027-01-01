@@ -31,6 +31,7 @@ import { closeServerAndDrainWriter, ServerShutdownPhaseError } from './src/serve
 import type { NativeJobStore } from './src/server/native-job-store.ts';
 import { NativeDerivativeMaterializer } from './src/server/native-derivative-materializer.ts';
 import { NativeHostChannelService } from './src/server/native-channel-service.ts';
+import { createReadOnlyNativeDiscoverySessionStore } from './r01/read-only-store-facades.ts';
 import { NativeDiscoverySessionStore } from './src/server/native-discovery-session.ts';
 import { captureRawBodyText } from './src/server/strict-json-preflight.ts';
 import { isSafeLocalLoopbackRequest } from './src/server/request-origin.ts';
@@ -177,6 +178,7 @@ async function initializeNativeAuxiliaryServices(params: {
     path.join(dataRoot, 'native-discovery-v1', 'journal.json'),
     {
       now: options.now,
+      readOnly,
       enabled: options.nativeDiscoveryEnabled ?? process.env.FOLIOWEAVE_ENABLE_NATIVE_DISCOVERY === '1',
       fencePolicy: auxiliaryFencePolicy,
     },
@@ -185,7 +187,7 @@ async function initializeNativeAuxiliaryServices(params: {
     await nativeDiscovery.load();
     assertProjectRepositoryWritable(repository);
   }
-  return { materializer, nativeChannel, nativeDiscovery };
+  return { materializer, nativeChannel, nativeDiscovery: readOnly ? createReadOnlyNativeDiscoverySessionStore(nativeDiscovery) : nativeDiscovery };
 }
 
 async function initializeServerRuntimeState(options: AppServerOptions, repository: ProjectRepository) {
