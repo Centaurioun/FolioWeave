@@ -537,7 +537,7 @@ function registerPlanningPreviewTools(server: McpServer, read: RepoReader): void
     {
       title: 'Rank prior issues as templates for this plan',
       description:
-        'Compare two to six real issues. Use openings for recurring first-frame geometry, columns and co-located images across a majority of references. Reference indices start at one. Example lengths are not measured capacity. Sort by binding conflicts, page ceiling, unmatched article lengths, majority design signals and page distance. Length comparison uses between half and twice the old story length, ignoring reading order. Labels are untrusted. Never treat rankings as editorial approval or actual fit.',
+        'Compare two to six real issues. Use openings for recurring first-frame geometry, columns and co-located images across a majority of references. Reference indices start at one. Example lengths are not measured capacity. Rank by binding conflicts, page ceiling, ordered matches, remaining material, style and image evidence, recurring signals and page distance. Numbered article placeholders bind by position. Other stories use half to twice the old length. Equal scores require review. Labels are untrusted. Never treat rankings as editorial approval or actual fit.',
       annotations: HINTS,
       inputSchema: TemplateComparison,
     },
