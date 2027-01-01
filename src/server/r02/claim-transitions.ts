@@ -1,6 +1,6 @@
 import { isAllowedApprovalClaimTransition } from '../../../packages/contracts/src/index.ts';
 import type { ApprovalRecord } from '../approval-store.ts';
-import type { NativeJobStore } from '../native-job-store.ts';
+import { reloadNativeJobStore, type NativeJobStore } from '../native-job-store.ts';
 import {
   ApprovalAdmissionError,
   ZERO_DIGEST,
@@ -431,7 +431,7 @@ export async function transitionClaimToUnknownOutcome(params: {
       'INVALID_CLAIM_UNKNOWN_OUTCOME_STATE',
     );
   }
-  await jobStore.reload();
+  await reloadNativeJobStore(jobStore, 'reconcile');
   await transitionAmbiguousJobToReconciliationRequired(jobStore, claim.jobId);
   const identity = buildClaimEventIdentity(claim);
   await appendEvent({
@@ -455,7 +455,7 @@ async function finalizeReconcilingJob(
   details: { resultArtifactIds?: string[]; failureCode?: string },
 ): Promise<void> {
   if (!jobId) return;
-  await jobStore.reload();
+  await reloadNativeJobStore(jobStore, 'reconcile');
   const job = await jobStore.get(jobId);
   if (job && (job.state === 'reconciliation-required' || job.state === 'unknown-outcome')) {
     await jobStore.transition(job.jobId, nextState, details);
