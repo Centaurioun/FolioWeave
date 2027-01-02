@@ -12,6 +12,11 @@ import { sanitizeFilename } from '../src/server/repository.ts';
 import { registerProposalRoutes } from '../src/server/agent-proposal-routes.ts';
 import { DesignDnaActiveEraRequestSchema } from '../src/server/design-dna-routes.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
+import {
+  countRawHeaderOccurrences,
+  isValidLocalApiToken,
+  LOCAL_API_TOKEN_HEADER_LOWER,
+} from '../src/server/local-api-token.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
 import {
   acceptsGzip,
@@ -97,6 +102,26 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     const approvalKeyConfigured = Boolean(ctx.approvalHmacKey);
     const sessionAuthenticated = Boolean(localPairing.authenticate(getCookie(req, 'folio_local_session')));
     const probeRequested = req.query.probeNative === '1';
+    if (probeRequested) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (ctx.readOnly || restoreQuarantine) {
+        return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
+      }
+      const localApiToken = typeof app.locals.localApiToken === 'string' ? app.locals.localApiToken : undefined;
+      if (
+        !localApiToken ||
+        countRawHeaderOccurrences(req.rawHeaders, LOCAL_API_TOKEN_HEADER_LOWER) !== 1 ||
+        !isValidLocalApiToken(req.headers[LOCAL_API_TOKEN_HEADER_LOWER], localApiToken)
+      ) {
+        return res.status(401).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+      }
+      if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
+        return res.status(403).json({ error: 'LOCAL_NATIVE_BRIDGE_ORIGIN_REQUIRED' });
+      }
+      if (!automaticLocal && !sessionAuthenticated) {
+        return res.status(401).json({ error: 'LOCAL_PAIRING_REQUIRED' });
+      }
+    }
     const liveBridge = await evaluateLiveNativeBridgeStatus(
       app,
       {

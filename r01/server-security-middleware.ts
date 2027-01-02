@@ -114,10 +114,28 @@ function isBearerNativeCallbackRoute(req: express.Request): boolean {
   );
 }
 
+function isHealthEndpointPath(reqPath: string): boolean {
+  const normalized = reqPath.toLowerCase();
+  return normalized === '/api/health' || normalized === '/api/health/';
+}
+
+export function hasHealthProbeQueryParam(req: express.Request): boolean {
+  const query = req.query as Record<string, unknown> | undefined;
+  if (query && query.probeNative !== undefined) return true;
+  const rawUrl = req.originalUrl || req.url || '';
+  const queryIndex = rawUrl.indexOf('?');
+  if (queryIndex === -1) return false;
+  return new URLSearchParams(rawUrl.slice(queryIndex + 1)).has('probeNative');
+}
+
+function isHealthNativeProbeRequest(req: express.Request): boolean {
+  return req.method === 'GET' && isHealthEndpointPath(req.path) && hasHealthProbeQueryParam(req);
+}
+
 function isHealthCheckReadRoute(req: express.Request): boolean {
   if (req.method !== 'GET') return false;
-  const normalized = req.path.toLowerCase();
-  return normalized === '/api/health' || normalized === '/api/health/';
+  if (!isHealthEndpointPath(req.path)) return false;
+  return !hasHealthProbeQueryParam(req);
 }
 
 function isBrowserNavigableDownloadRoute(req: express.Request): boolean {
@@ -186,7 +204,8 @@ function authorizeApiTokenOrHealth(
   }
   const { authorized, validHeaderToken } = hasAuthorizedCapability(req, deps.localApiToken);
   if (!authorized) {
-    res.status(403).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
+    const statusCode = isHealthNativeProbeRequest(req) ? 401 : 403;
+    res.status(statusCode).json({ error: 'LOCAL_API_TOKEN_REQUIRED' });
     return false;
   }
   if (validHeaderToken && !attachAutoPairedSession(req, res, deps.bootSecret, deps.localPairing)) {
@@ -286,7 +305,10 @@ export function installWriterRouteWrapper(
 export function createReadOnlyApiGate(): express.RequestHandler {
   return (req, res, next) => {
     if (!isApiRequestPath(req)) return next();
-    if (READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path))) {
+    if (
+      READ_ONLY_API_ROUTES.some(([method, route]) => req.method === method && route.test(req.path)) &&
+      !(isHealthEndpointPath(req.path) && hasHealthProbeQueryParam(req))
+    ) {
       return next();
     }
     return res.status(403).json({ error: 'READ_ONLY_SERVER_ROUTE_NOT_SUPPORTED' });
