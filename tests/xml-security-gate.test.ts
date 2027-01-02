@@ -653,3 +653,133 @@ test('analyzeStoryXml still throws GUVENLIK_IHLALI_XXE and GUVENLIK_IHLALI_XML_D
   assert.equal(analyzed.storyId, 'u42');
   assert.equal(analyzed.fullText, 'İstanbul & İzmir');
 });
+
+test('Streaming XML tokenizer fails closed on every malformed syntax evasion vector with deterministic offsets', () => {
+  const syntaxErrorCases: Array<[string, string, number]> = [
+    [
+      'unterminated double quote hiding DOCTYPE',
+      '<root a="unterminated><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x/>',
+      22,
+    ],
+    [
+      'unterminated single quote hiding deep nesting',
+      `<root a='unterminated>${buildDeepXml(DEFAULT_MAX_XML_DEPTH + 10)}`,
+      22,
+    ],
+    ['unterminated double quote at EOF', '<root a="unterminated>', 8],
+    ['unterminated single quote at EOF', "<root a='unterminated>", 8],
+    ['unclosed opening tag with attr', '<root attr="1"', 0],
+    ['unclosed opening tag name', '<root', 0],
+    ['malformed self-closing tag with space', '<root / >', 6],
+    ['malformed self-closing tag with char', '<root /a>', 6],
+    ['unquoted attribute value', '<root a=1/>', 8],
+    ['valueless attribute', '<root a/>', 7],
+    ['missing whitespace between attributes', '<root a="1"b="2"/>', 11],
+    ['raw < inside double-quoted attribute', '<root a="x<y"/>', 10],
+    ['raw < inside single-quoted attribute', "<root a='x<y'/>", 10],
+    ['stray ]]> in text', '<root>hello]]>world</root>', 11],
+    ['duplicate ]]> after CDATA', '<root><![CDATA[ok]]>]]></root>', 20],
+    ['unclosed processing instruction', '<?xml version="1.0"', 0],
+    ['malformed processing instruction target', '<? ?>', 0],
+    ['unclosed comment', '<root><!-- open', 6],
+    ['unclosed CDATA', '<root><![CDATA[open', 6],
+    ['bare < in text', '<root>1 < 2</root>', 8],
+    ['trailing < at EOF', '<root/><', 7],
+    ['unclosed closing tag', '<root></root', 6],
+    ['malformed closing tag with attr', '<root></root a="1">', 13],
+    ['empty closing tag', '</>', 0],
+    ['unmatched closing tag at root', '</root>', 0],
+    ['unmatched trailing closing tag', '<root/></extra>', 7],
+    ['mismatched closing tag', '<a><b></a></b>', 6],
+    ['unclosed root element', '<root><child/>', 14],
+  ];
+
+  for (const [label, payload, expectedOffset] of syntaxErrorCases) {
+    assert.throws(
+      () => validateXmlSecurity(payload, `${label}.xml`),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /GUVENLIK_IHLALI_XML_SYNTAX/);
+        assert.match(err.message, new RegExp(`offset ${expectedOffset}\\b`), `${label}: ${err.message}`);
+        return true;
+      },
+      `validateXmlSecurity must reject ${label}`,
+    );
+  }
+
+  // DOCX safe-xml-parser delegates directly to validateXmlSecurity and fails closed on evasion payloads
+  assert.throws(
+    () => parseSafeDocxXml('<w:document a="unterminated><!DOCTYPE x><w:body/>', 'word/document.xml'),
+    /GUVENLIK_IHLALI_XML_SYNTAX.*offset 28\b/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml('<w:document a="unterminated>', 'word/document.xml'),
+    /GUVENLIK_IHLALI_XML_SYNTAX.*offset 14\b/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml('<w:document><w:body></w:document>', 'word/document.xml'),
+    /GUVENLIK_IHLALI_XML_SYNTAX.*offset 20\b/,
+  );
+});
+
+test('Streaming XML tokenizer BANG_DECL rejects DTD keywords with XXE and unknown <! declarations with XML_SYNTAX', () => {
+  const xxeCases: Array<[string, string]> = [
+    ['DOCTYPE', '<!DOCTYPE x><root/>'],
+    ['lowercase doctype', '<!doctype x><root/>'],
+    ['whitespace before DOCTYPE', '<!   DOCTYPE x><root/>'],
+    ['ENTITY', '<!ENTITY x "y"><root/>'],
+    ['ELEMENT', '<!ELEMENT x ANY><root/>'],
+    ['ATTLIST', '<!ATTLIST x a CDATA #IMPLIED><root/>'],
+  ];
+
+  for (const [label, payload] of xxeCases) {
+    assert.throws(
+      () => validateXmlSecurity(payload, `${label}.xml`),
+      /GUVENLIK_IHLALI_XXE.*offset 0\b/,
+      `BANG_DECL must reject ${label} with GUVENLIK_IHLALI_XXE`,
+    );
+  }
+
+  const forbiddenBangDeclCases: Array<[string, string, number]> = [
+    ['NOTATION declaration', '<!NOTATION gif SYSTEM "image/gif"><root/>', 0],
+    ['unknown declaration hiding nested DOCTYPE', '<!UNKNOWN <!DOCTYPE x>><root/>', 0],
+    ['bare <! at EOF', '<root/><!', 7],
+    ['whitespace before comment marker', '<! -- not a comment --><root/>', 0],
+  ];
+
+  for (const [label, payload, expectedOffset] of forbiddenBangDeclCases) {
+    assert.throws(
+      () => validateXmlSecurity(payload, `${label}.xml`),
+      new RegExp(`GUVENLIK_IHLALI_XML_SYNTAX.*offset ${expectedOffset}\\b`),
+      `BANG_DECL must reject ${label} with GUVENLIK_IHLALI_XML_SYNTAX`,
+    );
+  }
+});
+
+test('Streaming XML tokenizer enforces depth with interleaved closing tags and preserves Turkish/Unicode XML 1.0 constructs', () => {
+  // Interleaved valid closing tags cannot bypass depth ceiling on a deeper sibling branch
+  const interleavedXml = '<a><b><c/></b><b><c><d><e/></d></c></b></a>';
+  assert.throws(
+    () => validateXmlSecurity(interleavedXml, 'interleaved-over.xml', { maxDepth: 4 }),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+  assert.doesNotThrow(() => validateXmlSecurity(interleavedXml, 'interleaved-ok.xml', { maxDepth: 5 }));
+
+  // Unmatched closing tags before deep nesting fail closed immediately instead of resetting depth
+  const fakeClosePrefix = '</a>'.repeat(20) + buildDeepXml(5);
+  assert.throws(
+    () => validateXmlSecurity(fakeClosePrefix, 'fake-close-prefix.xml', { maxDepth: 4 }),
+    /GUVENLIK_IHLALI_XML_SYNTAX.*offset 0\b/,
+  );
+
+  // Valid UTF-8 Turkish/Unicode element & attribute names, PIs, comments, CDATA, and quoted '>' / '/>'
+  const turkishXml =
+    '<?xml version="1.0" encoding="UTF-8"?>' +
+    '<?aid style="50" type="document" ?>' +
+    '<!-- Türkçe yorum: ŞĞÜÖÇİ -->' +
+    '<Başlık_Ana nitelik_şğü="değer > 1 /> \'tek\'" diğer=\'çift "tırnak" > 0\'>' +
+    '<İçerik xml:space="preserve"><![CDATA[a < b && c > d]]>İstanbul ŞĞÜÖÇİ</İçerik>' +
+    '</Başlık_Ana>';
+  assert.doesNotThrow(() => validateXmlSecurity(turkishXml, 'turkish-valid.xml', { maxDepth: 2 }));
+  assert.throws(() => validateXmlSecurity(turkishXml, 'turkish-shallow.xml', { maxDepth: 1 }), /GUVENLIK_IHLALI_XML_DEPTH/);
+});
