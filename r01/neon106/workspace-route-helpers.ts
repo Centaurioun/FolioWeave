@@ -9,6 +9,7 @@ import {
 import { StoryFlowServiceError } from '../../src/server/story-flow-service.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
 import { expectedSourceMimeType, type ServerRouteContext } from '../server-context.ts';
+import { sanitizeApiErrorMessage } from '../server-security-middleware.ts';
 
 const PDF_SIGNATURE = Buffer.from('%PDF-', 'ascii');
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -93,15 +94,15 @@ export function handleDesignDnaMutation<TSchema extends z.ZodTypeAny>(ctx: {
     return res.status(successStatus).json(result);
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
-    const message = (err as Error).message;
-    if (message.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
+    const safeError = sanitizeApiErrorMessage(err, 'DESIGN_DNA_MUTATION_FAILED');
+    if (safeError.startsWith('DESIGN_DNA_VERSION_CONFLICT')) {
       return res.status(409).json({
-        error: message,
+        error: safeError,
         currentStateVersion: server.repository.getDesignDnaSummary(req.params.projectId)?.stateVersion ?? null,
       });
     }
-    const status = resolveDesignDnaMutationErrorStatus(message, notFoundPrefixes);
-    return res.status(status).json({ error: message });
+    const status = resolveDesignDnaMutationErrorStatus(safeError, notFoundPrefixes);
+    return res.status(status).json({ error: safeError });
   }
 }
 

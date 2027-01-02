@@ -33,6 +33,7 @@ import {
   isMutatingOperation,
   type ServerRouteContext,
 } from './server-context.ts';
+import { sanitizeApiErrorMessage } from './server-security-middleware.ts';
 import {
   ALLOWED_ADMISSION_BODY_KEYS,
   buildConsumedNativePublishPayload,
@@ -325,7 +326,10 @@ function sendApprovalCreationError(res: express.Response, error: unknown, native
   if (error instanceof CanonicalizationError) {
     return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled });
   }
-  return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled });
+  return res.status(422).json({
+    error: sanitizeApiErrorMessage(error, 'APPROVAL_CREATION_FAILED'),
+    nativeMutationEnabled,
+  });
 }
 
 async function handleCreateApprovalRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
@@ -397,7 +401,10 @@ async function handleRevokeApprovalRequest(ctx: ServerRouteContext, req: express
     return res.json({ approval: revoked, nativeMutationEnabled });
   } catch (error) {
     if (isProjectWriterAuthorityError(error)) throw error;
-    return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled });
+    return res.status(422).json({
+      error: sanitizeApiErrorMessage(error, 'APPROVAL_REVOCATION_FAILED'),
+      nativeMutationEnabled,
+    });
   }
 }
 
@@ -458,7 +465,7 @@ async function handleValidateOperationRequest(ctx: ServerRouteContext, req: expr
       valid: false,
       authorizationStatus: 'denied',
       nativeMutationEnabled,
-      error: (err as Error).message,
+      error: sanitizeApiErrorMessage(err, 'OPERATION_VALIDATION_FAILED'),
     });
   }
 }

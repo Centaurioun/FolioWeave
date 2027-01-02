@@ -10,6 +10,7 @@ import { registerAiRoutes } from '../src/server/ai-routes.ts';
 import { IdempotencyConflictError } from '../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
 import { canonicalJson, getCookie, type ServerRouteContext } from './server-context.ts';
+import { sanitizeApiErrorMessage } from './server-security-middleware.ts';
 
 export function registerAiDisclosureRoute(ctx: ServerRouteContext): void {
   ctx.app.get('/api/ai/disclosure', (_req, res) =>
@@ -221,7 +222,10 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
       if (err instanceof IdempotencyConflictError) {
         return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT', nativeMutationEnabled: false });
       }
-      return res.status(400).json({ error: (err as Error).message, nativeMutationEnabled: false });
+      return res.status(400).json({
+        error: sanitizeApiErrorMessage(err, 'RENDER_JOB_FAILED'),
+        nativeMutationEnabled: false,
+      });
     }
   }));
 

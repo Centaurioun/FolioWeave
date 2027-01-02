@@ -39,6 +39,7 @@ import { validateIssueCompositionOutput } from '../src/server/issue-composition-
 import { reconcileEditorialContent } from '../src/server/editorial-reconciliation.ts';
 import { requireCurrentProfile } from '../src/server/production/profile-identity.ts';
 import type { EnsureSourceArtifactForFileFn, PersistCommittedSourceArtifactFn } from './server-context.ts';
+import { sanitizeApiErrorMessage } from './server-security-middleware.ts';
 import {
   createReadOnlyApprovalClaimJournal,
   createReadOnlyLocalApprovalStore,
@@ -539,10 +540,14 @@ export function createArtifactPersistenceHelpers(params: {
       };
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      const message = (err as Error).message;
+      const rawMessage = err instanceof Error ? err.message : '';
       return {
         artifact: null,
-        artifactStorage: { status: 'failed', retryable: !/poisoned/i.test(message), error: message },
+        artifactStorage: {
+          status: 'failed',
+          retryable: !/poisoned/i.test(rawMessage),
+          error: sanitizeApiErrorMessage(err, 'ARTIFACT_STORAGE_FAILED'),
+        },
       };
     }
   };

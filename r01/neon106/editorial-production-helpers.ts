@@ -9,6 +9,7 @@ import { buildIssueProductionOutput } from '../../src/server/production-output.t
 import { IdempotencyConflictError } from '../../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
 import { canonicalJson, type ServerRouteContext } from '../server-context.ts';
+import { sanitizeApiErrorMessage } from '../server-security-middleware.ts';
 
 function isManuscriptDigest(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -260,6 +261,9 @@ export async function handleProductionOutputRequest(
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
     if (err instanceof IdempotencyConflictError) return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT' });
-    return res.status(422).json({ error: (err as Error).message, nativeMutationEnabled: false });
+    return res.status(422).json({
+      error: sanitizeApiErrorMessage(err, 'PRODUCTION_OUTPUT_FAILED'),
+      nativeMutationEnabled: false,
+    });
   }
 }

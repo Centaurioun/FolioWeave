@@ -14,6 +14,7 @@ import {
   type ZipSecurityLimits,
 } from '../packages/idml-core/src/index.ts';
 import { createAppServer } from '../server.ts';
+import { sanitizeApiErrorMessage } from '../r01/server-security-middleware.ts';
 import { LOCAL_API_TOKEN_HEADER } from '../src/server/local-api-token.ts';
 import { LocalPairing } from '../src/server/local-pairing.ts';
 import {
@@ -1162,4 +1163,199 @@ test('createBoundedXmlEntityDecoder supports leading zeroes, enforces limits, pr
     () => lengthBounded.decode('&#x0000001F4D6;'), // cumulative length 4 > 3
     /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 6. API Error Sanitizer & Route Catch-Block Leakage Prevention
+// ---------------------------------------------------------------------------
+
+function makeSimulatedErrnoError(code: 'EACCES' | 'ENOENT' | 'ENOSPC' | 'EPERM', targetPath: string): NodeJS.ErrnoException {
+  const err = new Error(`${code}: filesystem operation failed, open '${targetPath}'`) as NodeJS.ErrnoException;
+  err.code = code;
+  err.syscall = 'open';
+  err.path = targetPath;
+  return err;
+}
+
+function assertSanitizedErrorPayload(rawBody: string, expectedCode: string): void {
+  const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+  assert.equal(parsed.error, expectedCode);
+  for (const forbidden of ['/Users/', 'alice', 'private', 'file.docx', 'EACCES', 'ENOENT']) {
+    assert.equal(rawBody.includes(forbidden), false, `response must not leak "${forbidden}": ${rawBody}`);
+  }
+}
+
+async function startSanitizerTestServer(
+  t: test.TestContext,
+  options: { artifactStore?: LocalArtifactStore; jobStore?: NativeJobStore } = {},
+) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-api-error-sanitize-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const repository = await createLeasedTestProjectRepository(root);
+  await repository.ensureInitialized();
+  const project = repository.createProject({ name: 'Error Sanitizer', publicationTitle: 'Journal' });
+  const app = await createAppServer({ projectRepository: repository, dataRoot: root, ...options });
+  const server: Server = createServer(app as unknown as import('node:http').RequestListener);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const headers = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    [LOCAL_API_TOKEN_HEADER]: String(app.locals.localApiToken),
+  };
+  return { root, repository, project, baseUrl, headers };
+}
+
+test('sanitizeApiErrorMessage rejects ErrnoException and filesystem paths while allowing explicit domain codes', () => {
+  const logged: unknown[][] = [];
+  const origError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args); };
+  try {
+    const secretPath = '/Users/alice/private/file.docx';
+    assert.equal(sanitizeApiErrorMessage(makeSimulatedErrnoError('EACCES', secretPath), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(makeSimulatedErrnoError('ENOENT', secretPath), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(makeSimulatedErrnoError('ENOSPC', secretPath), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(makeSimulatedErrnoError('EPERM', secretPath), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(new Error('failed reading /home/bob/secret.idml'), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(new Error('write error in /var/folders/tmp.docx'), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(new Error('locked /tmp/work/file.docx'), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(new Error('cannot open C:\\Users\\alice\\file.docx'), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(sanitizeApiErrorMessage(new Error(`DOSYA_HATASI: ${secretPath}`), 'FALLBACK_ERR'), 'FALLBACK_ERR');
+    assert.equal(logged.length, 9, 'unexpected internal errors must be logged server-side');
+
+    assert.equal(sanitizeApiErrorMessage(new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH'), 'FALLBACK_ERR'), 'PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+    assert.equal(
+      sanitizeApiErrorMessage(new Error('SURUM_CAKISMASI (VERSION_CONFLICT): Plan değişti'), 'FALLBACK_ERR'),
+      'SURUM_CAKISMASI (VERSION_CONFLICT): Plan değişti',
+    );
+    assert.equal(
+      sanitizeApiErrorMessage(new Error('AKTIF_OLMAYAN_OYKU: Öykü aktif değil'), 'FALLBACK_ERR'),
+      'AKTIF_OLMAYAN_OYKU: Öykü aktif değil',
+    );
+    assert.equal(logged.length, 9, 'explicit domain error codes should not spam internal error logs');
+  } finally {
+    console.error = origError;
+  }
+});
+
+test('workspace and artifact routes sanitize EACCES and ENOENT errors without leaking filesystem paths', async (t) => {
+  const secretPath = '/Users/alice/private/file.docx';
+  let faultMode: 'none' | 'eacces' | 'poisoned' = 'eacces';
+  const rootForStore = await mkdtemp(path.join(os.tmpdir(), 'fw-store-sanitize-'));
+  t.after(() => rm(rootForStore, { recursive: true, force: true }));
+  const artifactStore = new LocalArtifactStore(path.join(rootForStore, 'artifacts-v1'), {
+    fault: (point) => {
+      if (point !== 'artifact-write') return;
+      if (faultMode === 'eacces') throw makeSimulatedErrnoError('EACCES', secretPath);
+      if (faultMode === 'poisoned') throw new Error(`store poisoned at ${secretPath}`);
+    },
+  });
+  const { repository, project, baseUrl, headers } = await startSanitizerTestServer(t, { artifactStore });
+
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(await buildSyntheticDocxBuffer('simple-article'))]), 'article.docx');
+  const uploadRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, { method: 'POST', headers, body: form });
+  assert.equal(uploadRes.status, 201);
+  const uploadRaw = await uploadRes.text();
+  const uploadJson = JSON.parse(uploadRaw) as { file: { fileId: string }; artifactStorage: { retryable: boolean; error: string } };
+  assert.equal(uploadJson.artifactStorage.retryable, true);
+  assert.equal(uploadJson.artifactStorage.error, 'ARTIFACT_STORAGE_FAILED');
+  assert.equal(uploadRaw.includes('alice'), false);
+
+  faultMode = 'poisoned';
+  const syncRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files/${uploadJson.file.fileId}/artifact-sync`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(syncRes.status, 503);
+  const syncRaw = await syncRes.text();
+  assertSanitizedErrorPayload(syncRaw, 'ARTIFACT_STORAGE_FAILED');
+  assert.equal((JSON.parse(syncRaw) as { artifactStorage: { retryable: boolean } }).artifactStorage.retryable, false);
+
+  repository.createProject = () => { throw makeSimulatedErrnoError('EACCES', secretPath); };
+  const createRes = await fetch(`${baseUrl}/api/projects`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Test', publicationTitle: 'Pub' }),
+  });
+  assert.equal(createRes.status, 400);
+  assertSanitizedErrorPayload(await createRes.text(), 'PROJECT_CREATION_FAILED');
+
+  repository.buildProjectDesignDnaBundle = () => { throw makeSimulatedErrnoError('ENOENT', secretPath); };
+  const bundleRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, { headers });
+  assert.equal(bundleRes.status, 422);
+  assertSanitizedErrorPayload(await bundleRes.text(), 'DESIGN_DNA_BUNDLE_FAILED');
+});
+
+test('editorial, operations, and render routes sanitize EACCES and ENOENT errors without leaking filesystem paths', async (t) => {
+  const secretPath = '/Users/alice/private/file.docx';
+  const jobStoreDir = await mkdtemp(path.join(os.tmpdir(), 'fw-jobs-sanitize-'));
+  t.after(() => rm(jobStoreDir, { recursive: true, force: true }));
+  const jobStore = new NativeJobStore(path.join(jobStoreDir, 'native-jobs-v1'));
+  await jobStore.load();
+  const { repository, project, baseUrl, headers } = await startSanitizerTestServer(t, { jobStore });
+  const idml = await repository.ingestBuffer(project.projectId, 'layout.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
+  const plan = repository.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const jsonHeaders = { ...headers, 'Content-Type': 'application/json' };
+
+  const origSavePlan = repository.saveIssuePlan.bind(repository);
+  repository.saveIssuePlan = () => { throw makeSimulatedErrnoError('EACCES', secretPath); };
+  const planRes = await fetch(`${baseUrl}/api/issue-plans`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ projectId: project.projectId, planId: 'SanitizedPlan1' }),
+  });
+  repository.saveIssuePlan = origSavePlan;
+  assert.equal(planRes.status, 422);
+  assertSanitizedErrorPayload(await planRes.text(), 'ISSUE_PLAN_CREATE_FAILED');
+
+  let opStubCalled = false;
+  repository.getProjectArchetypes = () => {
+    opStubCalled = true;
+    throw makeSimulatedErrnoError('ENOENT', secretPath);
+  };
+  const opRes = await fetch(`${baseUrl}/api/operations/validate`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({
+      fileId: idml.file.fileId,
+      operation: {
+        schemaVersion: '1.0.0',
+        operationId: 'op-1',
+        documentFingerprint: idml.file.sha256,
+        operation: 'inspect_story_frames',
+        target: { storyId: 'u1' },
+        preconditions: [],
+        preserve: [],
+        requiresApproval: false,
+      },
+    }),
+  });
+  assert.equal(opStubCalled, true);
+  assert.equal(opRes.status, 422);
+  assertSanitizedErrorPayload(await opRes.text(), 'OPERATION_VALIDATION_FAILED');
+
+  let renderStubCalled = false;
+  jobStore.findIdempotent = async () => {
+    renderStubCalled = true;
+    throw makeSimulatedErrnoError('EACCES', secretPath);
+  };
+  const renderRes = await fetch(`${baseUrl}/api/render-jobs`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({
+      projectId: project.projectId,
+      issuePlanId: plan.planId,
+      adapterId: 'dry-run-structural-renderer',
+      sourceFileId: idml.file.fileId,
+      idempotencyKey: 'idem-sanitize-1',
+    }),
+  });
+  assert.equal(renderStubCalled, true);
+  assert.equal(renderRes.status, 400);
+  assertSanitizedErrorPayload(await renderRes.text(), 'RENDER_JOB_FAILED');
 });
