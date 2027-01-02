@@ -115,6 +115,29 @@ export class LocalArtifactStore {
     this.loaded = true;
   }
 
+  async loadReadOnly(): Promise<void> {
+    if (this.loaded) return;
+    const rootExists = await this.verifyExistingSafeDirectory(this.root);
+    if (!rootExists) {
+      this.artifacts = new Map();
+      this.loaded = true;
+      return;
+    }
+    this.root = await realpath(this.root);
+    await this.verifyExistingSafeDirectory(join(this.root, 'objects'));
+    await this.verifyExistingSafeDirectory(join(this.root, 'objects', 'source'));
+    await this.verifyExistingSafeDirectory(join(this.root, 'objects', 'derivative'));
+    await this.verifyExistingSafeDirectory(join(this.root, 'objects', 'report'));
+    const manifestPath = join(this.root, MANIFEST);
+    try {
+      this.artifacts = await this.readManifest(manifestPath, { requirePrivateMode: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      this.artifacts = new Map();
+    }
+    this.loaded = true;
+  }
+
   async putSource(input: { projectId: string; bytes: Buffer; validationStatus?: ValidationStatus }): Promise<NativeArtifactMetadata> {
     return this.serialize(async () => this.put(input, 'source'));
   }
@@ -195,7 +218,13 @@ export class LocalArtifactStore {
     const known = new Set(this.artifacts.keys());
     const orphanFileIds: string[] = [];
     for (const kind of ['source', 'derivative', 'report'] as const) {
-      const entries = await readdir(join(this.root, 'objects', kind), { withFileTypes: true });
+      let entries;
+      try {
+        entries = await readdir(join(this.root, 'objects', kind), { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
       for (const entry of entries) {
         const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(entry.name);
         if (match && !known.has(match[1])) orphanFileIds.push(match[1]);
@@ -361,13 +390,18 @@ export class LocalArtifactStore {
     });
   }
 
-  private async readManifest(manifestPath: string): Promise<Map<string, NativeArtifactMetadata>> {
+  private async readManifest(
+    manifestPath: string,
+    options: { requirePrivateMode?: boolean } = {},
+  ): Promise<Map<string, NativeArtifactMetadata>> {
     const stat = await lstat(manifestPath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe artifact manifest');
+    if (options.requirePrivateMode && (stat.mode & 0o077) !== 0) throw new Error('Unsafe artifact manifest');
     const file = await open(manifestPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
       const opened = await file.stat();
       if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error('Artifact manifest changed during open');
+      if (options.requirePrivateMode && (opened.mode & 0o077) !== 0) throw new Error('Unsafe artifact manifest');
       const value = LocalArtifactManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
       const map = new Map<string, NativeArtifactMetadata>();
       for (const raw of value.artifacts) {
@@ -382,6 +416,21 @@ export class LocalArtifactStore {
   private async ensureSafeDirectory(path: string): Promise<void> {
     const absolute = resolve(path);
     await mkdir(absolute, { recursive: true, mode: 0o700 });
+    await this.assertExistingSafeDirectory(absolute);
+  }
+
+  private async verifyExistingSafeDirectory(path: string): Promise<boolean> {
+    const absolute = resolve(path);
+    try {
+      await this.assertExistingSafeDirectory(absolute);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
+  private async assertExistingSafeDirectory(absolute: string): Promise<void> {
     const stat = await lstat(absolute);
     if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
       throw new Error(`Unsafe or non-private artifact directory: ${absolute}`);

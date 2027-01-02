@@ -128,7 +128,7 @@ export class NativeJobStore {
         assertWriterFenceToken(this.options.fenceToken);
         const staging = new NativeJobStore(this.root, this.options);
         try {
-          await staging.loadUnlocked();
+          await staging.loadUnlocked(false);
           await staging.syncReplayedJournal();
           this.replaceProjection(staging);
         } catch (error) {
@@ -139,9 +139,35 @@ export class NativeJobStore {
     });
   }
 
-  private async loadUnlocked(): Promise<void> {
+  async loadReadOnly(): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.loaded) return;
+      const staging = new NativeJobStore(this.root, this.options);
+      try {
+        await staging.loadUnlocked(true);
+        this.replaceProjection(staging);
+      } catch (error) {
+        this.diagnostics = [...staging.diagnostics];
+        throw error;
+      }
+    });
+  }
+
+  private async loadUnlocked(readOnly = false): Promise<void> {
     if (this.loaded) return;
-    await this.ensurePrivateRoot();
+    if (readOnly) {
+      const rootStat = await lstatOptional(this.root);
+      if (!rootStat) {
+        this.replayedJournal = null;
+        this.loaded = true;
+        return;
+      }
+      if (!isPrivateDirectoryStat(rootStat)) {
+        throw new Error('Native job store root must be a private, non-symlink directory');
+      }
+    } else {
+      await this.ensurePrivateRoot();
+    }
     const checkpoint = await this.readSnapshotCheckpoint();
     const journalPath = path.join(this.root, 'jobs.journal');
     const journal = await this.readJournalOrEmptyCheckpoint(journalPath, checkpoint);
@@ -154,7 +180,11 @@ export class NativeJobStore {
     const completeBytes = journal.bytes.subarray(0, completeLength);
     const tailBytes = journal.bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
-      await this.recoverTornJournalTail(journalPath, completeLength, tailBytes);
+      if (readOnly) {
+        this.diagnostics.push('Final unterminated journal bytes were ignored in read-only mode; the active journal was left unmodified.');
+      } else {
+        await this.recoverTornJournalTail(journalPath, completeLength, tailBytes);
+      }
     }
     this.replayJournalLines(completeBytes, checkpoint);
     this.replayedJournal = {

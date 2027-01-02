@@ -374,6 +374,12 @@ export async function initializeBoundServerStores(inputs: BoundStoreInputs) {
   });
 
   if (readOnly) {
+    await Promise.all([
+      jobStore.loadReadOnly(),
+      artifactStore.loadReadOnly(),
+      approvalStore.loadReadOnly(),
+      claimJournal.loadReadOnly(),
+    ]);
     return {
       jobStore: createReadOnlyNativeJobStore(jobStore),
       artifactStore: createReadOnlyLocalArtifactStore(artifactStore),

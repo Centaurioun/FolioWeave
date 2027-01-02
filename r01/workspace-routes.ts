@@ -424,6 +424,18 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
     return res.send(buf);
   });
 
+  const artifactIntegrityErrors = new Set([
+    'Artifact integrity check failed',
+    'Unsafe artifact object',
+    'Artifact object changed during read',
+    'Invalid artifact reference',
+  ]);
+  const isArtifactIntegrityError = (error: unknown): boolean => {
+    if (error instanceof Error && artifactIntegrityErrors.has(error.message)) return true;
+    const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : '';
+    return code === 'ENOENT' || code === 'ELOOP';
+  };
+
   app.get('/api/artifacts/:artifactId/download', async (req, res) => {
     if (!isSupportedDownloadRequest(req)) {
       return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
@@ -444,8 +456,14 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
           : `folio-${metadata.artifactId}.${extension}`;
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       return res.send(bytes);
-    } catch {
-      return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+    } catch (error) {
+      if (isArtifactIntegrityError(error)) {
+        return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+      }
+      if (error instanceof Error && error.message === 'Artifact store is not loaded') {
+        return res.status(503).json({ error: 'Üretim çıktısı deposu şu anda kullanılamıyor.' });
+      }
+      return res.status(500).json({ error: 'Üretim çıktısı okunamadı.' });
     }
   });
 }
