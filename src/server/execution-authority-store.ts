@@ -1,8 +1,9 @@
 import { privateDirectory, privateDatabase } from './execution-authority-files.js';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { types as nodeTypes } from 'node:util';
 import { CanonicalizationError, canonicalizeUtf8NfcJson } from '../../packages/contracts/src/index.js';
 import { COORDINATED_HOST_LOCK_PATH, validateDispatchHostBinding, validateRecoveryProof, validateLockRelease,
@@ -111,19 +112,33 @@ CREATE TRIGGER immutable_retirement_update BEFORE UPDATE ON retirements BEGIN SE
 CREATE TRIGGER immutable_retirement_delete BEFORE DELETE ON retirements BEGIN SELECT RAISE(ABORT,'IMMUTABLE_RETIREMENT'); END;
 `;
 
+function isWalJournalHeader(filePath: string): boolean {
+  const fd = openSync(filePath, 'r');
+  try {
+    const header = Buffer.alloc(20);
+    const bytesRead = readSync(fd, header, 0, 20, 0);
+    return bytesRead === 20 && header[18] === 2 && header[19] === 2;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function validateOpenOptions(options: {
   dataRoot: string;
   initialize?: boolean;
+  readOnly?: boolean;
   now?: () => number;
   recoveryVerifier?: TrustedRecoveryVerifier;
   preIntentVerifier?: TrustedPreIntentVerifier;
   fenceToken?: WriterFenceToken;
   beforeCommitHook?: () => void;
 }): void {
-  keys(options, ['dataRoot'], ['initialize', 'now', 'recoveryVerifier', 'preIntentVerifier', 'fenceToken', 'beforeCommitHook']);
+  keys(options, ['dataRoot'], ['initialize', 'readOnly', 'now', 'recoveryVerifier', 'preIntentVerifier', 'fenceToken', 'beforeCommitHook']);
   if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
       resolve(options.dataRoot) !== options.dataRoot ||
       (options.initialize !== undefined && typeof options.initialize !== 'boolean') ||
+      (options.readOnly !== undefined && typeof options.readOnly !== 'boolean') ||
+      (options.readOnly === true && options.initialize === true) ||
       (options.now !== undefined && typeof options.now !== 'function') ||
       (options.beforeCommitHook !== undefined && typeof options.beforeCommitHook !== 'function')) {
     fail('INVALID_OPTIONS');
@@ -133,6 +148,7 @@ function validateOpenOptions(options: {
 export function openExecutionAuthority(options: {
   dataRoot: string;
   initialize?: boolean;
+  readOnly?: boolean;
   now?: () => number;
   recoveryVerifier?: TrustedRecoveryVerifier;
   preIntentVerifier?: TrustedPreIntentVerifier;
@@ -140,6 +156,7 @@ export function openExecutionAuthority(options: {
   beforeCommitHook?: () => void;
 }) {
   validateOpenOptions(options);
+  const readOnly = options.readOnly === true;
   const root = options.dataRoot;
   if (!existsSync(root)) {
     if (!options.initialize) fail('NOT_INITIALIZED');
@@ -158,7 +175,12 @@ export function openExecutionAuthority(options: {
     created = true;
   }
   const dbStat = privateDatabase(path);
-  const db = new DatabaseSync(path);
+  const useImmutable = readOnly && !existsSync(`${path}-wal`) && !existsSync(`${path}-shm`);
+  const db = useImmutable
+    ? new DatabaseSync(`${pathToFileURL(path).href}?mode=ro&immutable=1`, { readOnly: true })
+    : readOnly
+      ? new DatabaseSync(path, { readOnly: true })
+      : new DatabaseSync(path);
   let closed = false;
   let poisoned = false;
   const now = () => timestamp((options.now ?? Date.now)());
@@ -175,27 +197,39 @@ export function openExecutionAuthority(options: {
         typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
   }
   try {
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
-    if (created) {
-      assertWriterFenceToken(options.fenceToken);
-      db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
-      try {
-        db.exec(SCHEMA);
-        run('INSERT INTO identity VALUES (1,4,?,?,?,?,?,?)', ...identity, randomUUID());
-        assertWriterFenceToken(options.fenceToken);
-        db.exec('COMMIT');
-      } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
-    } else {
-      // Verify identity before changing persistent journal settings.
+    if (readOnly) {
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA query_only=ON;');
       verifyIdentity();
-      const mode = get('PRAGMA journal_mode');
-      if (!mode || mode.journal_mode !== 'wal') fail('JOURNAL_MODE');
+      if (useImmutable) {
+        if (!isWalJournalHeader(path)) fail('JOURNAL_MODE');
+      } else {
+        const mode = get('PRAGMA journal_mode');
+        if (!mode || mode.journal_mode !== 'wal') fail('JOURNAL_MODE');
+      }
+    } else {
+      db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
+      if (created) {
+        assertWriterFenceToken(options.fenceToken);
+        db.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
+        try {
+          db.exec(SCHEMA);
+          run('INSERT INTO identity VALUES (1,4,?,?,?,?,?,?)', ...identity, randomUUID());
+          assertWriterFenceToken(options.fenceToken);
+          db.exec('COMMIT');
+        } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+      } else {
+        // Verify identity before changing persistent journal settings.
+        verifyIdentity();
+        const mode = get('PRAGMA journal_mode');
+        if (!mode || mode.journal_mode !== 'wal') fail('JOURNAL_MODE');
+      }
+      verifyIdentity();
+      if (get('PRAGMA synchronous')?.synchronous !== 2) fail('SYNC_MODE');
     }
-    verifyIdentity();
-    if (get('PRAGMA synchronous')?.synchronous !== 2) fail('SYNC_MODE');
   } catch (e) { db.close(); throw e; }
 
   function transaction<T>(fn: () => T): T {
+    if (readOnly) fail('READ_ONLY');
     if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
     return fencedSqliteTransaction({
       db,
@@ -205,6 +239,35 @@ export function openExecutionAuthority(options: {
       onPoison: () => { poisoned = true; },
       fn,
     });
+  }
+  function readTransaction<T>(fn: () => T): T {
+    if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
+    verifyIdentity();
+    db.exec('BEGIN DEFERRED');
+    let result: T;
+    try {
+      verifyIdentity();
+      result = fn();
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        poisoned = true;
+      }
+      throw error;
+    }
+    try {
+      db.exec('COMMIT');
+    } catch (error) {
+      poisoned = true;
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors after a failed commit; handle is already poisoned.
+      }
+      throw error;
+    }
+    return result;
   }
   function audit(event: string, runId: string, detail: object, at: number) {
     run('INSERT INTO audit(at,event,run_id,detail) VALUES(?,?,?,?)', at, event, runId, canonical(detail));
@@ -517,7 +580,7 @@ export function openExecutionAuthority(options: {
     getRecoveryBinding(input: { runId: string; actorId: string; reservationId: string }) {
       keys(input, ['runId', 'actorId', 'reservationId']);
       const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
-      return transaction(() => recoverySnapshot(runId, actorId, reservationId).binding);
+      return readTransaction(() => recoverySnapshot(runId, actorId, reservationId).binding);
     },
     // The verifier is installed by the server at open time. Requests cannot
     // supply a proof or choose the verifier or lock path.
@@ -661,13 +724,13 @@ export function openExecutionAuthority(options: {
       });
     },
     recoveryState() {
-      return transaction(() => ({
+      return readTransaction(() => ({
         pending: !!get("SELECT 1 FROM runs WHERE state IN ('queued','reserved','retiring','dispatching','unknown') LIMIT 1"),
         hasHistory: !!get('SELECT 1 FROM runs LIMIT 1') || !!get('SELECT 1 FROM approvals LIMIT 1'),
       }));
     },
     getRun(runId: string, actorId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         const row = owned(runId, actorId);
         return { runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
           scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
@@ -678,7 +741,7 @@ export function openExecutionAuthority(options: {
      * can inspect the latest admission and reservation without guessing IDs.
      * This projection is read in the same transaction as the run state. */
     getRunStatus(runId: string, actorId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         const row = owned(runId, actorId);
         const pending = row.state === 'approved' ? get(
           'SELECT approval_id,expires_at FROM approvals WHERE run_id=? AND actor_id=? AND used=0 ORDER BY rowid DESC LIMIT 1',
@@ -697,7 +760,7 @@ export function openExecutionAuthority(options: {
       });
     },
     getAdmission(runId: string, actorId: string, admissionId: string) {
-      return transaction(() => {
+      return readTransaction(() => {
         owned(runId, actorId);
         const a = admission(runId, admissionId);
         const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id!) ?? fail('INVALID_APPROVAL');
@@ -706,29 +769,29 @@ export function openExecutionAuthority(options: {
       });
     },
     inspectState(): ExecutionAuthorityInspection {
-      if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
-      verifyIdentity();
-      const generation = currentGeneration();
-      const counts = {} as Record<AuthorityStateTableName, number>;
-      let totalStateRows = 0;
-      for (const table of AUTHORITY_STATE_TABLES) {
-        const row = get(`SELECT COUNT(*) AS count FROM ${table}`);
-        const count = Number(row?.count ?? 0);
-        counts[table] = count;
-        totalStateRows += count;
-      }
-      return {
-        generation,
-        tableRowCounts: Object.freeze(counts),
-        totalStateRows,
-      };
+      return readTransaction(() => {
+        const generation = currentGeneration();
+        const counts = {} as Record<AuthorityStateTableName, number>;
+        let totalStateRows = 0;
+        for (const table of AUTHORITY_STATE_TABLES) {
+          const row = get(`SELECT COUNT(*) AS count FROM ${table}`);
+          const count = Number(row?.count ?? 0);
+          counts[table] = count;
+          totalStateRows += count;
+        }
+        return {
+          generation,
+          tableRowCounts: Object.freeze(counts),
+          totalStateRows,
+        };
+      });
     },
     close() { if (!closed) { db.close(); closed = true; } }
   };
 }
 
 export function inspectExecutionAuthority(dataRoot: string): ExecutionAuthorityInspection {
-  const store = openExecutionAuthority({ dataRoot });
+  const store = openExecutionAuthority({ dataRoot, readOnly: true });
   try {
     return store.inspectState();
   } finally {

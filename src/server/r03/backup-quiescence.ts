@@ -1,6 +1,8 @@
+import { existsSync } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import type { ApprovalClaimState } from '../../../packages/contracts/src/index.ts';
 import { inspectAuthorityStorage } from '../execution-authority-files.ts';
 import { decodeAndVerifyClaimJournalLine } from '../r02/claim-journal-codec.ts';
@@ -103,7 +105,11 @@ async function assertExecutionAuthorityQuiescent(sourceRoot: string): Promise<vo
   const dbPath = join(authorityRoot, 'execution-authority-v1.sqlite');
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    const useImmutable = !existsSync(`${dbPath}-wal`) && !existsSync(`${dbPath}-shm`);
+    db = useImmutable
+      ? new DatabaseSync(`${pathToFileURL(dbPath).href}?mode=ro&immutable=1`, { readOnly: true })
+      : new DatabaseSync(dbPath, { readOnly: true });
+    db.exec('PRAGMA query_only=ON;');
     const nonTerminalRuns = readCountRow(
       db,
       "SELECT COUNT(*) AS count FROM runs WHERE state NOT IN ('succeeded', 'failed', 'retired')",
