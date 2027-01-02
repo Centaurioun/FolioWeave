@@ -1,5 +1,6 @@
 import { types as nodeTypes } from 'node:util';
 import type express from 'express';
+import { z } from 'zod';
 import {
   APPROVAL_CONSUMPTION_CONTRACT_ID,
   APPROVAL_CONSUMPTION_CONTRACT_VERSION,
@@ -22,6 +23,7 @@ import { inspectAuthorityStorage } from '../src/server/execution-authority-files
 import { admitApprovedNativeOperation } from '../src/server/approval-claim-journal.ts';
 import { strictJsonPreflightMiddleware } from '../src/server/strict-json-preflight.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
+import { isKnownDomainValidationError } from './server-security-middleware.ts';
 import {
   buildApprovalScope,
   resolveNativePublishingScope,
@@ -320,15 +322,31 @@ async function buildApprovalScopeAndPreflight(
   return scope;
 }
 
-function sendApprovalCreationError(res: express.Response, error: unknown, nativeMutationEnabled: boolean) {
+function sendApprovalCreationError(
+  res: express.Response,
+  next: express.NextFunction,
+  error: unknown,
+  nativeMutationEnabled: boolean,
+) {
   if (isProjectWriterAuthorityError(error)) throw error;
   if (error instanceof CanonicalizationError) {
     return res.status(422).json({ error: error.code, detail: error.message, nativeMutationEnabled });
   }
-  return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled });
+  if (error instanceof z.ZodError) {
+    return res.status(422).json({ error: 'INVALID_EDIT_OPERATION', details: error.issues, nativeMutationEnabled });
+  }
+  if (isKnownDomainValidationError(error)) {
+    return res.status(422).json({ error: error.message, nativeMutationEnabled });
+  }
+  return next(error);
 }
 
-async function handleCreateApprovalRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleCreateApprovalRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   res.setHeader('Cache-Control', 'no-store');
   const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
@@ -379,11 +397,16 @@ async function handleCreateApprovalRequest(ctx: ServerRouteContext, req: express
       nativeMutationEnabled,
     });
   } catch (error) {
-    return sendApprovalCreationError(res, error, nativeMutationEnabled);
+    return sendApprovalCreationError(res, next, error, nativeMutationEnabled);
   }
 }
 
-async function handleRevokeApprovalRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleRevokeApprovalRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   res.setHeader('Cache-Control', 'no-store');
   const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   if (!ctx.isSameOriginLoopbackBrowserRequest(req)) {
@@ -397,7 +420,10 @@ async function handleRevokeApprovalRequest(ctx: ServerRouteContext, req: express
     return res.json({ approval: revoked, nativeMutationEnabled });
   } catch (error) {
     if (isProjectWriterAuthorityError(error)) throw error;
-    return res.status(422).json({ error: (error as Error).message, nativeMutationEnabled });
+    if (isKnownDomainValidationError(error)) {
+      return res.status(422).json({ error: error.message, nativeMutationEnabled });
+    }
+    return next(error);
   }
 }
 
@@ -409,7 +435,12 @@ function hasValidIdmlAuditTarget(
   return Boolean(report);
 }
 
-async function handleValidateOperationRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleValidateOperationRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   try {
     const body = (req.body ?? {}) as Record<string, unknown>;
@@ -454,12 +485,32 @@ async function handleValidateOperationRequest(ctx: ServerRouteContext, req: expr
         : `İşlem (${parsedOp.operationId}) salt okunur anlamsal ön kontrolden geçti; yerel belge değişikliği devre dışıdır.`,
     });
   } catch (err) {
-    return res.status(422).json({
-      valid: false,
-      authorizationStatus: 'denied',
-      nativeMutationEnabled,
-      error: (err as Error).message,
-    });
+    if (err instanceof z.ZodError) {
+      return res.status(422).json({
+        valid: false,
+        authorizationStatus: 'denied',
+        nativeMutationEnabled,
+        error: 'INVALID_EDIT_OPERATION',
+        details: err.issues,
+      });
+    }
+    if (err instanceof CanonicalizationError) {
+      return res.status(422).json({
+        valid: false,
+        authorizationStatus: 'denied',
+        nativeMutationEnabled,
+        error: err.code,
+      });
+    }
+    if (isKnownDomainValidationError(err)) {
+      return res.status(422).json({
+        valid: false,
+        authorizationStatus: 'denied',
+        nativeMutationEnabled,
+        error: err.message,
+      });
+    }
+    return next(err);
   }
 }
 
@@ -588,7 +639,12 @@ async function resolveConsumedNativePayload(params: {
   });
 }
 
-async function handleAdmitOperationRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleAdmitOperationRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   res.setHeader('Cache-Control', 'no-store');
   const nativeMutationEnabled = await resolveOperationsNativeMutationEnabled(ctx, req);
   const disabled: DisabledNativeState = { nativeMutationEnabled, nativeCommandDispatches: 0 };
@@ -635,23 +691,23 @@ async function handleAdmitOperationRequest(ctx: ServerRouteContext, req: express
       ...disabled,
     });
   } catch (err) {
-    return sendAdmissionErrorResponse(res, err, disabled as { nativeMutationEnabled: false; nativeCommandDispatches: 0 });
+    return sendAdmissionErrorResponse(res, next, err, disabled as { nativeMutationEnabled: false; nativeCommandDispatches: 0 });
   }
 }
 
 export function registerOperationsRoutes(ctx: ServerRouteContext): void {
-  ctx.app.post('/api/operations/approvals', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res) =>
-    handleCreateApprovalRequest(ctx, req, res),
+  ctx.app.post('/api/operations/approvals', strictJsonPreflightMiddleware, ctx.wrapWriterRoute((req, res, next) =>
+    handleCreateApprovalRequest(ctx, req, res, next),
   ));
-  ctx.app.post('/api/operations/approvals/:approvalId/revoke', ctx.wrapWriterRoute((req, res) =>
-    handleRevokeApprovalRequest(ctx, req, res),
+  ctx.app.post('/api/operations/approvals/:approvalId/revoke', ctx.wrapWriterRoute((req, res, next) =>
+    handleRevokeApprovalRequest(ctx, req, res, next),
   ));
   // Semantic preflight and approval verification are read-only; no route in G0-POLICY performs native writes.
-  ctx.app.post('/api/operations/validate', (req, res) => handleValidateOperationRequest(ctx, req, res));
+  ctx.app.post('/api/operations/validate', (req, res, next) => handleValidateOperationRequest(ctx, req, res, next));
   // Atomic single-use approval consumption + durable queued job admission (Option B).
   // Preserves nativeCommandDispatches: 0 and never dispatches directly without ExecutionCoordinator.
-  ctx.app.post('/api/operations/admit', ctx.wrapWriterRoute((req, res) =>
-    handleAdmitOperationRequest(ctx, req, res),
+  ctx.app.post('/api/operations/admit', ctx.wrapWriterRoute((req, res, next) =>
+    handleAdmitOperationRequest(ctx, req, res, next),
   ));
 
   ctx.app.get('/api/operations/native-bridge/status', async (req, res) => {

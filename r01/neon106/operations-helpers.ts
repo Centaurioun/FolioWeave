@@ -4,6 +4,7 @@ import {
   NATIVE_AUTHORITY_CONTRACT_ID,
   NATIVE_AUTHORITY_CONTRACT_VERSION,
   NATIVE_AUTHORITY_SCHEMA_FINGERPRINT,
+  CanonicalizationError,
   EditOperationSchema,
 } from '../../packages/contracts/src/index.ts';
 import {
@@ -17,6 +18,7 @@ import {
 } from '../../src/server/approval-claim-journal.ts';
 import { IdempotencyConflictError } from '../../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
+import { isKnownDomainValidationError } from '../server-security-middleware.ts';
 import type { ResolvedNativePublishingScope } from '../approval-scope.ts';
 import { getOperationContext, type ServerRouteContext } from '../server-context.ts';
 
@@ -223,6 +225,7 @@ export async function buildConsumedNativePublishPayload(ctx: {
 
 export function sendAdmissionErrorResponse(
   res: express.Response,
+  next: express.NextFunction,
   err: unknown,
   disabled: { nativeMutationEnabled: false; nativeCommandDispatches: 0 },
 ) {
@@ -244,9 +247,20 @@ export function sendAdmissionErrorResponse(
       ...disabled,
     });
   }
-  return res.status(422).json({
-    error: 'ERR_ADMISSION_FAILED',
-    message: (err as Error).message,
-    ...disabled,
-  });
+  if (err instanceof CanonicalizationError) {
+    return res.status(422).json({
+      error: err.code,
+      code: err.code,
+      message: err.message,
+      ...disabled,
+    });
+  }
+  if (isKnownDomainValidationError(err)) {
+    return res.status(422).json({
+      error: 'ERR_ADMISSION_FAILED',
+      message: err.message,
+      ...disabled,
+    });
+  }
+  return next(err);
 }

@@ -8,6 +8,7 @@ import {
 import { buildIssueProductionOutput } from '../../src/server/production-output.ts';
 import { IdempotencyConflictError } from '../../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
+import { isKnownDomainValidationError } from '../server-security-middleware.ts';
 import { canonicalJson, type ServerRouteContext } from '../server-context.ts';
 
 function isManuscriptDigest(value: unknown): value is string {
@@ -171,6 +172,7 @@ export async function handleProductionOutputRequest(
   ctx: ServerRouteContext,
   req: express.Request,
   res: express.Response,
+  next: express.NextFunction,
 ) {
   const { repository, artifactStore, jobStore, assertWritable } = ctx;
   try {
@@ -260,6 +262,9 @@ export async function handleProductionOutputRequest(
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
     if (err instanceof IdempotencyConflictError) return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT' });
-    return res.status(422).json({ error: (err as Error).message, nativeMutationEnabled: false });
+    if (isKnownDomainValidationError(err)) {
+      return res.status(422).json({ error: err.message, nativeMutationEnabled: false });
+    }
+    return next(err);
   }
 }

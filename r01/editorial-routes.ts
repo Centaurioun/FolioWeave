@@ -42,7 +42,9 @@ import {
 } from '../src/server/overflow-composition-profile.ts';
 import { reviewSavedImages } from '../src/server/issue-image-plan.ts';
 import { buildStructuralDelivery, DeliveryRequest, LinkedDeliveryRequest } from '../src/server/structural-delivery.ts';
+import { IdempotencyConflictError } from '../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
+import { isKnownDomainValidationError } from './server-security-middleware.ts';
 import {
   DOWNLOAD_CSP_HEADER,
   getCookie,
@@ -262,7 +264,12 @@ function resolveRequestedPlanId(rawPlanId: string | undefined): { ok: true; plan
   return { ok: true, planId: trimmed || `plan-${crypto.randomUUID().slice(0, 8)}` };
 }
 
-function handleCreateIssuePlanRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+function handleCreateIssuePlanRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   try {
     const parsed = IssuePlanCreateRequestSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: parsed.error.issues });
@@ -290,12 +297,20 @@ function handleCreateIssuePlanRequest(ctx: ServerRouteContext, req: express.Requ
     return res.status(201).json({ plan: newPlan, ...guarded });
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
-    const msg = (err as Error).message;
-    return res.status(msg.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: msg });
+    if (err instanceof z.ZodError) return res.status(422).json({ error: 'INVALID_ISSUE_PLAN_REQUEST', details: err.issues });
+    if (isKnownDomainValidationError(err)) {
+      return res.status(err.message.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: err.message });
+    }
+    return next(err);
   }
 }
 
-function handlePatchIssuePlanRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+function handlePatchIssuePlanRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   try {
     const existing = ctx.repository.getIssuePlan(req.params.id);
     if (!existing) return res.status(404).json({ error: 'Güncellenecek sayı planı bulunamadı.' });
@@ -335,8 +350,11 @@ function handlePatchIssuePlanRequest(ctx: ServerRouteContext, req: express.Reque
     return res.json({ plan, ...guarded, ...(transitionRecord ? { transitionRecord } : {}) });
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
-    const msg = (err as Error).message;
-    return res.status(msg.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: msg });
+    if (err instanceof z.ZodError) return res.status(422).json({ error: 'INVALID_ISSUE_PLAN_PATCH', details: err.issues });
+    if (isKnownDomainValidationError(err)) {
+      return res.status(err.message.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: err.message });
+    }
+    return next(err);
   }
 }
 
@@ -424,7 +442,12 @@ async function handleManuscriptReadinessRequest(ctx: ServerRouteContext, req: ex
   }
 }
 
-async function handleCompiledManuscriptRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleCompiledManuscriptRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   try {
     const snapshot = ctx.repository.getWorkspaceSnapshot(req.params.projectId);
     if (!snapshot) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
@@ -440,21 +463,34 @@ async function handleCompiledManuscriptRequest(ctx: ServerRouteContext, req: exp
       lossReportDigest: compiled.lossReportDigest,
     });
   } catch (err) {
-    return res.status(422).json({ error: (err as Error).message });
+    if (err instanceof CompositionRefusalError) return res.status(422).json({ error: err.refusalCode });
+    if (isKnownDomainValidationError(err)) return res.status(422).json({ error: err.message });
+    return next(err);
   }
 }
 
-function sendComposeIdmlError(res: express.Response, err: unknown) {
+function sendComposeIdmlError(res: express.Response, next: express.NextFunction, err: unknown) {
   if (isProjectWriterAuthorityError(err)) throw err;
   if (err instanceof CompositionRefusalError) {
     return res.status(422).json({ error: 'COMPOSITION_REFUSED', refusalCode: err.refusalCode, nativeLayoutVerified: false });
   }
-  const message = (err as Error).message;
-  const status = message.includes('NOT_FOUND') ? 404 : message.includes('SURUM') ? 409 : 422;
-  return res.status(status).json({ error: message, nativeLayoutVerified: false });
+  if (err instanceof IdempotencyConflictError) {
+    return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT', nativeLayoutVerified: false });
+  }
+  if (isKnownDomainValidationError(err)) {
+    const message = err.message;
+    const status = message.includes('NOT_FOUND') ? 404 : message.includes('SURUM') ? 409 : 422;
+    return res.status(status).json({ error: message, nativeLayoutVerified: false });
+  }
+  return next(err);
 }
 
-async function handleComposeIdmlRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleComposeIdmlRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   try {
     const parsed = IssueCompositionRequestSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'INVALID_COMPOSITION_REQUEST', details: parsed.error.issues });
@@ -475,7 +511,7 @@ async function handleComposeIdmlRequest(ctx: ServerRouteContext, req: express.Re
       nativeLayoutVerified: false,
     });
   } catch (err) {
-    return sendComposeIdmlError(res, err);
+    return sendComposeIdmlError(res, next, err);
   }
 }
 
@@ -494,7 +530,12 @@ async function handleGetCompositionRequest(ctx: ServerRouteContext, req: express
   });
 }
 
-async function handleOptimizePreviewRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+async function handleOptimizePreviewRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   res.setHeader('Cache-Control', 'no-store');
   try {
     const result = await previewIssuePlanOptimization(
@@ -512,14 +553,16 @@ async function handleOptimizePreviewRequest(ctx: ServerRouteContext, req: expres
         ...(error.details !== undefined ? { details: error.details } : {}),
       });
     }
-    return res.status(422).json({
-      error: 'OPTIMIZE_PREVIEW_FAILED',
-      message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
-    });
+    return next(error);
   }
 }
 
-function handleExportIssuePlanRequest(ctx: ServerRouteContext, req: express.Request, res: express.Response) {
+function handleExportIssuePlanRequest(
+  ctx: ServerRouteContext,
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+) {
   if (!ctx.isSupportedDownloadRequest(req)) {
     return res.status(403).json({ error: 'SAME_ORIGIN_LOOPBACK_REQUEST_REQUIRED' });
   }
@@ -534,7 +577,10 @@ function handleExportIssuePlanRequest(ctx: ServerRouteContext, req: express.Requ
     try {
       verifyLayoutConstraintContractIntegrity(layoutConstraintContract, expectedConstraintSha);
     } catch (err) {
-      return res.status(422).json({ error: (err as Error).message, nativeLayoutVerified: false });
+      if (isKnownDomainValidationError(err)) {
+        return res.status(422).json({ error: err.message, nativeLayoutVerified: false });
+      }
+      return next(err);
     }
   }
   const exportPayload = {
@@ -644,12 +690,12 @@ export function registerEditorialRoutes(ctx: ServerRouteContext): void {
   app.get('/api/projects/:projectId/files/:fileId/manuscript-readiness', (req, res) =>
     handleManuscriptReadinessRequest(ctx, req, res),
   );
-  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', (req, res) =>
-    handleCompiledManuscriptRequest(ctx, req, res),
+  app.get('/api/projects/:projectId/articles/:articleId/compiled-manuscript', (req, res, next) =>
+    handleCompiledManuscriptRequest(ctx, req, res, next),
   );
-  app.post('/api/issue-plans/:id/compose-idml', wrapWriterRoute((req, res) => handleComposeIdmlRequest(ctx, req, res)));
+  app.post('/api/issue-plans/:id/compose-idml', wrapWriterRoute((req, res, next) => handleComposeIdmlRequest(ctx, req, res, next)));
   app.get('/api/compositions/:id', (req, res) => handleGetCompositionRequest(ctx, req, res));
-  app.post('/api/issue-plans', (req, res) => handleCreateIssuePlanRequest(ctx, req, res));
+  app.post('/api/issue-plans', (req, res, next) => handleCreateIssuePlanRequest(ctx, req, res, next));
   app.get('/api/issue-plans/:id', (req, res) => {
     const plan = repository.getIssuePlan(req.params.id);
     if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
@@ -660,8 +706,10 @@ export function registerEditorialRoutes(ctx: ServerRouteContext): void {
     if (!plan) return res.status(404).json({ error: 'Sayı planı bulunamadı.' });
     return res.json({ transitions: repository.listIssuePlanTransitions(plan.planId) });
   });
-  app.post('/api/projects/:id/issue-plans/optimize-preview', (req, res) => handleOptimizePreviewRequest(ctx, req, res));
-  app.post('/api/projects/:id/issue-plans/joint-schedule', (req, res) => {
+  app.post('/api/projects/:id/issue-plans/optimize-preview', (req, res, next) =>
+    handleOptimizePreviewRequest(ctx, req, res, next),
+  );
+  app.post('/api/projects/:id/issue-plans/joint-schedule', (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
       return res.json(evaluateJointIssuePlan(repository, req.params.id, req.body));
@@ -673,16 +721,16 @@ export function registerEditorialRoutes(ctx: ServerRouteContext): void {
           ...(error.details !== undefined ? { details: error.details } : {}),
         });
       }
-      return res.status(422).json({ error: 'JOINT_PLANNER_FAILED', message: (error as Error).message });
+      return next(error);
     }
   });
-  app.patch('/api/issue-plans/:id', (req, res) => handlePatchIssuePlanRequest(ctx, req, res));
-  app.get('/api/issue-plans/:id/export', (req, res) => handleExportIssuePlanRequest(ctx, req, res));
+  app.patch('/api/issue-plans/:id', (req, res, next) => handlePatchIssuePlanRequest(ctx, req, res, next));
+  app.get('/api/issue-plans/:id/export', (req, res, next) => handleExportIssuePlanRequest(ctx, req, res, next));
   app.post('/api/issue-image-review', (req, res) => handleIssueImageReviewRequest(ctx, req, res));
   app.post('/api/linked-image-delivery', wrapWriterRoute((req, res) => handleLinkedImageDeliveryRequest(ctx, req, res)));
   app.post('/api/structural-delivery', wrapWriterRoute((req, res) => handleStructuralDeliveryRequest(ctx, req, res)));
   app.post(
     '/api/issue-plans/:id/production-output',
-    wrapWriterRoute((req, res) => handleProductionOutputRequest(ctx, req, res)),
+    wrapWriterRoute((req, res, next) => handleProductionOutputRequest(ctx, req, res, next)),
   );
 }
