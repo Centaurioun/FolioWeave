@@ -16,6 +16,7 @@ import {
   initializeAutoModeAuthority,
   initializeBoundServerStores,
   resolveDefaultExecutionAuthorityRoot,
+  resolveStartupRestoreQuarantine,
 } from '../r01/server-startup-helpers.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
 import {
@@ -596,14 +597,19 @@ async function seedSampleInboxIfPresent(inboxDir: string): Promise<string[]> {
   return seeded;
 }
 
-async function initializeWorkspaceOnDisk(params: { dataDir: string; mode: SetupLocalMode; withSample: boolean; inboxDir?: string }) {
+// Any new non-HTTP writer entrypoint must invoke resolveStartupRestoreQuarantine({ dataRoot, readOnly: false })
+// before changing directory permissions, acquiring a writer lease, or mutating stores.
+export async function initializeWorkspaceOnDisk(params: { dataDir: string; mode: SetupLocalMode; withSample: boolean; inboxDir?: string }) {
+  const { restoreQuarantine, executionAuthorityRoot } = resolveStartupRestoreQuarantine({
+    dataRoot: params.dataDir,
+    readOnly: false,
+  });
   await ensurePrivateDirectory(params.dataDir);
   preflightMcpDataDir({ env: { FOLIOWEAVE_DATA_DIR: params.dataDir } });
   const lease = await acquireProjectWriterLease(params.dataDir, { createRoot: true, adjustRootPermissions: true });
   try {
     const repository = new ProjectRepository(path.join(params.dataDir, 'projects-v1'));
     bindProjectRepository(lease, repository);
-    const executionAuthorityRoot = resolveDefaultExecutionAuthorityRoot(params.dataDir);
     let approvalKeyConfigured = false;
     let sampleProjectId: string | null = null;
 
@@ -616,6 +622,7 @@ async function initializeWorkspaceOnDisk(params: { dataDir: string; mode: SetupL
         explicitAuthorityRoot: false,
         automaticLocal: params.mode === 'auto',
         readOnly: false,
+        restoreQuarantine,
         repository,
         writerFenceToken,
       }));

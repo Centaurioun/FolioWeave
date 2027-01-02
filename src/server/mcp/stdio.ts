@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { inspectRestoreQuarantineMarker } from '../../../r01/server-startup-helpers.ts';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerComposition } from './composition.ts';
@@ -124,10 +125,13 @@ function resolveStdioTransport(options: StartStdioMcpServerOptions, allowedTools
   });
 }
 
+// Any new non-HTTP writer entrypoint must invoke resolveStartupRestoreQuarantine({ dataRoot, readOnly: false });
+// STDIO MCP downgrades quarantined restored roots to read-only so enforceReadOnlyRegistrations blocks all writable tools.
 async function shouldEnableProposals(
   env: NodeJS.ProcessEnv | Record<string, string | undefined>,
   canonicalDataDir: string,
 ): Promise<boolean> {
+  if (inspectRestoreQuarantineMarker(canonicalDataDir).quarantined) return false;
   const proposalMode = env.FOLIOWEAVE_AGENT_PROPOSALS;
   if (proposalMode === '1') return true;
   if (proposalMode !== undefined) return false;

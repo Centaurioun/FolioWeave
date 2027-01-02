@@ -4,7 +4,7 @@ import {
   createServerCompositionService,
   initializeAutoModeAuthority,
   initializeBoundServerStores,
-  resolveDefaultExecutionAuthorityRoot,
+  resolveStartupRestoreQuarantine,
 } from '../../../r01/server-startup-helpers.ts';
 import { applyAutomaticProposal } from '../agent-proposal-actions.ts';
 import { localDraftWriterRunning, proposalStatus } from '../agent-proposal-store.ts';
@@ -51,11 +51,17 @@ export async function waitForExternalDraftWriter(root: string, requestId: string
   return receipt;
 }
 
+// Any new non-HTTP writer entrypoint must invoke resolveStartupRestoreQuarantine({ dataRoot, readOnly: false })
+// before acquiring a writer lease or mutating stores.
 export async function executeStandaloneAutoDraft(
   root: string,
   requestId: string,
   env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
 ) {
+  const { restoreQuarantine, executionAuthorityRoot } = resolveStartupRestoreQuarantine({
+    dataRoot: root,
+    readOnly: false,
+  });
   if (!isExplicitAutoLocalMode(env)) return null;
   if (await localDraftWriterRunning(root)) {
     return waitForExternalDraftWriter(root, requestId);
@@ -74,13 +80,13 @@ export async function executeStandaloneAutoDraft(
     bindProjectRepository(leaseAttempt.lease, repository);
     await repository.ensureInitialized();
     const writerFenceToken = getLeaseWriterFenceToken(leaseAttempt.lease);
-    const executionAuthorityRoot = resolveDefaultExecutionAuthorityRoot(root);
     await initializeAutoModeAuthority({
       dataRoot: root,
       executionAuthorityRoot,
       explicitAuthorityRoot: false,
       automaticLocal: true,
       readOnly: false,
+      restoreQuarantine,
       repository,
       writerFenceToken,
     });

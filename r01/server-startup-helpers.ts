@@ -176,6 +176,11 @@ export function inspectRestoreQuarantineMarker(dataRoot: string): RestoreQuarant
   return { quarantined: false };
 }
 
+/**
+ * Enforces post-restore quarantine before read-write startup or authority provisioning.
+ * Any new non-HTTP writer entrypoint must invoke `resolveStartupRestoreQuarantine({ dataRoot, readOnly: false })`
+ * before changing directory permissions, acquiring a writer lease, or mutating stores.
+ */
 export function resolveStartupRestoreQuarantine(params: {
   dataRoot: string;
   readOnly: boolean;
@@ -281,7 +286,9 @@ export async function initializeAutoModeAuthority(params: {
   repository: ProjectRepository;
   writerFenceToken?: WriterFenceToken;
 }): Promise<string | undefined> {
-  if (params.restoreQuarantine) return undefined;
+  if (params.restoreQuarantine || inspectRestoreQuarantineMarker(params.dataRoot).quarantined) {
+    return undefined;
+  }
   const approvalHmacKey = await ensureAutoApprovalHmacKey({
     dataRoot: params.dataRoot,
     envKey: params.envApprovalHmacKey,
