@@ -89,6 +89,50 @@ export interface ExecutionAuthorityInspection {
   readonly totalStateRows: number;
 }
 
+export interface ExecutionAuthorityRecoveryState {
+  readonly pending: boolean;
+  readonly hasHistory: boolean;
+}
+
+export interface ExecutionAuthorityRunRecord {
+  readonly runId: string;
+  readonly actorId: string;
+  readonly scope: unknown;
+  readonly scopeDigest: string;
+  readonly state: RunState;
+  readonly retirementDigest: string | null;
+}
+
+export interface ExecutionAuthorityRunStatus extends ExecutionAuthorityRunRecord {
+  readonly pendingApprovalId?: string;
+  readonly approvalExpiresAt?: number;
+  readonly admissionId: string | null;
+  readonly jobId: string | null;
+  readonly admissionState: string | null;
+  readonly reservationId: string | null;
+  readonly reservationState: string | null;
+}
+
+export interface ExecutionAuthorityAdmissionRecord {
+  readonly admissionId: string;
+  readonly jobId: string;
+  readonly approvalId: string;
+  readonly requestDigest: string;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
+  readonly state: string;
+}
+
+export interface ExecutionAuthorityReader {
+  recoveryState(): ExecutionAuthorityRecoveryState;
+  getRun(runId: string, actorId: string): ExecutionAuthorityRunRecord;
+  getRunStatus(runId: string, actorId: string): ExecutionAuthorityRunStatus;
+  getAdmission(runId: string, actorId: string, admissionId: string): ExecutionAuthorityAdmissionRecord;
+  getRecoveryBinding(input: { runId: string; actorId: string; reservationId: string }): Readonly<RecoveryBinding>;
+  inspectState(): ExecutionAuthorityInspection;
+  close(): void;
+}
+
 const SCHEMA = `
 CREATE TABLE identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, root TEXT NOT NULL, root_dev TEXT NOT NULL, root_ino TEXT NOT NULL, db_dev TEXT NOT NULL, db_ino TEXT NOT NULL, generation TEXT NOT NULL);
 CREATE TABLE runs (run_id TEXT PRIMARY KEY, production_run_id TEXT NOT NULL UNIQUE, actor_id TEXT NOT NULL, scope_json TEXT NOT NULL, scope_digest TEXT NOT NULL, state TEXT NOT NULL, retirement_digest TEXT);
@@ -130,6 +174,293 @@ function validateOpenOptions(options: {
   }
 }
 
+function validateReadOpenOptions(options: {
+  dataRoot: string;
+  immutable?: boolean;
+}): void {
+  keys(options, ['dataRoot'], ['immutable']);
+  if (typeof options.dataRoot !== 'string' || !isAbsolute(options.dataRoot) ||
+      resolve(options.dataRoot) !== options.dataRoot ||
+      (options.immutable !== undefined && typeof options.immutable !== 'boolean')) {
+    fail('INVALID_OPTIONS');
+  }
+}
+
+type SqlGetter = (sql: string, ...args: (string | number | null)[]) => Row | undefined;
+
+function createIdentityVerifier(root: string, path: string, identity: readonly string[], get: SqlGetter): () => void {
+  return () => {
+    const r = privateDirectory(root), d = privateDatabase(path);
+    if (String(r.dev) !== identity[1] || String(r.ino) !== identity[2] ||
+        String(d.dev) !== identity[3] || String(d.ino) !== identity[4]) fail('IDENTITY_MISMATCH');
+    const row = get('SELECT * FROM identity WHERE singleton=1');
+    if (!row || row.version !== 4 || row.root !== identity[0] || row.root_dev !== identity[1] ||
+        row.root_ino !== identity[2] || row.db_dev !== identity[3] || row.db_ino !== identity[4] ||
+        typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
+  };
+}
+
+function assertRecoveryBindingMatches(
+  binding: RecoveryBinding,
+  expected: {
+    generation: string;
+    runId: string;
+    actorId: string;
+    reservationId: string;
+    admissionId: string | number | null;
+    jobId: string | number | null;
+    scopeDigest: string | number | null;
+  },
+): void {
+  if (binding.generation !== expected.generation ||
+      binding.runId !== expected.runId ||
+      binding.actorId !== expected.actorId ||
+      binding.reservationId !== expected.reservationId ||
+      binding.admissionId !== expected.admissionId ||
+      binding.jobId !== expected.jobId ||
+      binding.scopeDigest !== expected.scopeDigest ||
+      binding.lockPath !== COORDINATED_HOST_LOCK_PATH) {
+    fail('RECOVERY_BINDING_MISMATCH');
+  }
+}
+
+function assertRecoveryStateMatches(row: Row, r: Row, terminal: boolean): void {
+  if (terminal) {
+    if (r.host_slot !== null || !['succeeded', 'failed'].includes(String(r.state)) ||
+        row.state !== r.state || r.admission_state !== r.state) {
+      fail('RECOVERY_STATE_MISMATCH');
+    }
+    return;
+  }
+  if (!['dispatching', 'unknown'].includes(String(r.state)) ||
+      r.admission_state !== r.state || row.state !== r.state || r.host_slot !== 1) {
+    fail('RECOVERY_STATE_MISMATCH');
+  }
+}
+
+function createAuthorityReadQueries(get: SqlGetter) {
+  function owned(runId: string, actorId: string) {
+    const row = get('SELECT * FROM runs WHERE run_id=?', id(runId));
+    if (!row || row.actor_id !== id(actorId)) return fail('RUN_NOT_FOUND');
+    return row;
+  }
+  function admission(runId: string, admissionId: string) {
+    const row = get('SELECT a.*, p.expires_at FROM admissions a JOIN approvals p ON a.approval_id=p.approval_id WHERE a.run_id=? AND a.admission_id=?', id(runId), id(admissionId));
+    return row ?? fail('ADMISSION_NOT_FOUND');
+  }
+  function reservation(runId: string, reservationId: string) {
+    const row = get('SELECT r.*, a.state AS admission_state, p.expires_at FROM reservations r JOIN admissions a ON r.admission_id=a.admission_id JOIN approvals p ON a.approval_id=p.approval_id WHERE r.run_id=? AND r.reservation_id=?', id(runId), id(reservationId));
+    return row ?? fail('RESERVATION_NOT_FOUND');
+  }
+  function currentGeneration(): string {
+    return String(get('SELECT generation FROM identity WHERE singleton=1')!.generation);
+  }
+  function recoverySnapshot(runId: string, actorId: string, reservationId: string) {
+    const row = owned(runId, actorId), r = reservation(runId, reservationId);
+    const stored = get('SELECT binding_json FROM dispatch_bindings WHERE reservation_id=?', reservationId) ?? fail('RECOVERY_BINDING_MISSING');
+    const binding = JSON.parse(String(stored.binding_json)) as RecoveryBinding;
+    const generation = currentGeneration();
+    const a = admission(runId, String(r.admission_id));
+    assertRecoveryBindingMatches(binding, {
+      generation,
+      runId,
+      actorId,
+      reservationId,
+      admissionId: r.admission_id,
+      jobId: a.job_id,
+      scopeDigest: row.scope_digest,
+    });
+    const receipt = get('SELECT * FROM recovery_receipts WHERE reservation_id=?', reservationId);
+    const terminal = receipt?.release_json !== null && receipt?.release_json !== undefined;
+    assertRecoveryStateMatches(row, r, terminal);
+    return { binding: Object.freeze(binding), receipt, terminal };
+  }
+  function inspectTables(): ExecutionAuthorityInspection {
+    const generation = currentGeneration();
+    const counts = {} as Record<AuthorityStateTableName, number>;
+    let totalStateRows = 0;
+    for (const table of AUTHORITY_STATE_TABLES) {
+      const row = get(`SELECT COUNT(*) AS count FROM ${table}`);
+      const count = Number(row?.count ?? 0);
+      counts[table] = count;
+      totalStateRows += count;
+    }
+    return {
+      generation,
+      tableRowCounts: Object.freeze(counts),
+      totalStateRows,
+    };
+  }
+  function readRecoveryState(): ExecutionAuthorityRecoveryState {
+    return {
+      pending: !!get("SELECT 1 FROM runs WHERE state IN ('queued','reserved','retiring','dispatching','unknown') LIMIT 1"),
+      hasHistory: !!get('SELECT 1 FROM runs LIMIT 1') || !!get('SELECT 1 FROM approvals LIMIT 1'),
+    };
+  }
+  function readRun(runId: string, actorId: string): ExecutionAuthorityRunRecord {
+    const row = owned(runId, actorId);
+    return {
+      runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
+      scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
+      retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest),
+    };
+  }
+  function readRunStatus(runId: string, actorId: string): ExecutionAuthorityRunStatus {
+    const row = owned(runId, actorId);
+    const pending = row.state === 'approved' ? get(
+      'SELECT approval_id,expires_at FROM approvals WHERE run_id=? AND actor_id=? AND used=0 ORDER BY rowid DESC LIMIT 1',
+      runId, actorId) : undefined;
+    const a = get('SELECT admission_id,job_id,state FROM admissions WHERE run_id=? ORDER BY rowid DESC LIMIT 1', runId);
+    const r = a ? get('SELECT reservation_id,state FROM reservations WHERE admission_id=?', a.admission_id) : undefined;
+    return {
+      runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
+      scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
+      retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest),
+      ...(pending ? { pendingApprovalId: String(pending.approval_id), approvalExpiresAt: Number(pending.expires_at) } : {}),
+      admissionId: a ? String(a.admission_id) : null, jobId: a ? String(a.job_id) : null,
+      admissionState: a ? String(a.state) : null,
+      reservationId: r ? String(r.reservation_id) : null, reservationState: r ? String(r.state) : null,
+    };
+  }
+  function readAdmission(runId: string, actorId: string, admissionId: string): ExecutionAuthorityAdmissionRecord {
+    owned(runId, actorId);
+    const a = admission(runId, admissionId);
+    const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id!) ?? fail('INVALID_APPROVAL');
+    return {
+      admissionId: String(a.admission_id), jobId: String(a.job_id), approvalId: String(a.approval_id),
+      requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state),
+    };
+  }
+  return {
+    owned,
+    admission,
+    reservation,
+    currentGeneration,
+    recoverySnapshot,
+    inspectTables,
+    readRecoveryState,
+    readRun,
+    readRunStatus,
+    readAdmission,
+  };
+}
+
+function sqliteReadOnlyImmutableUri(filePath: string): string {
+  return `file:${filePath.replace(/%/g, '%25').replace(/\?/g, '%3F').replace(/#/g, '%23')}?mode=ro&immutable=1`;
+}
+
+function isReadOnlyDirectoryError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errcode = (error as { errcode?: unknown }).errcode;
+  return errcode === 1544 || errcode === 8;
+}
+
+export function openExecutionAuthorityReader(options: {
+  dataRoot: string;
+  immutable?: boolean;
+}): ExecutionAuthorityReader {
+  validateReadOpenOptions(options);
+  const root = options.dataRoot;
+  if (!existsSync(root)) fail('NOT_INITIALIZED');
+  const rootStat = privateDirectory(root);
+  const path = join(root, 'execution-authority-v1.sqlite');
+  if (!existsSync(path)) fail('NOT_INITIALIZED');
+  const dbStat = privateDatabase(path);
+  const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
+  const hasWalSidecar = () => existsSync(`${path}-wal`) || existsSync(`${path}-shm`);
+
+  const openReadOnlyDb = (useImmutable: boolean): DatabaseSync => {
+    const target = useImmutable ? sqliteReadOnlyImmutableUri(path) : path;
+    const handle = new DatabaseSync(target, { readOnly: true });
+    try {
+      handle.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=5000;');
+      const handleGet: SqlGetter = (sql, ...args) => handle.prepare(sql).get(...args) as Row | undefined;
+      createIdentityVerifier(root, path, identity, handleGet)();
+      return handle;
+    } catch (error) {
+      try { handle.close(); } catch { /* ignore close cleanup */ }
+      throw error;
+    }
+  };
+
+  let db: DatabaseSync;
+  if (options.immutable === true && !hasWalSidecar()) {
+    db = openReadOnlyDb(true);
+  } else {
+    try {
+      db = openReadOnlyDb(false);
+    } catch (error) {
+      if (isReadOnlyDirectoryError(error) && !hasWalSidecar()) {
+        db = openReadOnlyDb(true);
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  let closed = false;
+  const get: SqlGetter = (sql, ...args) => db.prepare(sql).get(...args) as Row | undefined;
+  const verifyIdentity = createIdentityVerifier(root, path, identity, get);
+  const queries = createAuthorityReadQueries(get);
+
+  function readSnapshot<T>(fn: () => T): T {
+    if (closed) fail('CLOSED_OR_UNCERTAIN');
+    verifyIdentity();
+    db.exec('BEGIN DEFERRED');
+    let result: T;
+    try {
+      verifyIdentity();
+      result = fn();
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback cleanup errors on a read-only transaction.
+      }
+      throw error;
+    }
+    try {
+      db.exec('COMMIT');
+    } catch {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback cleanup errors on a read-only transaction.
+      }
+    }
+    return result;
+  }
+
+  return {
+    recoveryState() {
+      return readSnapshot(() => queries.readRecoveryState());
+    },
+    getRun(runId: string, actorId: string) {
+      return readSnapshot(() => queries.readRun(runId, actorId));
+    },
+    getRunStatus(runId: string, actorId: string) {
+      return readSnapshot(() => queries.readRunStatus(runId, actorId));
+    },
+    getAdmission(runId: string, actorId: string, admissionId: string) {
+      return readSnapshot(() => queries.readAdmission(runId, actorId, admissionId));
+    },
+    getRecoveryBinding(input: { runId: string; actorId: string; reservationId: string }) {
+      keys(input, ['runId', 'actorId', 'reservationId']);
+      const runId = id(input.runId), actorId = id(input.actorId), reservationId = id(input.reservationId);
+      return readSnapshot(() => queries.recoverySnapshot(runId, actorId, reservationId).binding);
+    },
+    inspectState(): ExecutionAuthorityInspection {
+      return readSnapshot(() => queries.inspectTables());
+    },
+    close() {
+      if (!closed) {
+        db.close();
+        closed = true;
+      }
+    },
+  };
+}
+
 export function openExecutionAuthority(options: {
   dataRoot: string;
   initialize?: boolean;
@@ -165,15 +496,7 @@ export function openExecutionAuthority(options: {
   const get = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).get(...args) as Row | undefined;
   const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
   const identity = [root, String(rootStat.dev), String(rootStat.ino), String(dbStat.dev), String(dbStat.ino)];
-  function verifyIdentity() {
-    const r = privateDirectory(root), d = privateDatabase(path);
-    if (String(r.dev) !== identity[1] || String(r.ino) !== identity[2] ||
-        String(d.dev) !== identity[3] || String(d.ino) !== identity[4]) fail('IDENTITY_MISMATCH');
-    const row = get('SELECT * FROM identity WHERE singleton=1');
-    if (!row || row.version !== 4 || row.root !== identity[0] || row.root_dev !== identity[1] ||
-        row.root_ino !== identity[2] || row.db_dev !== identity[3] || row.db_ino !== identity[4] ||
-        typeof row.generation !== 'string') fail('IDENTITY_MISMATCH');
-  }
+  const verifyIdentity = createIdentityVerifier(root, path, identity, get);
   try {
     db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;');
     if (created) {
@@ -206,26 +529,12 @@ export function openExecutionAuthority(options: {
       fn,
     });
   }
+  const queries = createAuthorityReadQueries(get);
+  const { owned, admission, reservation, currentGeneration, recoverySnapshot } = queries;
   function audit(event: string, runId: string, detail: object, at: number) {
     run('INSERT INTO audit(at,event,run_id,detail) VALUES(?,?,?,?)', at, event, runId, canonical(detail));
   }
-  function owned(runId: string, actorId: string) {
-    const row = get('SELECT * FROM runs WHERE run_id=?', id(runId));
-    if (!row || row.actor_id !== id(actorId)) return fail('RUN_NOT_FOUND');
-    return row;
-  }
-  function admission(runId: string, admissionId: string) {
-    const row = get('SELECT a.*, p.expires_at FROM admissions a JOIN approvals p ON a.approval_id=p.approval_id WHERE a.run_id=? AND a.admission_id=?', id(runId), id(admissionId));
-    return row ?? fail('ADMISSION_NOT_FOUND');
-  }
-  function reservation(runId: string, reservationId: string) {
-    const row = get('SELECT r.*, a.state AS admission_state, p.expires_at FROM reservations r JOIN admissions a ON r.admission_id=a.admission_id JOIN approvals p ON a.approval_id=p.approval_id WHERE r.run_id=? AND r.reservation_id=?', id(runId), id(reservationId));
-    return row ?? fail('RESERVATION_NOT_FOUND');
-  }
   function setRun(runId: string, state: RunState) { run('UPDATE runs SET state=? WHERE run_id=?', state, runId); }
-  function currentGeneration(): string {
-    return String(get('SELECT generation FROM identity WHERE singleton=1')!.generation);
-  }
 
   function assertRetirableState(
     row: Row,
@@ -306,44 +615,6 @@ export function openExecutionAuthority(options: {
     }
   }
 
-  function assertRecoveryBindingMatches(
-    binding: RecoveryBinding,
-    expected: {
-      generation: string;
-      runId: string;
-      actorId: string;
-      reservationId: string;
-      admissionId: string | number | null;
-      jobId: string | number | null;
-      scopeDigest: string | number | null;
-    },
-  ): void {
-    if (binding.generation !== expected.generation ||
-        binding.runId !== expected.runId ||
-        binding.actorId !== expected.actorId ||
-        binding.reservationId !== expected.reservationId ||
-        binding.admissionId !== expected.admissionId ||
-        binding.jobId !== expected.jobId ||
-        binding.scopeDigest !== expected.scopeDigest ||
-        binding.lockPath !== COORDINATED_HOST_LOCK_PATH) {
-      fail('RECOVERY_BINDING_MISMATCH');
-    }
-  }
-
-  function assertRecoveryStateMatches(row: Row, r: Row, terminal: boolean): void {
-    if (terminal) {
-      if (r.host_slot !== null || !['succeeded', 'failed'].includes(String(r.state)) ||
-          row.state !== r.state || r.admission_state !== r.state) {
-        fail('RECOVERY_STATE_MISMATCH');
-      }
-      return;
-    }
-    if (!['dispatching', 'unknown'].includes(String(r.state)) ||
-        r.admission_state !== r.state || row.state !== r.state || r.host_slot !== 1) {
-      fail('RECOVERY_STATE_MISMATCH');
-    }
-  }
-
   function assertPreIntentBindingMatches(
     binding: PreIntentBinding,
     expected: {
@@ -363,27 +634,6 @@ export function openExecutionAuthority(options: {
         binding.generation !== currentGeneration()) {
       fail('RECOVERY_BINDING_MISMATCH');
     }
-  }
-
-  function recoverySnapshot(runId: string, actorId: string, reservationId: string) {
-    const row = owned(runId, actorId), r = reservation(runId, reservationId);
-    const stored = get('SELECT binding_json FROM dispatch_bindings WHERE reservation_id=?', reservationId) ?? fail('RECOVERY_BINDING_MISSING');
-    const binding = JSON.parse(String(stored.binding_json)) as RecoveryBinding;
-    const generation = currentGeneration();
-    const a = admission(runId, String(r.admission_id));
-    assertRecoveryBindingMatches(binding, {
-      generation,
-      runId,
-      actorId,
-      reservationId,
-      admissionId: r.admission_id,
-      jobId: a.job_id,
-      scopeDigest: row.scope_digest,
-    });
-    const receipt = get('SELECT * FROM recovery_receipts WHERE reservation_id=?', reservationId);
-    const terminal = receipt?.release_json !== null && receipt?.release_json !== undefined;
-    assertRecoveryStateMatches(row, r, terminal);
-    return { binding: Object.freeze(binding), receipt, terminal };
   }
 
   return {
@@ -661,77 +911,34 @@ export function openExecutionAuthority(options: {
       });
     },
     recoveryState() {
-      return transaction(() => ({
-        pending: !!get("SELECT 1 FROM runs WHERE state IN ('queued','reserved','retiring','dispatching','unknown') LIMIT 1"),
-        hasHistory: !!get('SELECT 1 FROM runs LIMIT 1') || !!get('SELECT 1 FROM approvals LIMIT 1'),
-      }));
+      return transaction(() => queries.readRecoveryState());
     },
     getRun(runId: string, actorId: string) {
-      return transaction(() => {
-        const row = owned(runId, actorId);
-        return { runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
-          scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
-          retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest) };
-      });
+      return transaction(() => queries.readRun(runId, actorId));
     },
     /** Discover durable identities after a lost execute response. The owner
      * can inspect the latest admission and reservation without guessing IDs.
      * This projection is read in the same transaction as the run state. */
     getRunStatus(runId: string, actorId: string) {
-      return transaction(() => {
-        const row = owned(runId, actorId);
-        const pending = row.state === 'approved' ? get(
-          'SELECT approval_id,expires_at FROM approvals WHERE run_id=? AND actor_id=? AND used=0 ORDER BY rowid DESC LIMIT 1',
-          runId, actorId) : undefined;
-        const a = get('SELECT admission_id,job_id,state FROM admissions WHERE run_id=? ORDER BY rowid DESC LIMIT 1', runId);
-        const r = a ? get('SELECT reservation_id,state FROM reservations WHERE admission_id=?', a.admission_id) : undefined;
-        return {
-          runId: String(row.run_id), actorId: String(row.actor_id), scope: JSON.parse(String(row.scope_json)) as unknown,
-          scopeDigest: String(row.scope_digest), state: String(row.state) as RunState,
-          retirementDigest: row.retirement_digest === null ? null : String(row.retirement_digest),
-          ...(pending ? { pendingApprovalId: String(pending.approval_id), approvalExpiresAt: Number(pending.expires_at) } : {}),
-          admissionId: a ? String(a.admission_id) : null, jobId: a ? String(a.job_id) : null,
-          admissionState: a ? String(a.state) : null,
-          reservationId: r ? String(r.reservation_id) : null, reservationState: r ? String(r.state) : null,
-        };
-      });
+      return transaction(() => queries.readRunStatus(runId, actorId));
     },
     getAdmission(runId: string, actorId: string, admissionId: string) {
-      return transaction(() => {
-        owned(runId, actorId);
-        const a = admission(runId, admissionId);
-        const p = get('SELECT * FROM approvals WHERE approval_id=?', a.approval_id!) ?? fail('INVALID_APPROVAL');
-        return { admissionId: String(a.admission_id), jobId: String(a.job_id), approvalId: String(a.approval_id),
-          requestDigest: String(a.request_digest), issuedAt: Number(p.issued_at), expiresAt: Number(p.expires_at), state: String(a.state) };
-      });
+      return transaction(() => queries.readAdmission(runId, actorId, admissionId));
     },
     inspectState(): ExecutionAuthorityInspection {
       if (closed || poisoned) fail('CLOSED_OR_UNCERTAIN');
       verifyIdentity();
-      const generation = currentGeneration();
-      const counts = {} as Record<AuthorityStateTableName, number>;
-      let totalStateRows = 0;
-      for (const table of AUTHORITY_STATE_TABLES) {
-        const row = get(`SELECT COUNT(*) AS count FROM ${table}`);
-        const count = Number(row?.count ?? 0);
-        counts[table] = count;
-        totalStateRows += count;
-      }
-      return {
-        generation,
-        tableRowCounts: Object.freeze(counts),
-        totalStateRows,
-      };
+      return queries.inspectTables();
     },
     close() { if (!closed) { db.close(); closed = true; } }
   };
 }
 
 export function inspectExecutionAuthority(dataRoot: string): ExecutionAuthorityInspection {
-  const store = openExecutionAuthority({ dataRoot });
+  const reader = openExecutionAuthorityReader({ dataRoot, immutable: true });
   try {
-    return store.inspectState();
+    return reader.inspectState();
   } finally {
-    store.close();
+    reader.close();
   }
 }
