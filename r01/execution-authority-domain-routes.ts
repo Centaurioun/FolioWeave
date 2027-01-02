@@ -155,9 +155,14 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
         return result;
       } catch (error) {
         if (isNativeBridgeTransportError(error)) {
+          const rawCode = typeof error === 'object' && error !== null && 'code' in error ? (error as { code?: unknown }).code : undefined;
+          const sanitizedReason =
+            typeof rawCode === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(rawCode)
+              ? rawCode
+              : 'NATIVE_BRIDGE_TRANSPORT_FAILED';
           recordLiveBridgeExecutionResult(app, {
             ok: false,
-            reason: error instanceof Error ? error.message : String(error),
+            reason: sanitizedReason,
           });
         }
         throw error;

@@ -531,7 +531,14 @@ export function createArtifactPersistenceHelpers(params: {
       assertWritable();
       const artifact = await artifactStore.putSource({ projectId, bytes });
       if (artifact.sha256 !== file.sha256 || artifact.sizeBytes !== file.sizeBytes) {
-        throw new Error('PERSISTED_SOURCE_INTEGRITY_MISMATCH');
+        return {
+          artifact: null,
+          artifactStorage: {
+            status: 'failed',
+            retryable: true,
+            error: 'PERSISTED_SOURCE_INTEGRITY_MISMATCH',
+          },
+        };
       }
       return {
         artifact,
@@ -539,10 +546,15 @@ export function createArtifactPersistenceHelpers(params: {
       };
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      const message = (err as Error).message;
+      const message = err instanceof Error ? err.message : '';
+      const poisoned = /poisoned/i.test(message);
       return {
         artifact: null,
-        artifactStorage: { status: 'failed', retryable: !/poisoned/i.test(message), error: message },
+        artifactStorage: {
+          status: 'failed',
+          retryable: !poisoned,
+          error: poisoned ? 'ARTIFACT_STORAGE_POISONED' : 'ARTIFACT_STORAGE_FAILED',
+        },
       };
     }
   };

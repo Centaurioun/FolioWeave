@@ -62,7 +62,7 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
   });
 
   // 15. POST /api/render-jobs
-  app.post('/api/render-jobs', wrapWriterRoute(async (req, res) => {
+  app.post('/api/render-jobs', wrapWriterRoute(async (req, res, next) => {
     const liveStatus = await evaluateLiveNativeBridgeStatus(app, {
       automaticLocal: Boolean(app.locals.automaticLocal),
       localPairingEnabled: ctx.localPairing.enabled,
@@ -221,7 +221,7 @@ export function registerRenderAndAiRoutes(ctx: ServerRouteContext): void {
       if (err instanceof IdempotencyConflictError) {
         return res.status(409).json({ error: 'IDEMPOTENCY_KEY_REQUEST_CONFLICT', nativeMutationEnabled: false });
       }
-      return res.status(400).json({ error: (err as Error).message, nativeMutationEnabled: false });
+      return next(err);
     }
   }));
 

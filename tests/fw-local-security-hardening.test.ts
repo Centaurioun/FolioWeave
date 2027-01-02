@@ -40,6 +40,7 @@ import {
   createLeasedTestProjectRepository,
   releaseLeasedTestProjectRepository,
 } from './helpers/project-repository.ts';
+import { LocalApprovalStore } from '../src/server/approval-store.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { buildSampleSourceProofPdfBuffer, buildSyntheticDocxBuffer, buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
@@ -1162,4 +1163,396 @@ test('createBoundedXmlEntityDecoder supports leading zeroes, enforces limits, pr
     () => lengthBounded.decode('&#x0000001F4D6;'), // cumulative length 4 > 3
     /GUVENLIK_IHLALI_XML_ENTITY_LIMIT/,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 11. Centralized API Error Sanitization (createApiErrorHandler delegation)
+// ---------------------------------------------------------------------------
+
+function makeSimulatedErrnoError(code: 'EACCES' | 'ENOENT', fakePath: string): NodeJS.ErrnoException {
+  const err = new Error(`${code}: storage failure, open '${fakePath}'`) as NodeJS.ErrnoException;
+  err.code = code;
+  err.errno = code === 'EACCES' ? -13 : -2;
+  err.syscall = 'open';
+  err.path = fakePath;
+  return err;
+}
+
+test('createApiErrorHandler sanitizes simulated EACCES and ENOENT storage errors to HTTP 500 API_INTERNAL_ERROR across workspace, editorial, operations, and render routes without leaking paths', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fw-api-error-sanitization-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const repo = await createLeasedTestProjectRepository(root);
+  await repo.ensureInitialized();
+  const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'));
+  const approvalStore = new LocalApprovalStore(path.join(root, 'approval-records-v1.json'));
+  const jobStore = new NativeJobStore(path.join(root, 'native-jobs-v1'));
+
+  const project = repo.createProject({ name: 'Error Sanitization Issue', publicationTitle: 'Dergi' });
+  const idmlBuf = await buildSyntheticIdmlBuffer('minimal-valid');
+  const idmlIngest = await repo.ingestBuffer(project.projectId, 'layout.idml', idmlBuf, false);
+  const docxBuf = await buildSyntheticDocxBuffer('simple-article');
+  const docxIngest = await repo.ingestBuffer(project.projectId, 'article.docx', docxBuf, false);
+  const activeStory = idmlIngest.idmlReport!.stories.find((story) => story.referencedByFrameIds.length > 0)!;
+  const basePlan = repo.getWorkspaceSnapshot(project.projectId)!.issuePlans[0]!;
+  const demoProject = repo.listProjects()[0]!;
+  const templateArticle = repo.getWorkspaceSnapshot(demoProject.projectId)!.issuePlans[0]!.articles[0]!;
+  const projectArchetypeId = repo.getProjectArchetypes(project.projectId)[0]!.archetypeId;
+  const plan = {
+    ...basePlan,
+    version: basePlan.version + 1,
+    articles: [
+      {
+        ...templateArticle,
+        articleId: docxIngest.article!.articleId,
+        archetypeCandidates: [projectArchetypeId],
+        position: 1,
+        locked: false,
+        targetIssueFileId: idmlIngest.file.fileId,
+        targetStoryId: activeStory.storyId,
+        bindingStatus: 'confirmed' as const,
+      },
+    ],
+  };
+  repo.saveIssuePlan(plan);
+
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: repo,
+    artifactStore,
+    approvalStore,
+    jobStore,
+    pairingSecret: VALID_SECRET,
+    localMode: 'manual',
+    automaticLocal: false,
+  });
+  const server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  t.after(async () => {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    await releaseLeasedTestProjectRepository(repo);
+  });
+
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const localApiToken = app.locals.localApiToken as string;
+  assert.ok(localApiToken);
+
+  const pairRes = await fetch(`${baseUrl}/api/local-identity/pair`, {
+    method: 'POST',
+    headers: {
+      Origin: baseUrl,
+      'Sec-Fetch-Site': 'same-origin',
+      'Content-Type': 'application/json',
+      [LOCAL_API_TOKEN_HEADER]: localApiToken,
+    },
+    body: JSON.stringify({ pairingSecret: VALID_SECRET }),
+  });
+  assert.equal(pairRes.status, 200);
+  const sessionCookie = (pairRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+  assert.ok(sessionCookie.startsWith('folio_local_session='));
+
+  const jsonHeaders = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    'Content-Type': 'application/json',
+    Cookie: sessionCookie,
+    [LOCAL_API_TOKEN_HEADER]: localApiToken,
+  };
+  const multipartHeaders = {
+    Origin: baseUrl,
+    'Sec-Fetch-Site': 'same-origin',
+    Cookie: sessionCookie,
+    [LOCAL_API_TOKEN_HEADER]: localApiToken,
+  };
+
+  const leakedPathA = '/Users/private-owner/SecretVault/projects-v1/workspace-v1.json';
+  const leakedPathB = '/Users/private-owner/SecretVault/artifacts-v1/blob-999.bin';
+
+  const assertSanitizedInternalError = async (res: Response, label: string) => {
+    const text = await res.text();
+    assert.equal(res.status, 500, `${label}: expected HTTP 500, got ${res.status} (${text})`);
+    assert.equal(res.headers.get('cache-control'), 'no-store', `${label}: expected Cache-Control: no-store`);
+    assert.equal(text.includes(leakedPathA), false, `${label}: must not leak path A`);
+    assert.equal(text.includes(leakedPathB), false, `${label}: must not leak path B`);
+    assert.equal(text.includes('EACCES'), false, `${label}: must not leak EACCES`);
+    assert.equal(text.includes('ENOENT'), false, `${label}: must not leak ENOENT`);
+    const body = JSON.parse(text) as Record<string, unknown>;
+    assert.deepEqual(body, { error: 'API_INTERNAL_ERROR' }, `${label}: expected fixed API_INTERNAL_ERROR body`);
+  };
+
+  // 1. Malformed JSON request still returns HTTP 400 API_REQUEST_INVALID
+  const malformedRes = await fetch(`${baseUrl}/api/projects`, {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: '{"name": invalid-json}',
+  });
+  assert.equal(malformedRes.status, 400);
+  assert.equal(malformedRes.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await malformedRes.json(), { error: 'API_REQUEST_INVALID' });
+
+  // 2. Workspace routes: POST /api/projects (EACCES) & GET design-dna/bundle (ENOENT) & POST files/fixtures (EACCES)
+  const origCreateProject = repo.createProject.bind(repo);
+  repo.createProject = () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathA);
+  };
+  try {
+    const res = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ name: 'Test', publicationTitle: 'Dergi' }),
+    });
+    await assertSanitizedInternalError(res, 'POST /api/projects (EACCES)');
+  } finally {
+    repo.createProject = origCreateProject;
+  }
+
+  const origBuildBundle = repo.buildProjectDesignDnaBundle.bind(repo);
+  repo.buildProjectDesignDnaBundle = () => {
+    throw makeSimulatedErrnoError('ENOENT', leakedPathB);
+  };
+  try {
+    const res = await fetch(`${baseUrl}/api/projects/${project.projectId}/design-dna/bundle`, {
+      headers: jsonHeaders,
+    });
+    await assertSanitizedInternalError(res, 'GET /design-dna/bundle (ENOENT)');
+  } finally {
+    repo.buildProjectDesignDnaBundle = origBuildBundle;
+  }
+
+  const origIngestBuffer = repo.ingestBuffer.bind(repo);
+  repo.ingestBuffer = async () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathA);
+  };
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(idmlBuf)], { type: 'application/octet-stream' }), 'test.idml');
+    const filesRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/files`, {
+      method: 'POST',
+      headers: multipartHeaders,
+      body: form,
+    });
+    await assertSanitizedInternalError(filesRes, 'POST /files (EACCES)');
+
+    const fixturesRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/fixtures`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ fixtureKey: 'minimal-valid.idml' }),
+    });
+    await assertSanitizedInternalError(fixturesRes, 'POST /fixtures (EACCES)');
+  } finally {
+    repo.ingestBuffer = origIngestBuffer;
+  }
+
+  // 3. Structured non-throwing artifactStorage.error sanitizes EACCES and poisoned errors
+  const origPutSource = artifactStore.putSource.bind(artifactStore);
+  artifactStore.putSource = async () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathB);
+  };
+  try {
+    const syncRes = await fetch(
+      `${baseUrl}/api/projects/${project.projectId}/files/${encodeURIComponent(idmlIngest.file.fileId)}/artifact-sync`,
+      { method: 'POST', headers: jsonHeaders, body: JSON.stringify({}) },
+    );
+    assert.equal(syncRes.status, 503);
+    const syncText = await syncRes.text();
+    assert.equal(syncText.includes(leakedPathB), false);
+    const syncBody = JSON.parse(syncText) as { error?: string; artifactStorage?: { error?: string; retryable?: boolean } };
+    assert.equal(syncBody.error, 'ARTIFACT_STORAGE_FAILED');
+    assert.equal(syncBody.artifactStorage?.error, 'ARTIFACT_STORAGE_FAILED');
+    assert.equal(syncBody.artifactStorage?.retryable, true);
+  } finally {
+    artifactStore.putSource = origPutSource;
+  }
+
+  artifactStore.putSource = async () => {
+    throw new Error(`Artifact store poisoned at ${leakedPathB}`);
+  };
+  try {
+    const syncRes = await fetch(
+      `${baseUrl}/api/projects/${project.projectId}/files/${encodeURIComponent(idmlIngest.file.fileId)}/artifact-sync`,
+      { method: 'POST', headers: jsonHeaders, body: JSON.stringify({}) },
+    );
+    assert.equal(syncRes.status, 503);
+    const syncText = await syncRes.text();
+    assert.equal(syncText.includes(leakedPathB), false);
+    const syncBody = JSON.parse(syncText) as { error?: string; artifactStorage?: { error?: string; retryable?: boolean } };
+    assert.equal(syncBody.error, 'ARTIFACT_STORAGE_POISONED');
+    assert.equal(syncBody.artifactStorage?.error, 'ARTIFACT_STORAGE_POISONED');
+    assert.equal(syncBody.artifactStorage?.retryable, false);
+  } finally {
+    artifactStore.putSource = origPutSource;
+  }
+
+  // 4. Editorial routes: POST /api/issue-plans (EACCES), PATCH /api/issue-plans/:id (ENOENT),
+  //    POST optimize-preview (ENOENT), POST joint-schedule (EACCES), POST production-output (ENOENT)
+  const origSaveIssuePlan = repo.saveIssuePlan.bind(repo);
+  repo.saveIssuePlan = () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathA);
+  };
+  try {
+    const createPlanRes = await fetch(`${baseUrl}/api/issue-plans`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ projectId: project.projectId, issueTitle: 'Sayı 2', issueNumber: '2' }),
+    });
+    await assertSanitizedInternalError(createPlanRes, 'POST /api/issue-plans (EACCES)');
+
+    const patchPlanRes = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}`, {
+      method: 'PATCH',
+      headers: jsonHeaders,
+      body: JSON.stringify({ expectedVersion: plan.version, issueTitle: 'Güncel Başlık' }),
+    });
+    await assertSanitizedInternalError(patchPlanRes, 'PATCH /api/issue-plans/:id (EACCES)');
+  } finally {
+    repo.saveIssuePlan = origSaveIssuePlan;
+  }
+
+  const origGetWorkspaceSnapshot = repo.getWorkspaceSnapshot.bind(repo);
+  repo.getWorkspaceSnapshot = () => {
+    throw makeSimulatedErrnoError('ENOENT', leakedPathA);
+  };
+  try {
+    const optRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/issue-plans/optimize-preview`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({}),
+    });
+    await assertSanitizedInternalError(optRes, 'POST /issue-plans/optimize-preview (ENOENT)');
+
+    const jointRes = await fetch(`${baseUrl}/api/projects/${project.projectId}/issue-plans/joint-schedule`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ planId: plan.planId, expectedVersion: plan.version }),
+    });
+    await assertSanitizedInternalError(jointRes, 'POST /issue-plans/joint-schedule (ENOENT)');
+  } finally {
+    repo.getWorkspaceSnapshot = origGetWorkspaceSnapshot;
+  }
+
+  const origArtifactList = artifactStore.list.bind(artifactStore);
+  artifactStore.list = async () => {
+    throw makeSimulatedErrnoError('ENOENT', leakedPathB);
+  };
+  try {
+    const prodOutRes = await fetch(`${baseUrl}/api/issue-plans/${encodeURIComponent(plan.planId)}/production-output`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        projectId: project.projectId,
+        layoutFileId: idmlIngest.file.fileId,
+        idempotencyKey: 'prod-out-enoent-1',
+      }),
+    });
+    await assertSanitizedInternalError(prodOutRes, 'POST /production-output (ENOENT)');
+
+    // 5. Render route: POST /api/render-jobs (ENOENT)
+    const renderRes = await fetch(`${baseUrl}/api/render-jobs`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        projectId: project.projectId,
+        issuePlanId: plan.planId,
+        sourceFileId: idmlIngest.file.fileId,
+        idempotencyKey: 'render-enoent-1',
+      }),
+    });
+    await assertSanitizedInternalError(renderRes, 'POST /api/render-jobs (ENOENT)');
+  } finally {
+    artifactStore.list = origArtifactList;
+  }
+
+  // 6. Operations routes: POST approvals (EACCES), POST approvals/:id/revoke (ENOENT),
+  //    POST validate (EACCES), POST admit (EACCES)
+  const mutatingOp = {
+    schemaVersion: '1.0.0' as const,
+    operationId: 'op-err-test-1',
+    documentFingerprint: idmlIngest.idmlReport!.documentFingerprint,
+    operation: 'replace_story_content' as const,
+    target: { storyId: activeStory.storyId, frameId: activeStory.referencedByFrameIds[0]! },
+    sourceArticleId: docxIngest.article!.articleId,
+    bindingState: 'confirmed' as const,
+    preconditions: [{ field: 'document.sha256', operator: 'unchanged-hash', value: idmlIngest.file.sha256 }],
+    preserve: [],
+    requiresApproval: true,
+  };
+
+  const origApprovalCreate = approvalStore.create.bind(approvalStore);
+  approvalStore.create = async () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathA);
+  };
+  try {
+    const approveRes = await fetch(`${baseUrl}/api/operations/approvals`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        fileId: idmlIngest.file.fileId,
+        planId: plan.planId,
+        expectedVersion: plan.version,
+        operation: mutatingOp,
+      }),
+    });
+    await assertSanitizedInternalError(approveRes, 'POST /api/operations/approvals (EACCES)');
+  } finally {
+    approvalStore.create = origApprovalCreate;
+  }
+
+  const origApprovalRevoke = approvalStore.revoke.bind(approvalStore);
+  approvalStore.revoke = async () => {
+    throw makeSimulatedErrnoError('ENOENT', leakedPathA);
+  };
+  try {
+    const revokeRes = await fetch(`${baseUrl}/api/operations/approvals/approval-missing/revoke`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({}),
+    });
+    await assertSanitizedInternalError(revokeRes, 'POST /api/operations/approvals/:id/revoke (ENOENT)');
+  } finally {
+    approvalStore.revoke = origApprovalRevoke;
+  }
+
+  const origApprovalGet = approvalStore.get.bind(approvalStore);
+  approvalStore.get = async () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathB);
+  };
+  try {
+    const validateRes = await fetch(`${baseUrl}/api/operations/validate`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        fileId: idmlIngest.file.fileId,
+        planId: plan.planId,
+        expectedVersion: plan.version,
+        approvalId: 'approval-1',
+        operation: mutatingOp,
+      }),
+    });
+    await assertSanitizedInternalError(validateRes, 'POST /api/operations/validate (EACCES)');
+  } finally {
+    approvalStore.get = origApprovalGet;
+  }
+
+  const origGetFile = repo.getFile.bind(repo);
+  repo.getFile = () => {
+    throw makeSimulatedErrnoError('EACCES', leakedPathA);
+  };
+  try {
+    const admitRes = await fetch(`${baseUrl}/api/operations/admit`, {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        fileId: idmlIngest.file.fileId,
+        planId: plan.planId,
+        expectedVersion: plan.version,
+        approvalId: 'approval-1',
+        idempotencyKey: 'admit-eacces-1',
+        operation: mutatingOp,
+      }),
+    });
+    await assertSanitizedInternalError(admitRes, 'POST /api/operations/admit (EACCES)');
+  } finally {
+    repo.getFile = origGetFile;
+  }
 });

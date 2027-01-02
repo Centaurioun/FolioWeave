@@ -13,6 +13,7 @@ import { registerProposalRoutes } from '../src/server/agent-proposal-routes.ts';
 import { DesignDnaActiveEraRequestSchema } from '../src/server/design-dna-routes.ts';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
 import { isProjectWriterAuthorityError } from '../src/server/writer-authority.ts';
+import { isKnownDomainValidationError } from './server-security-middleware.ts';
 import {
   acceptsGzip,
   DOWNLOAD_CSP_HEADER,
@@ -156,7 +157,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // 3. POST /api/projects
-  app.post('/api/projects', (req, res) => {
+  app.post('/api/projects', (req, res, next) => {
     try {
       const { name, publicationTitle, issnOrCode } = req.body ?? {};
       const trimmedName = typeof name === 'string' ? name.trim() : '';
@@ -179,7 +180,8 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       return res.status(201).json({ project: created });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(400).json({ error: (err as Error).message });
+      if (isKnownDomainValidationError(err)) return res.status(400).json({ error: err.message });
+      return next(err);
     }
   });
 
@@ -235,7 +237,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   });
 
   // Read-only validated constraint-bundle export (preserves #151 contract without mutating state)
-  app.get('/api/projects/:projectId/design-dna/bundle', (req, res) => {
+  app.get('/api/projects/:projectId/design-dna/bundle', (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     const eraId = isNonBlankString(req.query.eraId) ? req.query.eraId.trim() : undefined;
     try {
@@ -245,7 +247,8 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       }
       return res.json(bundle);
     } catch (err) {
-      return res.status(422).json({ error: (err as Error).message });
+      if (isKnownDomainValidationError(err)) return res.status(422).json({ error: err.message });
+      return next(err);
     }
   });
 
@@ -322,7 +325,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   }
 
   // 5. POST /api/projects/:projectId/files (Multipart upload)
-  app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res) => {
+  app.post('/api/projects/:projectId/files', upload.single('file'), async (req, res, next) => {
     try {
       const { projectId } = req.params;
       if (!req.file) return res.status(400).json({ error: 'Yüklenecek dosya (file) bulunamadı.' });
@@ -332,7 +335,8 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(422).json({ error: (err as Error).message });
+      if (isKnownDomainValidationError(err)) return res.status(422).json({ error: err.message });
+      return next(err);
     }
   });
 
@@ -370,7 +374,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
   }));
 
   // 6. POST /api/projects/:projectId/fixtures
-  app.post('/api/projects/:projectId/fixtures', async (req, res) => {
+  app.post('/api/projects/:projectId/fixtures', async (req, res, next) => {
     try {
       const { projectId } = req.params;
       const { fixtureKey } = req.body ?? {};
@@ -385,7 +389,8 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(422).json({ error: (err as Error).message });
+      if (isKnownDomainValidationError(err)) return res.status(422).json({ error: err.message });
+      return next(err);
     }
   });
 

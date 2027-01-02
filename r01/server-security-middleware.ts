@@ -293,8 +293,68 @@ export function createReadOnlyApiGate(): express.RequestHandler {
   };
 }
 
+const REQUEST_PARSE_ERROR_TYPES = new Set([
+  'entity.parse.failed',
+  'entity.verify.failed',
+  'charset.unsupported',
+  'encoding.unsupported',
+  'request.aborted',
+  'request.size.invalid',
+  'stream.encoding.set',
+]);
+
+const SYSTEM_ERROR_PREFIX_PATTERN = /^(?:E[A-Z]{2,}|SQLITE_|ERR_)(?::|\s|$)/;
+const DOMAIN_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,}(?:\s*\([A-Z][A-Z0-9_]{2,}\))?(?::|$)/;
+
+export function isNodeErrnoException(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { errno?: unknown; syscall?: unknown; path?: unknown; code?: unknown };
+  if (typeof record.errno === 'number' || typeof record.syscall === 'string' || typeof record.path === 'string') {
+    return true;
+  }
+  return typeof record.code === 'string' && /^(?:E[A-Z]{2,}|SQLITE_|ERR_)/.test(record.code);
+}
+
+export function isKnownDomainValidationError(error: unknown): error is Error {
+  if (!(error instanceof Error)) return false;
+  if (
+    error instanceof TypeError ||
+    error instanceof RangeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError ||
+    error instanceof EvalError ||
+    error instanceof URIError
+  ) {
+    return false;
+  }
+  if (isNodeErrnoException(error)) return false;
+  if (SYSTEM_ERROR_PREFIX_PATTERN.test(error.message)) return false;
+  return DOMAIN_ERROR_CODE_PATTERN.test(error.message);
+}
+
 function hasPayloadTooLargeStatus(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413;
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { status?: unknown; statusCode?: unknown; name?: unknown; code?: unknown };
+  return (
+    record.status === 413 ||
+    record.statusCode === 413 ||
+    (record.name === 'MulterError' && record.code === 'LIMIT_FILE_SIZE')
+  );
+}
+
+function isMalformedRequestParseError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const record = error as { type?: unknown; status?: unknown; statusCode?: unknown; name?: unknown };
+  if (typeof record.type === 'string' && REQUEST_PARSE_ERROR_TYPES.has(record.type)) return true;
+  if (record.name === 'MulterError') return true;
+  if (error instanceof URIError) return true;
+  const status =
+    typeof record.status === 'number'
+      ? record.status
+      : typeof record.statusCode === 'number'
+        ? record.statusCode
+        : undefined;
+  return status === 400 && error instanceof SyntaxError;
 }
 
 export function createApiErrorHandler(): express.ErrorRequestHandler {
@@ -305,9 +365,13 @@ export function createApiErrorHandler(): express.ErrorRequestHandler {
     if (isProjectWriterAuthorityError(error)) {
       return res.status(503).json({ error: error.message });
     }
-    const statusCode = hasPayloadTooLargeStatus(error) ? 413 : 400;
-    const code = statusCode === 413 ? 'API_REQUEST_TOO_LARGE' : 'API_REQUEST_INVALID';
-    return res.status(statusCode).json({ error: code });
+    if (hasPayloadTooLargeStatus(error)) {
+      return res.status(413).json({ error: 'API_REQUEST_TOO_LARGE' });
+    }
+    if (isMalformedRequestParseError(error)) {
+      return res.status(400).json({ error: 'API_REQUEST_INVALID' });
+    }
+    return res.status(500).json({ error: 'API_INTERNAL_ERROR' });
   };
 }
 export function createCanonicalApiPathMiddleware(): express.RequestHandler {
