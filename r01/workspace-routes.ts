@@ -19,6 +19,7 @@ import {
   getCookie,
   type ServerRouteContext,
 } from './server-context.ts';
+import { sanitizeApiErrorMessage } from './server-security-middleware.ts';
 import {
   detectArtifactFormat,
   evaluateFileDownloadPolicy,
@@ -179,7 +180,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       return res.status(201).json({ project: created });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(400).json({ error: (err as Error).message });
+      return res.status(400).json({ error: sanitizeApiErrorMessage(err, 'PROJECT_CREATION_FAILED') });
     }
   });
 
@@ -245,7 +246,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       }
       return res.json(bundle);
     } catch (err) {
-      return res.status(422).json({ error: (err as Error).message });
+      return res.status(422).json({ error: sanitizeApiErrorMessage(err, 'DESIGN_DNA_BUNDLE_FAILED') });
     }
   });
 
@@ -332,7 +333,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(422).json({ error: (err as Error).message });
+      return res.status(422).json({ error: sanitizeApiErrorMessage(err, 'FILE_UPLOAD_FAILED') });
     }
   });
 
@@ -363,7 +364,10 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
         file,
         artifact: null,
         artifactStorage,
-        error: artifactStorage.status === 'failed' ? artifactStorage.error : 'ARTIFACT_SYNC_FAILED',
+        error:
+          artifactStorage.status === 'failed'
+            ? sanitizeApiErrorMessage(artifactStorage.error, 'ARTIFACT_SYNC_FAILED')
+            : 'ARTIFACT_SYNC_FAILED',
       });
     }
     return res.status(200).json({ file, artifact, artifactStorage });
@@ -385,7 +389,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       return res.status(201).json({ ...result, artifact, artifactStorage });
     } catch (err) {
       if (isProjectWriterAuthorityError(err)) throw err;
-      return res.status(422).json({ error: (err as Error).message });
+      return res.status(422).json({ error: sanitizeApiErrorMessage(err, 'FIXTURE_INGEST_FAILED') });
     }
   });
 

@@ -1409,7 +1409,7 @@ test('9. Post-commit artifactStore.putSource() failure returns truthful accepted
       assert.equal(uploadBody.artifact, null);
       assert.equal(uploadBody.artifactStorage?.status, 'failed');
       assert.equal(uploadBody.artifactStorage?.retryable, true);
-      assert.match(uploadBody.artifactStorage?.error ?? '', /injected post-commit artifact-write failure/);
+      assert.equal(uploadBody.artifactStorage?.error, 'ARTIFACT_STORAGE_FAILED');
 
       // Repository committed state is durable across disk reload and artifact store has zero orphaned entries
       assert.equal((await artifactStore.list()).length, 0);

@@ -49,6 +49,7 @@ import {
   sanitizeExportPlanIdToken,
   type ServerRouteContext,
 } from './server-context.ts';
+import { sanitizeApiErrorMessage } from './server-security-middleware.ts';
 import {
   buildValidatedLayoutConstraintContract,
   evaluateIssuePlanGuards,
@@ -168,7 +169,7 @@ function validateCompositionProfileRef(profileRef: CompositionProfileRef | null 
     resolveOverflowSafeProfile(profileRef);
     return null;
   } catch (error) {
-    return (error as Error).message;
+    return sanitizeApiErrorMessage(error, 'INVALID_COMPOSITION_PROFILE_REF');
   }
 }
 
@@ -290,7 +291,7 @@ function handleCreateIssuePlanRequest(ctx: ServerRouteContext, req: express.Requ
     return res.status(201).json({ plan: newPlan, ...guarded });
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
-    const msg = (err as Error).message;
+    const msg = sanitizeApiErrorMessage(err, 'ISSUE_PLAN_CREATE_FAILED');
     return res.status(msg.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: msg });
   }
 }
@@ -335,7 +336,7 @@ function handlePatchIssuePlanRequest(ctx: ServerRouteContext, req: express.Reque
     return res.json({ plan, ...guarded, ...(transitionRecord ? { transitionRecord } : {}) });
   } catch (err) {
     if (isProjectWriterAuthorityError(err)) throw err;
-    const msg = (err as Error).message;
+    const msg = sanitizeApiErrorMessage(err, 'ISSUE_PLAN_UPDATE_FAILED');
     return res.status(msg.includes('SURUM_CAKISMASI') ? 409 : 422).json({ error: msg });
   }
 }
@@ -440,7 +441,7 @@ async function handleCompiledManuscriptRequest(ctx: ServerRouteContext, req: exp
       lossReportDigest: compiled.lossReportDigest,
     });
   } catch (err) {
-    return res.status(422).json({ error: (err as Error).message });
+    return res.status(422).json({ error: sanitizeApiErrorMessage(err, 'MANUSCRIPT_COMPILATION_FAILED') });
   }
 }
 
@@ -449,7 +450,7 @@ function sendComposeIdmlError(res: express.Response, err: unknown) {
   if (err instanceof CompositionRefusalError) {
     return res.status(422).json({ error: 'COMPOSITION_REFUSED', refusalCode: err.refusalCode, nativeLayoutVerified: false });
   }
-  const message = (err as Error).message;
+  const message = sanitizeApiErrorMessage(err, 'IDML_COMPOSITION_FAILED');
   const status = message.includes('NOT_FOUND') ? 404 : message.includes('SURUM') ? 409 : 422;
   return res.status(status).json({ error: message, nativeLayoutVerified: false });
 }
@@ -514,7 +515,7 @@ async function handleOptimizePreviewRequest(ctx: ServerRouteContext, req: expres
     }
     return res.status(422).json({
       error: 'OPTIMIZE_PREVIEW_FAILED',
-      message: (error as Error).message || 'Optimizasyon önizlemesi hesaplanamadı.',
+      message: sanitizeApiErrorMessage(error, 'OPTIMIZE_PREVIEW_FAILED'),
     });
   }
 }
@@ -534,7 +535,10 @@ function handleExportIssuePlanRequest(ctx: ServerRouteContext, req: express.Requ
     try {
       verifyLayoutConstraintContractIntegrity(layoutConstraintContract, expectedConstraintSha);
     } catch (err) {
-      return res.status(422).json({ error: (err as Error).message, nativeLayoutVerified: false });
+      return res.status(422).json({
+        error: sanitizeApiErrorMessage(err, 'LAYOUT_CONSTRAINT_INTEGRITY_FAILED'),
+        nativeLayoutVerified: false,
+      });
     }
   }
   const exportPayload = {
@@ -673,7 +677,10 @@ export function registerEditorialRoutes(ctx: ServerRouteContext): void {
           ...(error.details !== undefined ? { details: error.details } : {}),
         });
       }
-      return res.status(422).json({ error: 'JOINT_PLANNER_FAILED', message: (error as Error).message });
+      return res.status(422).json({
+        error: 'JOINT_PLANNER_FAILED',
+        message: sanitizeApiErrorMessage(error, 'JOINT_PLANNER_FAILED'),
+      });
     }
   });
   app.patch('/api/issue-plans/:id', (req, res) => handlePatchIssuePlanRequest(ctx, req, res));

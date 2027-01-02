@@ -297,6 +297,8 @@ function hasPayloadTooLargeStatus(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'status' in error && (error as { status?: unknown }).status === 413;
 }
 
+export { sanitizeApiErrorMessage } from './api-error-sanitizer.ts';
+
 export function createApiErrorHandler(): express.ErrorRequestHandler {
   return (error, req, res, next) => {
     if (!isApiRequestPath(req)) return next(error);

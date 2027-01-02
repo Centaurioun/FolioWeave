@@ -12,6 +12,7 @@ import { openExecutionAuthority } from '../src/server/execution-authority-store.
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.ts';
 import { getCookie, type ServerRouteContext } from './server-context.ts';
+import { sanitizeApiErrorMessage } from './server-security-middleware.ts';
 import {
   editorNativeScope,
   editorNativeSelection,
@@ -157,7 +158,7 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
         if (isNativeBridgeTransportError(error)) {
           recordLiveBridgeExecutionResult(app, {
             ok: false,
-            reason: error instanceof Error ? error.message : String(error),
+            reason: sanitizeApiErrorMessage(error, 'NATIVE_BRIDGE_TRANSPORT_FAILED'),
           });
         }
         throw error;

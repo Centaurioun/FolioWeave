@@ -19,6 +19,7 @@ import { IdempotencyConflictError } from '../../src/server/native-job-store.ts';
 import { isProjectWriterAuthorityError } from '../../src/server/writer-authority.ts';
 import type { ResolvedNativePublishingScope } from '../approval-scope.ts';
 import { getOperationContext, type ServerRouteContext } from '../server-context.ts';
+import { sanitizeApiErrorMessage } from '../server-security-middleware.ts';
 
 export const ALLOWED_ADMISSION_BODY_KEYS = new Set([
   'contractId',
@@ -246,7 +247,7 @@ export function sendAdmissionErrorResponse(
   }
   return res.status(422).json({
     error: 'ERR_ADMISSION_FAILED',
-    message: (err as Error).message,
+    message: sanitizeApiErrorMessage(err, 'ERR_ADMISSION_FAILED'),
     ...disabled,
   });
 }
