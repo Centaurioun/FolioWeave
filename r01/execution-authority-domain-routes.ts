@@ -8,7 +8,7 @@ import {
 import { resolveDefaultInDesignAppName } from '../packages/native-bridge/src/indesign-discovery.ts';
 import path from 'node:path';
 import { inspectAuthorityStorage } from '../src/server/execution-authority-files.ts';
-import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
+import { openExecutionAuthority, openExecutionAuthorityReader } from '../src/server/execution-authority-store.ts';
 import { registerExecutionAuthorityRoutes } from '../src/server/execution-authority-routes.ts';
 import { createCoordinatedRecoveryReceipts } from '../src/server/coordinated-recovery-verifier.ts';
 import { getCookie, type ServerRouteContext } from './server-context.ts';
@@ -115,6 +115,12 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
       return selection.success
         ? editorNativeScope(ctx, selection.data)
         : executionProjection(executionAuthorityRoot, await resolveExecutionDescriptor(ctx, value));
+    },
+    openReader: () => {
+      if (ctx.restoreQuarantine) {
+        throw new Error('EXECUTION_AUTHORITY_NOT_INITIALIZED');
+      }
+      return openExecutionAuthorityReader({ dataRoot: executionAuthorityRoot });
     },
     openAuthority: () => {
       if (ctx.restoreQuarantine) {

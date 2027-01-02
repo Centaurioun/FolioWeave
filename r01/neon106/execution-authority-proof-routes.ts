@@ -20,7 +20,7 @@ import { DEFAULT_HOST_RUNTIME_JSX_PATH as nativeRuntimePath } from '../../packag
 import { readNativeDelivery } from '../../src/server/native-issue-delivery.ts';
 import { sha256Utf8NfcJson } from '../../src/server/approval-claim-journal.ts';
 import { strictJsonPreflightMiddleware } from '../../src/server/strict-json-preflight.ts';
-import { openExecutionAuthority } from '../../src/server/execution-authority-store.ts';
+import { openExecutionAuthorityReader } from '../../src/server/execution-authority-store.ts';
 import { DOWNLOAD_CSP_HEADER, getCookie, type ServerRouteContext } from '../server-context.ts';
 import {
   editorNativeSelection,
@@ -46,18 +46,16 @@ type SharedProofQuery = Parameters<Parameters<typeof shareProof>[4]>[0];
 
 function readRunStatus(
   executionAuthorityRoot: string,
-  writerFenceToken: ServerRouteContext['writerFenceToken'],
   runId: string,
   actorId: string,
 ) {
-  const authority = openExecutionAuthority({
+  const reader = openExecutionAuthorityReader({
     dataRoot: executionAuthorityRoot,
-    ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
   });
   try {
-    return authority.getRunStatus(runId, actorId);
+    return reader.getRunStatus(runId, actorId);
   } finally {
-    authority.close();
+    reader.close();
   }
 }
 
@@ -424,7 +422,7 @@ function createMonitorProofAccess(
     if (query.action !== 'status' || !isSharedProofQueryValid(query, input, scope, ctx.executionAuthorityRoot)) {
       throw new Error('STATUS_SCOPE_CHANGED');
     }
-    const current = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, actorId);
+    const current = readRunStatus(ctx.executionAuthorityRoot, input.runId, actorId);
     if (current.scopeDigest !== scopeDigest) throw new Error('STATUS_SCOPE_CHANGED');
     const observed = ['unknown', 'failed'].includes(current.state) ? productionFailures.get(input.runId) : undefined;
     const failure = observed instanceof MeasuredOverflow ? observed.code : observed;
@@ -471,7 +469,7 @@ async function openProofAccessForRun(
   },
 ) {
   const { actorId, key, valid, input } = params;
-  const status = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, actorId);
+  const status = readRunStatus(ctx.executionAuthorityRoot, input.runId, actorId);
   const scope = status.scope as ExecutionProjection;
   const monitoring = input.action === 'monitor';
   if (!isProofRunAuthorized({ status, monitoring, valid, scope, executionAuthorityRoot: ctx.executionAuthorityRoot, input })) {
@@ -631,7 +629,7 @@ async function handleNativeDeliveryRequest(ctx: ServerRouteContext, req: express
 
   try {
     const input = parsed.data;
-    const status = readRunStatus(ctx.executionAuthorityRoot, ctx.writerFenceToken, input.runId, auth.actor.actorId);
+    const status = readRunStatus(ctx.executionAuthorityRoot, input.runId, auth.actor.actorId);
     const scope = status.scope as ExecutionProjection;
     if (!isDeliveryRunReady(status, scope, ctx.executionAuthorityRoot, input) || !status.jobId) {
       throw new Error('DELIVERY_CHANGED');

@@ -10,7 +10,7 @@ import {
   CanonicalizationError,
   canonicalizeUtf8NfcJson,
 } from '../../packages/contracts/src/index.js';
-import type { openExecutionAuthority } from './execution-authority-store.js';
+import type { ExecutionAuthorityReader, openExecutionAuthority } from './execution-authority-store.js';
 import { strictJsonPreflightMiddleware } from './strict-json-preflight.js';
 import { isProjectWriterAuthorityError } from './writer-authority.js';
 
@@ -20,6 +20,7 @@ export interface ExecutionAuthorityRouteDependencies {
   authenticate(req: Request): string | null | Promise<string | null>;
   resolveScope(input: unknown, actorId: string): Promise<unknown>;
   openAuthority(): Authority;
+  openReader?: () => ExecutionAuthorityReader;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
   runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -27,6 +28,8 @@ export interface ExecutionAuthorityRouteDependencies {
   assertWritable?: () => void;
 }
 
+type ReadOnlyAction = 'status' | 'recovery-binding';
+type MutatingAction = Exclude<keyof typeof schemas, ReadOnlyAction>;
 const READ_ONLY_ACTIONS = new Set<keyof typeof schemas>(['status', 'recovery-binding']);
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/);
@@ -57,8 +60,14 @@ function sendFailure(res: Response, status: number, error: string) {
 export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAuthorityRouteDependencies): void {
   const base = '/api/operations/execution-authority';
   const wrapRoute = deps.wrapRoute ?? ((handler: RequestHandler) => handler);
+  const openReader: () => ExecutionAuthorityReader = deps.openReader ?? (() => deps.openAuthority());
   app.use(base, strictJsonPreflightMiddleware);
-  function route(action: keyof typeof schemas, handle: (authority: Authority, actorId: string, body: never) => unknown) {
+
+  function registerAction<TStore extends { close(): void }>(
+    action: keyof typeof schemas,
+    openStore: () => TStore,
+    handle: (store: TStore, actorId: string, body: never) => unknown,
+  ) {
     const isMutatingAction = !READ_ONLY_ACTIONS.has(action);
     app.post(`${base}/${action}`, wrapRoute(async (req, res) => {
       res.set('Cache-Control', 'no-store');
@@ -77,16 +86,16 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         if (isMutatingAction) {
           deps.assertWritable?.();
         }
-        const authority = deps.openAuthority();
+        const store = openStore();
         try {
-          const result = await handle(authority, actorId, parsed.data as never);
+          const result = await handle(store, actorId, parsed.data as never);
           if (!res.headersSent && !res.destroyed) res.json(result);
         } finally {
-          authority.close();
+          store.close();
         }
       };
       try {
-        if (deps.runWriterOperation) {
+        if (isMutatingAction && deps.runWriterOperation) {
           await deps.runWriterOperation(runHandler);
         } else {
           await runHandler();
@@ -127,6 +136,14 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
     }));
   }
 
+  function route(action: MutatingAction, handle: (authority: Authority, actorId: string, body: never) => unknown) {
+    registerAction(action, () => deps.openAuthority(), handle);
+  }
+
+  function readOnlyRoute(action: ReadOnlyAction, handle: (reader: ExecutionAuthorityReader, actorId: string, body: never) => unknown) {
+    registerAction(action, openReader, handle);
+  }
+
   route('create-run', async (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['create-run']>;
     const scope = await deps.resolveScope(body.scopeRequest, actorId);
@@ -156,9 +173,9 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
     const body = raw as z.infer<typeof schemas.execute>;
     return deps.execute(authority, { ...body, actorId });
   });
-  route('status', (authority, actorId, raw) => {
+  readOnlyRoute('status', (reader, actorId, raw) => {
     const body = raw as z.infer<typeof schemas.status>;
-    return authority.getRunStatus(body.runId, actorId);
+    return reader.getRunStatus(body.runId, actorId);
   });
   route('retire', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas.retire>;
@@ -172,9 +189,9 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
     const body = raw as z.infer<typeof schemas['expire-approval']>;
     return authority.expireApproval({ ...body, actorId });
   });
-  route('recovery-binding', (authority, actorId, raw) => {
+  readOnlyRoute('recovery-binding', (reader, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['recovery-binding']>;
-    return authority.getRecoveryBinding({ ...body, actorId });
+    return reader.getRecoveryBinding({ ...body, actorId });
   });
   route('recover-reservation', (authority, actorId, raw) => {
     const body = raw as z.infer<typeof schemas['recover-reservation']>;
