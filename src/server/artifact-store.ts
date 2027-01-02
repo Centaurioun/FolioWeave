@@ -209,12 +209,9 @@ export class LocalArtifactStore {
     const missingArtifactIds: string[] = [];
     const corruptArtifactIds: string[] = [];
     for (const metadata of artifacts.values()) {
-      try {
-        await this.readOnlyObjectBytes(metadata);
-      } catch (error) {
-        if (isMissingFsError(error)) missingArtifactIds.push(metadata.artifactId);
-        else corruptArtifactIds.push(metadata.artifactId);
-      }
+      const status = await this.classifyReadOnlyArtifact(metadata);
+      if (status === 'missing') missingArtifactIds.push(metadata.artifactId);
+      else if (status === 'corrupt') corruptArtifactIds.push(metadata.artifactId);
     }
     return {
       orphanFileIds: orphanFileIds.sort(),
@@ -462,19 +459,22 @@ export class LocalArtifactStore {
     return objectFile.bytes;
   }
 
+  private async classifyReadOnlyArtifact(metadata: NativeArtifactMetadata): Promise<'ok' | 'missing' | 'corrupt'> {
+    try {
+      await this.readOnlyObjectBytes(metadata);
+      return 'ok';
+    } catch (error) {
+      return isMissingFsError(error) ? 'missing' : 'corrupt';
+    }
+  }
+
   private async collectReadOnlyOrphans(known: ReadonlySet<string>): Promise<string[]> {
-    const orphanFileIds: string[] = [];
     const objectsDir = await assertOwnedPrivateDirectory(join(this.root, 'objects'), 'ARTIFACT_DIRECTORY_UNAVAILABLE');
-    if (!objectsDir) return orphanFileIds;
+    if (!objectsDir) return [];
+    const orphanFileIds: string[] = [];
     for (const kind of ['source', 'derivative', 'report'] as const) {
-      const kindPath = join(this.root, 'objects', kind);
-      const kindStat = await assertOwnedPrivateDirectory(kindPath, 'ARTIFACT_DIRECTORY_UNAVAILABLE');
-      if (!kindStat) continue;
-      const entries = await readdir(kindPath, { withFileTypes: true });
-      for (const entry of entries) {
-        const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(entry.name);
-        if (match && !known.has(match[1])) orphanFileIds.push(match[1]);
-      }
+      const kindOrphans = await collectReadOnlyOrphansInKind(join(this.root, 'objects', kind), known);
+      orphanFileIds.push(...kindOrphans);
     }
     return orphanFileIds;
   }
@@ -533,6 +533,23 @@ export class LocalArtifactStore {
     await prior;
     try { return await operation(); } finally { release(); }
   }
+}
+
+const ORPHAN_BLOB_NAME = /^(art_[a-f0-9-]{36})\.blob$/;
+
+function parseOrphanArtifactId(name: string, known: ReadonlySet<string>): string | null {
+  const match = ORPHAN_BLOB_NAME.exec(name);
+  if (!match) return null;
+  return known.has(match[1]) ? null : match[1];
+}
+
+async function collectReadOnlyOrphansInKind(kindPath: string, known: ReadonlySet<string>): Promise<string[]> {
+  const kindStat = await assertOwnedPrivateDirectory(kindPath, 'ARTIFACT_DIRECTORY_UNAVAILABLE');
+  if (!kindStat) return [];
+  const entries = await readdir(kindPath, { withFileTypes: true });
+  return entries
+    .map((entry) => parseOrphanArtifactId(entry.name, known))
+    .filter((artifactId): artifactId is string => artifactId !== null);
 }
 
 function parseArtifactManifestText(text: string): Map<string, NativeArtifactMetadata> {
