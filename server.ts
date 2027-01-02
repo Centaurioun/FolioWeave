@@ -531,6 +531,50 @@ async function createConfiguredSpaFrontend(app: express.Express) {
   }
 }
 
+async function runBestEffortShutdownStep(step?: () => Promise<void> | void): Promise<void> {
+  try {
+    await step?.();
+  } catch {
+    // Best-effort pre-drain cleanup must never block listener close or writer lease drain.
+  }
+}
+
+function logShutdownFailure(error: unknown): void {
+  const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+  console.error(
+    `FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`,
+    error,
+  );
+}
+
+function completeGracefulShutdown(params: {
+  spaError: unknown;
+  cleanupTokenFile: () => void;
+  removeSignalHandlers: () => void;
+  signal: NodeJS.Signals;
+}): void {
+  params.cleanupTokenFile();
+  if (params.spaError !== undefined) {
+    console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', params.spaError);
+  }
+  params.removeSignalHandlers();
+  process.kill(process.pid, params.signal);
+}
+
+async function performGracefulShutdown(params: {
+  proofChannels?: ProofChannelRegistry;
+  removeAnnouncement?: () => Promise<void>;
+  listener: ReturnType<typeof listenLocalOnly>;
+  spa: { close: () => Promise<void> };
+  lease: ProjectWriterLease;
+}): Promise<{ spaError?: unknown }> {
+  if (params.proofChannels) {
+    await runBestEffortShutdownStep(() => params.proofChannels!.closeAll());
+  }
+  await runBestEffortShutdownStep(params.removeAnnouncement);
+  return closeServerAndDrainWriter(params.listener, params.spa, params.lease);
+}
+
 export function registerServerShutdown(params: {
   app: express.Express;
   listener: ReturnType<typeof listenLocalOnly>;
@@ -542,6 +586,10 @@ export function registerServerShutdown(params: {
   const { app, listener, spa, lease, cleanupTokenFile, removeAnnouncement } = params;
   const proofChannels = app.locals.proofChannels as ProofChannelRegistry | undefined;
   let shutdownStarted = false;
+  const removeSignalHandlers = () => {
+    process.removeListener('SIGTERM', handleSignal);
+    process.removeListener('SIGINT', handleInterrupt);
+  };
   const shutdown = (signal: NodeJS.Signals) => {
     if (shutdownStarted) return;
     shutdownStarted = true;
@@ -549,28 +597,17 @@ export function registerServerShutdown(params: {
     const keepAlive = setInterval(() => {
       console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
     }, 30_000);
-    void Promise.resolve(proofChannels?.closeAll())
-      .catch(() => undefined)
-      .then(() => removeAnnouncement?.())
-      .catch(() => undefined)
-      .then(() => closeServerAndDrainWriter(listener, spa, lease))
-      .then(({ spaError }) => {
-        clearInterval(keepAlive);
-        cleanupTokenFile();
-        if (spaError !== undefined) {
-          console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        }
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        clearInterval(keepAlive);
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(
-          `FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`,
-          error,
-        );
-      });
+    void performGracefulShutdown({ proofChannels, removeAnnouncement, listener, spa, lease })
+      .then(
+        ({ spaError }) => {
+          clearInterval(keepAlive);
+          completeGracefulShutdown({ spaError, cleanupTokenFile, removeSignalHandlers, signal });
+        },
+        (error) => {
+          clearInterval(keepAlive);
+          logShutdownFailure(error);
+        },
+      );
   };
   const handleSignal = () => shutdown('SIGTERM');
   const handleInterrupt = () => shutdown('SIGINT');
