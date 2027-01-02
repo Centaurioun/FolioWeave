@@ -444,8 +444,36 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
           : `folio-${metadata.artifactId}.${extension}`;
       res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
       return res.send(bytes);
-    } catch {
-      return res.status(409).json({ error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' });
+    } catch (error) {
+      const classified = classifyArtifactDownloadError(error);
+      return res.status(classified.status).json({ error: classified.error });
     }
   });
+}
+
+const ARTIFACT_INTEGRITY_ERROR_MESSAGES = new Set([
+  'Artifact integrity check failed',
+  'Unsafe artifact object',
+  'Artifact object changed during read',
+  'Unsafe artifact manifest',
+  'Artifact manifest changed during open',
+  'ARTIFACT_INDEX_CHANGED',
+  'Invalid or duplicate artifact identity',
+]);
+
+function isMissingArtifactError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+  }
+  return error instanceof Error && error.message === 'Artifact not found';
+}
+
+function classifyArtifactDownloadError(error: unknown): { status: 404 | 409 | 503; error: string } {
+  if (isMissingArtifactError(error)) {
+    return { status: 404, error: 'Üretim çıktısı bulunamadı.' };
+  }
+  if (error instanceof Error && ARTIFACT_INTEGRITY_ERROR_MESSAGES.has(error.message)) {
+    return { status: 409, error: 'Üretim çıktısı bütünlük denetiminden geçmedi.' };
+  }
+  return { status: 503, error: 'Üretim çıktısı deposu şu anda kullanılamıyor.' };
 }
