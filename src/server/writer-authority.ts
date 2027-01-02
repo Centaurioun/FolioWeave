@@ -22,6 +22,7 @@ interface LeaseRecord {
   repository: WriterBoundRepository | null;
   activeOperations: number;
   releaseWaiters: Array<() => void>;
+  releaseListeners: Array<() => void>;
 }
 
 const WRITER_FENCE_TOKEN_BRAND = Symbol('FolioWeaveWriterFenceToken');
@@ -113,6 +114,7 @@ export async function acquireProjectWriterLease(
       repository: null,
       activeOperations: 0,
       releaseWaiters: [],
+      releaseListeners: [],
     };
     const handle: ProjectWriterLease = {
       release: async (options = {}) => {
@@ -172,7 +174,44 @@ export function bindProjectRepository(lease: ProjectWriterLease, repository: Wri
 
 export function isProjectRepositoryBound(repository: WriterBoundRepository): boolean {
   const record = repositories.get(repository);
-  return record?.repository === repository && record.state === 'active' && leaseIdentityMatches(record);
+  if (!record || record.repository !== repository) return false;
+  if (record.state !== 'active') return false;
+  if (!leaseIdentityMatches(record)) {
+    record.state = 'invalidated';
+    notifyReleaseListeners(record);
+    finishDrainIfIdle(record);
+    return false;
+  }
+  return true;
+}
+
+/** Register a synchronous cleanup hook invoked once when a writer lease begins draining, is released, or is invalidated. */
+export function onProjectWriterLeaseRelease(
+  target: ProjectWriterLease | WriterBoundRepository,
+  listener: () => void,
+): () => void {
+  const record = leases.get(target as ProjectWriterLease) ?? repositories.get(target as WriterBoundRepository);
+  if (!record) {
+    throw new Error('release' in target ? 'PROJECT_WRITER_LEASE_REQUIRED' : 'PROJECT_WRITER_AUTHORITY_REQUIRED');
+  }
+  if (record.state === 'active' && !leaseIdentityMatches(record)) {
+    record.state = 'invalidated';
+    notifyReleaseListeners(record);
+    finishDrainIfIdle(record);
+  }
+  if (record.state !== 'active') {
+    try {
+      listener();
+    } catch {
+      // Release hooks must never break lease release or caller teardown.
+    }
+    return () => {};
+  }
+  record.releaseListeners.push(listener);
+  return () => {
+    const index = record.releaseListeners.indexOf(listener);
+    if (index >= 0) record.releaseListeners.splice(index, 1);
+  };
 }
 
 /** A bound repository cannot be redirected to a store outside its lease root. */
@@ -323,6 +362,7 @@ function getOrCreateFenceToken(record: LeaseRecord): WriterFenceToken {
 function assertRecordWritable(record: LeaseRecord, expectedEpoch: number): void {
   if (record.leaseEpoch !== expectedEpoch) {
     record.state = 'invalidated';
+    notifyReleaseListeners(record);
     finishDrainIfIdle(record);
     throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   }
@@ -336,6 +376,7 @@ function assertRecordWritable(record: LeaseRecord, expectedEpoch: number): void 
   if (record.state === 'invalidated') throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   if (!leaseIdentityMatches(record)) {
     record.state = 'invalidated';
+    notifyReleaseListeners(record);
     finishDrainIfIdle(record);
     throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   }
@@ -347,6 +388,7 @@ function assertLeaseActive(record: LeaseRecord): void {
   if (record.state === 'invalidated') throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   if (!leaseIdentityMatches(record)) {
     record.state = 'invalidated';
+    notifyReleaseListeners(record);
     throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   }
 }
@@ -356,6 +398,7 @@ function assertOperationWritable(context: OperationContext): void {
   const { record } = context;
   if (record.state === 'invalidated' || !leaseIdentityMatches(record)) {
     record.state = 'invalidated';
+    notifyReleaseListeners(record);
     finishDrainIfIdle(record);
     throw new Error('PROJECT_WRITER_AUTHORITY_INVALIDATED');
   }
@@ -363,9 +406,21 @@ function assertOperationWritable(context: OperationContext): void {
   // Draining admits no new contexts, but already-admitted work may finish.
 }
 
+function notifyReleaseListeners(record: LeaseRecord): void {
+  const listeners = record.releaseListeners.splice(0);
+  for (const listener of listeners) {
+    try {
+      listener();
+    } catch {
+      // Release hooks must never prevent lease drain or releaseSync().
+    }
+  }
+}
+
 function requestDrain(record: LeaseRecord): void {
   if (record.state === 'active') record.state = 'draining';
   if (record.state === 'draining' && !leaseIdentityMatches(record)) record.state = 'invalidated';
+  notifyReleaseListeners(record);
   finishDrainIfIdle(record);
 }
 

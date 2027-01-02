@@ -14,7 +14,8 @@ import { TailPages, tailPages } from '../../src/server/production/tail-pages.ts'
 import { RetouchSelection, retouchedLayout } from '../../src/server/production/retouched-layout.ts';
 import { nativeContents } from '../../src/server/production/native-contents.ts';
 import { proofReview, proofSpreads } from '../../src/server/production/proof-review.ts';
-import { shareProof, revokeProof, ProofGrant } from '../../src/server/production/proof-channel.ts';
+import { ProofGrant, type ProofChannelRegistry } from '../../src/server/production/proof-channel.ts';
+import { isProjectRepositoryBound } from '../../src/server/writer-authority.ts';
 import { nativeProofDependencies, renderProofPage } from '../../packages/native-bridge/src/pdf-proof-service.ts';
 import { DEFAULT_HOST_RUNTIME_JSX_PATH as nativeRuntimePath } from '../../packages/native-bridge/src/appleevent-runner.ts';
 import { readNativeDelivery } from '../../src/server/native-issue-delivery.ts';
@@ -42,7 +43,7 @@ const deliveryRequestSchema = editorNativeSelection.extend({
 });
 
 type NativeDeliveryResult = Awaited<ReturnType<typeof readNativeDelivery>>;
-type SharedProofQuery = Parameters<Parameters<typeof shareProof>[4]>[0];
+type SharedProofQuery = Parameters<Parameters<ProofChannelRegistry['shareProof']>[4]>[0];
 
 function readRunStatus(
   executionAuthorityRoot: string,
@@ -420,7 +421,7 @@ function createMonitorProofAccess(
   },
 ) {
   const { actorId, valid, input, scope, scopeDigest } = params;
-  return shareProof(ctx.dataRoot, actorId, false, valid, async (query) => {
+  return ctx.proofChannels.shareProof(ctx.dataRoot, actorId, false, valid, async (query) => {
     if (query.action !== 'status' || !isSharedProofQueryValid(query, input, scope, ctx.executionAuthorityRoot)) {
       throw new Error('STATUS_SCOPE_CHANGED');
     }
@@ -491,7 +492,7 @@ async function openProofAccessForRun(
   const load = (kind: 'summary' | 'package' | 'pdf') =>
     readNativeDelivery(ctx.executionAuthorityRoot, key, scope.productionRunId, jobId, input.derivativeSha256, kind);
   const initial = (await load('summary')).receipt;
-  return shareProof(ctx.dataRoot, actorId, input.allowPages, valid, (query) =>
+  return ctx.proofChannels.shareProof(ctx.dataRoot, actorId, input.allowPages, valid, (query) =>
     resolveSharedProofQuery({ query, input, scope, executionAuthorityRoot: ctx.executionAuthorityRoot, initial, load }),
   );
 }
@@ -508,7 +509,7 @@ async function handleNativeProofAccessRequest(
 
   const revoke = z.strictObject({ action: z.literal('revoke'), grant: ProofGrant }).safeParse(req.body);
   if (revoke.success) {
-    revokeProof(auth.actor.actorId, revoke.data.grant);
+    ctx.proofChannels.revokeProof(auth.actor.actorId, revoke.data.grant);
     return res.json({ closed: true });
   }
   const parsed = proofAccessSchema.safeParse(req.body);
@@ -517,6 +518,7 @@ async function handleNativeProofAccessRequest(
 
   const input = parsed.data;
   const valid = () =>
+    isProjectRepositoryBound(ctx.repository) &&
     ctx.localPairing.authenticate(auth.session)?.actorId === auth.actor.actorId &&
     ctx.repository.getIssuePlan(input.planId)?.version === input.expectedVersion;
   try {

@@ -22,6 +22,7 @@ import {
   getProjectWriterFenceToken,
   getProjectWriterLockIdentity,
   isProjectRepositoryBound,
+  onProjectWriterLeaseRelease,
   withProjectWriterOperation,
   type ProjectWriterLease,
   type WriterFencePolicy,
@@ -47,6 +48,7 @@ import {
 import type { PreviewIssuePlanOptimizationOptions } from './src/server/issue-plan-optimizer-preview.ts';
 import { AIConsentGrants } from './src/server/ai-consent.ts';
 import { StoryFlowReviewService } from './src/server/story-flow-service.ts';
+import { createProofChannelRegistry, type ProofChannelRegistry } from './src/server/production/proof-channel.ts';
 import { LOCAL_SERVER_HOST, type ServerRouteContext } from './r01/server-context.ts';
 import {
   registerPostJsonNativeTransportRoutes,
@@ -307,8 +309,9 @@ function configureExpressApp(params: {
   localMode: LocalExecutionMode;
   bootSecret?: string;
   localPairing: LocalPairing;
+  proofChannels: ProofChannelRegistry;
 }) {
-  const { options, repository, readOnly, restoreQuarantine, automaticLocal, localMode, bootSecret, localPairing } = params;
+  const { options, repository, readOnly, restoreQuarantine, automaticLocal, localMode, bootSecret, localPairing, proofChannels } = params;
   const localApiToken = resolveValidatedLocalApiToken(options.localApiToken);
   const originGuards = createLoopbackOriginGuards({
     port: options.port,
@@ -322,6 +325,7 @@ function configureExpressApp(params: {
   app.locals.restoreQuarantine = restoreQuarantine;
   app.locals.automaticLocal = automaticLocal;
   app.locals.localMode = localMode;
+  app.locals.proofChannels = proofChannels;
   if (automaticLocal) app.get('/local-pairing', (_req, res) => res.redirect(303, '/'));
 
   const assertWritable = () => {
@@ -360,8 +364,9 @@ function buildServerRouteContext(params: {
   runtime: Awaited<ReturnType<typeof initializeServerRuntimeState>>;
   services: Awaited<ReturnType<typeof initializeServerServices>>;
   expressSetup: ReturnType<typeof configureExpressApp>;
+  proofChannels: ProofChannelRegistry;
 }): ServerRouteContext {
-  const { options, repository, runtime, services, expressSetup } = params;
+  const { options, repository, runtime, services, expressSetup, proofChannels } = params;
   const { app, originGuards, assertWritable, wrapWriterRoute } = expressSetup;
   const { persistCommittedSourceArtifact, ensureSourceArtifactForFile } = createArtifactPersistenceHelpers({
     repository,
@@ -382,6 +387,7 @@ function buildServerRouteContext(params: {
     nativeDiscovery: services.nativeDiscovery,
     storyFlowReviewService: new StoryFlowReviewService(repository),
     aiConsentGrants: new AIConsentGrants(options.now),
+    proofChannels,
     issueCompositionService: services.issueCompositionService,
     dryRunAdapter,
     indesignAdapter,
@@ -412,6 +418,10 @@ function buildServerRouteContext(params: {
 
 async function createAppServerWithRepository(options: AppServerOptions, repository: ProjectRepository) {
   const runtime = await initializeServerRuntimeState(options, repository);
+  const proofChannels = createProofChannelRegistry();
+  if (!runtime.readOnly) {
+    onProjectWriterLeaseRelease(repository, () => proofChannels.closeAllSync());
+  }
   const services = await initializeServerServices({
     options,
     repository,
@@ -431,8 +441,9 @@ async function createAppServerWithRepository(options: AppServerOptions, reposito
     localMode: runtime.localMode,
     bootSecret: services.bootSecret,
     localPairing: services.localPairing,
+    proofChannels,
   });
-  const routeContext = buildServerRouteContext({ options, repository, runtime, services, expressSetup });
+  const routeContext = buildServerRouteContext({ options, repository, runtime, services, expressSetup, proofChannels });
   registerAllServerRoutes(expressSetup.app, routeContext);
   return expressSetup.app;
 }
@@ -520,7 +531,51 @@ async function createConfiguredSpaFrontend(app: express.Express) {
   }
 }
 
-function registerServerShutdown(params: {
+async function runBestEffortShutdownStep(step?: () => Promise<void> | void): Promise<void> {
+  try {
+    await step?.();
+  } catch {
+    // Best-effort pre-drain cleanup must never block listener close or writer lease drain.
+  }
+}
+
+function logShutdownFailure(error: unknown): void {
+  const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
+  console.error(
+    `FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`,
+    error,
+  );
+}
+
+function completeGracefulShutdown(params: {
+  spaError: unknown;
+  cleanupTokenFile: () => void;
+  removeSignalHandlers: () => void;
+  signal: NodeJS.Signals;
+}): void {
+  params.cleanupTokenFile();
+  if (params.spaError !== undefined) {
+    console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', params.spaError);
+  }
+  params.removeSignalHandlers();
+  process.kill(process.pid, params.signal);
+}
+
+async function performGracefulShutdown(params: {
+  proofChannels?: ProofChannelRegistry;
+  removeAnnouncement?: () => Promise<void>;
+  listener: ReturnType<typeof listenLocalOnly>;
+  spa: { close: () => Promise<void> };
+  lease: ProjectWriterLease;
+}): Promise<{ spaError?: unknown }> {
+  if (params.proofChannels) {
+    await runBestEffortShutdownStep(() => params.proofChannels!.closeAll());
+  }
+  await runBestEffortShutdownStep(params.removeAnnouncement);
+  return closeServerAndDrainWriter(params.listener, params.spa, params.lease);
+}
+
+export function registerServerShutdown(params: {
   app: express.Express;
   listener: ReturnType<typeof listenLocalOnly>;
   spa: { close: () => Promise<void> };
@@ -529,7 +584,12 @@ function registerServerShutdown(params: {
   removeAnnouncement?: () => Promise<void>;
 }): void {
   const { app, listener, spa, lease, cleanupTokenFile, removeAnnouncement } = params;
+  const proofChannels = app.locals.proofChannels as ProofChannelRegistry | undefined;
   let shutdownStarted = false;
+  const removeSignalHandlers = () => {
+    process.removeListener('SIGTERM', handleSignal);
+    process.removeListener('SIGINT', handleInterrupt);
+  };
   const shutdown = (signal: NodeJS.Signals) => {
     if (shutdownStarted) return;
     shutdownStarted = true;
@@ -537,26 +597,17 @@ function registerServerShutdown(params: {
     const keepAlive = setInterval(() => {
       console.warn('FolioWeave shutdown is still waiting for listener close or admitted writer work; the writer lease remains held.');
     }, 30_000);
-    void Promise.resolve(removeAnnouncement?.())
-      .catch(() => undefined)
-      .then(() => closeServerAndDrainWriter(listener, spa, lease))
-      .then(({ spaError }) => {
-        clearInterval(keepAlive);
-        cleanupTokenFile();
-        if (spaError !== undefined) {
-          console.error('FolioWeave SPA shutdown reported an error after the writer lease drained.', spaError);
-        }
-        process.removeListener('SIGTERM', handleSignal);
-        process.removeListener('SIGINT', handleInterrupt);
-        process.kill(process.pid, signal);
-      }, (error) => {
-        clearInterval(keepAlive);
-        const phase = error instanceof ServerShutdownPhaseError ? error.phase : 'shutdown';
-        console.error(
-          `FolioWeave shutdown failed during ${phase}; process termination was withheld and writer authority was not confirmed released.`,
-          error,
-        );
-      });
+    void performGracefulShutdown({ proofChannels, removeAnnouncement, listener, spa, lease })
+      .then(
+        ({ spaError }) => {
+          clearInterval(keepAlive);
+          completeGracefulShutdown({ spaError, cleanupTokenFile, removeSignalHandlers, signal });
+        },
+        (error) => {
+          clearInterval(keepAlive);
+          logShutdownFailure(error);
+        },
+      );
   };
   const handleSignal = () => shutdown('SIGTERM');
   const handleInterrupt = () => shutdown('SIGINT');
@@ -564,6 +615,7 @@ function registerServerShutdown(params: {
   process.on('SIGINT', handleInterrupt);
   listener.once('close', cleanupTokenFile);
   process.once('exit', () => {
+    proofChannels?.closeAllSync();
     cleanupTokenFile();
     lease.releaseSync();
   });
