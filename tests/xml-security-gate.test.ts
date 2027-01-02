@@ -653,3 +653,82 @@ test('analyzeStoryXml still throws GUVENLIK_IHLALI_XXE and GUVENLIK_IHLALI_XML_D
   assert.equal(analyzed.storyId, 'u42');
   assert.equal(analyzed.fullText, 'İstanbul & İzmir');
 });
+
+test('Malformed tags, unclosed quotes, unknown <! declarations, and unmatched closing tags fail closed across XML and DOCX gates', () => {
+  // Malformed opening tags, unclosed quotes (including trailing XXE/depth payloads), dangling '<', unclosed/unmatched closing tags, boolean attributes
+  const syntaxInvalidCases: Array<[string, string]> = [
+    ['unclosed opening tag', '<root><child attr="1"'],
+    ['unclosed attribute quote', '<root><child attr="unterminated>ok</child></root>'],
+    [
+      'unclosed attribute quote hiding trailing DOCTYPE',
+      '<root attr="unterminated><!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><a/>',
+    ],
+    [
+      'unclosed attribute quote hiding trailing deep nesting',
+      `<root attr="unterminated>${buildDeepXml(DEFAULT_MAX_XML_DEPTH + 10)}`,
+    ],
+    ['dangling lt at EOF', '<root/><'],
+    ['unclosed closing tag', '<root></root'],
+    ['unmatched closing tag', '<root></other></root>'],
+    ['leading unmatched closing tag', '</extra><root/>'],
+    ['missing closing tag at EOF', '<root><child>text</root>'],
+    ['boolean attribute disallowed', '<root flag/>'],
+    ['unknown <!NOTATION declaration', '<!NOTATION gif SYSTEM "image/gif"><root/>'],
+    ['unknown <!FOO declaration', '<!FOO bar><root/>'],
+    ['conditional marked section', '<![INCLUDE[<root/>]]>'],
+    ['unknown <! declaration wrapping nested DOCTYPE', '<!UNKNOWN <!DOCTYPE x>><root/>'],
+    ['unknown <! declaration wrapping nested ENTITY', '<!FOO <!ENTITY e "boom">><root/>'],
+    ['stray ampersand before root element', '&<root/>'],
+    ['mismatched closing tag after bare ampersand', '<root>A & B<a><b></a></root>'],
+  ];
+
+  for (const [label, payload] of syntaxInvalidCases) {
+    assert.throws(
+      () => validateXmlSecurity(payload, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `validateXmlSecurity must reject ${label} with GUVENLIK_IHLALI_XML_SYNTAX`,
+    );
+    assert.throws(
+      () => parseSafeXml(payload, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `parseSafeXml must reject ${label} with GUVENLIK_IHLALI_XML_SYNTAX`,
+    );
+    assert.throws(
+      () => parseSafeDocxXml(payload, `${label}.xml`),
+      /GUVENLIK_IHLALI_XML_SYNTAX/,
+      `parseSafeDocxXml must reject ${label} with GUVENLIK_IHLALI_XML_SYNTAX`,
+    );
+  }
+
+  // Forbidden DTD keywords still fail closed with GUVENLIK_IHLALI_XXE before XMLValidator runs
+  for (const [label, payload] of [
+    ['DOCTYPE', '<!DOCTYPE root><root/>'],
+    ['ENTITY', '<!ENTITY x "y"><root/>'],
+    ['ELEMENT', '<!ELEMENT root ANY><root/>'],
+    ['ATTLIST', '<!ATTLIST root id ID #IMPLIED><root/>'],
+  ] as const) {
+    assert.throws(
+      () => validateXmlSecurity(payload, `${label}.xml`),
+      /GUVENLIK_IHLALI_XXE/,
+      `validateXmlSecurity must reject ${label} with GUVENLIK_IHLALI_XXE`,
+    );
+  }
+
+  // Deeply nested XML with interleaved unmatched closing tags cannot bypass the gate
+  const interleavedDeep = `${'<a><b></bogus>'.repeat(DEFAULT_MAX_XML_DEPTH + 10)}<leaf/>${'</b></a>'.repeat(DEFAULT_MAX_XML_DEPTH + 10)}`;
+  assert.throws(
+    () => validateXmlSecurity(interleavedDeep, 'interleaved-unmatched.xml'),
+    /GUVENLIK_IHLALI_XML_(?:DEPTH|SYNTAX)/,
+  );
+  assert.throws(
+    () => parseSafeDocxXml(interleavedDeep, 'interleaved-unmatched.xml'),
+    /GUVENLIK_IHLALI_XML_(?:DEPTH|SYNTAX)/,
+  );
+
+  // Depth limit still fails closed with GUVENLIK_IHLALI_XML_DEPTH before XMLValidator runs
+  const deepWithMalformedTail = `${'<a>'.repeat(DEFAULT_MAX_XML_DEPTH + 5)}<broken`;
+  assert.throws(
+    () => validateXmlSecurity(deepWithMalformedTail, 'deep-malformed-tail.xml'),
+    /GUVENLIK_IHLALI_XML_DEPTH/,
+  );
+});

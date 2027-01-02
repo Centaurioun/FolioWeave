@@ -1,4 +1,4 @@
-import { XMLParser, type EntityDecoderOptions, type X2jOptions } from 'fast-xml-parser';
+import { XMLParser, XMLValidator, type EntityDecoderOptions, type X2jOptions } from 'fast-xml-parser';
 import {
   decodeRawXmlBuffer,
   validateDeclaredXmlEncoding,
@@ -188,8 +188,9 @@ function scanBangConstruct(xmlText: string, lt: number, entryPath: string): numb
     return findDelimitedEnd(xmlText, lt + 9, ']]>', 'GUVENLIK_IHLALI_XML_SYNTAX', entryPath);
   }
   assertNoForbiddenDtdKeyword(xmlText, lt, entryPath);
-  const declEnd = xmlText.indexOf('>', lt + 2);
-  return declEnd === -1 ? -1 : declEnd + 1;
+  throw new Error(
+    `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde desteklenmeyen veya geçersiz XML bildirimi tespit edildi.`,
+  );
 }
 
 function scanOpeningOrSelfClosingTag(
@@ -249,7 +250,7 @@ function stepTagDepthScan(params: {
 
   if (nextCode === 0x21) {
     const nextIndex = scanBangConstruct(xmlText, lt, entryPath);
-    return nextIndex === -1 ? null : { nextIndex, nextDepth: depth };
+    return { nextIndex, nextDepth: depth };
   }
   if (nextCode === 0x3f || nextCode === 0x2f) {
     return stepClosingOrPiTag(xmlText, lt, nextCode, depth, entryPath);
@@ -267,6 +268,27 @@ function stepTagDepthScan(params: {
   return { nextIndex: tagScan.nextIndex, nextDepth: tagScan.isSelfClosing ? depth : effectiveDepth };
 }
 
+function validateWellFormedXml(xmlText: string, entryPath: string): void {
+  let validationResult = XMLValidator.validate(xmlText, { allowBooleanAttributes: false });
+  if (
+    validationResult !== true &&
+    validationResult.err?.code === 'InvalidChar' &&
+    validationResult.err.msg === "char '&' is not expected."
+  ) {
+    validationResult = XMLValidator.validate(xmlText.replaceAll('&', '&amp;'), {
+      allowBooleanAttributes: false,
+    });
+  }
+  if (validationResult !== true) {
+    const detail = validationResult.err
+      ? `${validationResult.err.code} (line ${validationResult.err.line}, col ${validationResult.err.col}): ${validationResult.err.msg}`
+      : 'malformed XML syntax';
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" geçersiz (malformed) XML yapısı içeriyor: ${detail}`,
+    );
+  }
+}
+
 function validateXmlStructureAndDepth(
   xmlText: string,
   entryPath: string,
@@ -280,12 +302,23 @@ function validateXmlStructureAndDepth(
 
   while (i < len) {
     const lt = xmlText.indexOf('<', i);
-    if (lt === -1 || lt + 1 >= len) break;
+    if (lt === -1) break;
+    if (lt + 1 >= len) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış (malformed) XML etiketi tespit edildi.`,
+      );
+    }
     const step = stepTagDepthScan({ xmlText, lt, depth, maxDepth, entryPath });
-    if (!step) break;
+    if (!step) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde bozuk (malformed) veya kapatılmamış XML etiketi tespit edildi.`,
+      );
+    }
     depth = step.nextDepth;
     i = step.nextIndex;
   }
+
+  validateWellFormedXml(xmlText, entryPath);
   return maxDepth;
 }
 
