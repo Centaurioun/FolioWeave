@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { link, lstat, open, readdir, realpath, rm, unlink } from 'node:fs/promises';
+import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import JSZip from 'jszip';
 import { z } from 'zod';
 import { fingerprint } from '../agent-proposal-store.ts';
+import { fencedLinkNewFile } from '../fenced-persistence.ts';
+import { assertWriterFencePolicy, type WriterFencePolicy } from '../writer-authority.ts';
 import { includePackageAsset, isValidLinkMtimeMs, readBounded, sha256Hex, verifyArtifactDigestAndSize } from './delivery-files.ts';
 import type { NativeStageRecord } from './neon106/native-run-stages.ts';
 import { restoreDelivery, type PackageEntry } from './restore-delivery.ts';
@@ -194,26 +196,19 @@ async function verifyLinkDirectory(dir: string, links: readonly NativeDraftLink[
   }
 }
 
-async function publishArchive(dir: string, bytes: Buffer, sha256: string) {
+async function publishArchive(dir: string, bytes: Buffer, sha256: string, fencePolicy: WriterFencePolicy) {
   const path = join(dir, `draft-${sha256}.zip`);
   const temp = join(dir, '.' + randomUUID());
-  const fd = await open(temp, 'wx', 0o600);
-  try {
-    try {
-      await fd.writeFile(bytes);
-      await fd.sync();
-    } finally {
-      await fd.close();
-    }
-    // link() publishes a complete archive without ever replacing an existing file.
-    try {
-      await link(temp, path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-  } finally {
-    await unlink(temp);
-  }
+  // fencedLinkNewFile publishes a complete archive without ever replacing an existing file.
+  await fencedLinkNewFile({
+    targetPath: path,
+    tempPath: temp,
+    content: bytes,
+    directoryPath: dir,
+    fencePolicy,
+    mode: 0o600,
+    ignoreEexist: true,
+  });
   if (((await lstat(path)).mode & 0o077) !== 0) throw new Error('NATIVE_DRAFT_ARCHIVE_UNSAFE');
   const stored = await readBounded({ path, limit: bytes.length });
   verifyArtifactDigestAndSize({ bytes: stored, sha256, size: bytes.length });
@@ -226,7 +221,9 @@ export async function writeNativeDraftDelivery(input: {
   proof: NativeStageRecord;
   links: readonly NativeDraftLink[];
   placementNames: readonly string[];
+  fencePolicy: WriterFencePolicy;
 }) {
+  assertWriterFencePolicy(input.fencePolicy);
   const runRef = hash.parse(input.runRef);
   const dir = join(await realpath(input.root), '.local', 'artifacts', 'publishing', 'run-' + runRef.slice(0, 16));
   await assertPrivateDirectory(dir);
@@ -260,7 +257,7 @@ export async function writeNativeDraftDelivery(input: {
   await assertPrivateDirectory(dir);
   await verifyLinkDirectory(dir, links);
   const sha256 = sha256Hex(bytes);
-  const path = await publishArchive(dir, bytes, sha256);
+  const path = await publishArchive(dir, bytes, sha256, input.fencePolicy);
   return {
     path, sha256, manifestSha256, sizeBytes: bytes.length, verifiedEntries, datedLinks,
     placementCount: input.placementNames.length, placementInventoryVerified: true, ...draftClaims,

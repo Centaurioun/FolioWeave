@@ -1,7 +1,11 @@
 import path from 'node:path';
 import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
 import { ProjectRepository } from '../repository.ts';
-import { tryAcquireProjectWriterLease } from '../writer-authority.ts';
+import {
+  getLeaseWriterFenceToken,
+  tryAcquireProjectWriterLease,
+  type WriterFencePolicy,
+} from '../writer-authority.ts';
 import { IssueError } from './issue.ts';
 import { savedRecipe } from './run.ts';
 import { currentNativeProof, type NativeStageRecord } from './neon106/native-run-stages.ts';
@@ -21,7 +25,12 @@ function requireCompleteInventory(proof: NativeStageRecord, placements: number) 
   }
 }
 
-async function packageCurrentProof(root: string, selection: RunSelectionData, expected: Expected) {
+async function packageCurrentProof(
+  root: string,
+  selection: RunSelectionData,
+  expected: Expected,
+  fencePolicy: WriterFencePolicy,
+) {
   const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await repo.ensureInitialized();
   const resolved = await resolveNativeRun(root, repo, selection);
@@ -37,7 +46,7 @@ async function packageCurrentProof(root: string, selection: RunSelectionData, ex
   requireCompleteInventory(proof, inventory.placements);
   if (inventory.digest !== proof.draftLinksSha256) throw new IssueError('NATIVE_DRAFT_LINK_CHANGED');
   return writeNativeDraftDelivery({
-    root, runRef: selection.runRef, proof, links: inventory.links, placementNames: inventory.placementNames,
+    root, runRef: selection.runRef, proof, links: inventory.links, placementNames: inventory.placementNames, fencePolicy,
   });
 }
 
@@ -46,7 +55,8 @@ export async function packageNativeDraft(root: string, selection: RunSelectionDa
   const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
   if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
   try {
-    return await packageCurrentProof(root, selection, expected);
+    const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease.lease) };
+    return await packageCurrentProof(root, selection, expected, fencePolicy);
   } catch (error) {
     if (error instanceof IssueError) throw error;
     throw new IssueError('NATIVE_DRAFT_PACKAGE_UNAVAILABLE');
