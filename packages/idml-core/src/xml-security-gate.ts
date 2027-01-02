@@ -6,6 +6,7 @@ import {
   type DecodedXmlBuffer,
   type SupportedXmlEncoding,
 } from './xml-encoding-gate.ts';
+import { tokenizeAndValidateXmlStructure } from './xml-tokenizer.ts';
 
 export type { DecodedXmlBuffer, SupportedXmlEncoding };
 
@@ -116,25 +117,8 @@ export interface SafeXmlParser {
   ): T;
 }
 
-const FORBIDDEN_DTD_KEYWORDS = new Set(['DOCTYPE', 'ENTITY', 'ELEMENT', 'ATTLIST']);
 const statelessParserCache = new Map<string, XMLParser>();
 const entityDecoderParserCache = new WeakMap<EntityDecoderOptions, Map<string, XMLParser>>();
-
-function isAsciiWhitespace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
-}
-
-function isAsciiLetter(code: number): boolean {
-  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-}
-
-function isAsciiWordChar(code: number): boolean {
-  return isAsciiLetter(code) || (code >= 0x30 && code <= 0x39) || code === 0x5f || code === 0x2d;
-}
-
-function isTagNameStartChar(code: number): boolean {
-  return isAsciiLetter(code) || code === 0x5f || code === 0x3a || code >= 0x80;
-}
 
 export function detectAndDecodeXmlBuffer(
   input: Buffer | Uint8Array,
@@ -149,124 +133,6 @@ export function detectAndDecodeXmlBuffer(
   return { text, encoding };
 }
 
-function assertNoForbiddenDtdKeyword(xmlText: string, lt: number, entryPath: string): void {
-  const len = xmlText.length;
-  let kwStart = lt + 2;
-  while (kwStart < len && isAsciiWhitespace(xmlText.charCodeAt(kwStart))) kwStart += 1;
-  let kwEnd = kwStart;
-  while (kwEnd < len && isAsciiLetter(xmlText.charCodeAt(kwEnd))) kwEnd += 1;
-  if (kwEnd <= kwStart) return;
-
-  const keyword = xmlText.slice(kwStart, kwEnd).toUpperCase();
-  const boundaryOk = kwEnd >= len || !isAsciiWordChar(xmlText.charCodeAt(kwEnd));
-  if (boundaryOk && FORBIDDEN_DTD_KEYWORDS.has(keyword)) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi.`,
-    );
-  }
-}
-
-function findDelimitedEnd(
-  xmlText: string,
-  startIndex: number,
-  delimiter: string,
-  errorPrefix: string,
-  entryPath: string,
-): number {
-  const end = xmlText.indexOf(delimiter, startIndex);
-  if (end === -1) {
-    throw new Error(`${errorPrefix}: "${entryPath}" içinde kapatılmamış bölüm tespit edildi.`);
-  }
-  return end + delimiter.length;
-}
-
-function scanBangConstruct(xmlText: string, lt: number, entryPath: string): number {
-  if (xmlText.startsWith('<!--', lt)) {
-    return findDelimitedEnd(xmlText, lt + 4, '-->', 'GUVENLIK_IHLALI_XML_SYNTAX', entryPath);
-  }
-  if (xmlText.startsWith('<![CDATA[', lt)) {
-    return findDelimitedEnd(xmlText, lt + 9, ']]>', 'GUVENLIK_IHLALI_XML_SYNTAX', entryPath);
-  }
-  assertNoForbiddenDtdKeyword(xmlText, lt, entryPath);
-  const declEnd = xmlText.indexOf('>', lt + 2);
-  return declEnd === -1 ? -1 : declEnd + 1;
-}
-
-function scanOpeningOrSelfClosingTag(
-  xmlText: string,
-  lt: number,
-  nextCode: number,
-): { nextIndex: number; isSelfClosing: boolean } | null {
-  const len = xmlText.length;
-  let j = lt + 2;
-  let quote = 0;
-  let lastNonWsOutsideQuote = nextCode;
-
-  while (j < len) {
-    const ch = xmlText.charCodeAt(j);
-    if (quote !== 0) {
-      if (ch === quote) quote = 0;
-    } else if (ch === 0x22 || ch === 0x27) {
-      quote = ch;
-      lastNonWsOutsideQuote = ch;
-    } else if (ch === 0x3e) {
-      return { nextIndex: j + 1, isSelfClosing: lastNonWsOutsideQuote === 0x2f };
-    } else if (!isAsciiWhitespace(ch)) {
-      lastNonWsOutsideQuote = ch;
-    }
-    j += 1;
-  }
-  return null;
-}
-
-function stepClosingOrPiTag(
-  xmlText: string,
-  lt: number,
-  nextCode: number,
-  depth: number,
-  entryPath: string,
-): { nextIndex: number; nextDepth: number } | null {
-  if (nextCode === 0x3f) {
-    const end = xmlText.indexOf('?>', lt + 2);
-    if (end === -1) {
-      throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" içinde kapatılmamış XML işleme yönergesi tespit edildi.`);
-    }
-    return { nextIndex: end + 2, nextDepth: depth };
-  }
-  const end = xmlText.indexOf('>', lt + 2);
-  return end === -1 ? null : { nextIndex: end + 1, nextDepth: depth > 0 ? depth - 1 : 0 };
-}
-
-function stepTagDepthScan(params: {
-  xmlText: string;
-  lt: number;
-  depth: number;
-  maxDepth: number;
-  entryPath: string;
-}): { nextIndex: number; nextDepth: number } | null {
-  const { xmlText, lt, depth, maxDepth, entryPath } = params;
-  const nextCode = xmlText.charCodeAt(lt + 1);
-
-  if (nextCode === 0x21) {
-    const nextIndex = scanBangConstruct(xmlText, lt, entryPath);
-    return nextIndex === -1 ? null : { nextIndex, nextDepth: depth };
-  }
-  if (nextCode === 0x3f || nextCode === 0x2f) {
-    return stepClosingOrPiTag(xmlText, lt, nextCode, depth, entryPath);
-  }
-  if (!isTagNameStartChar(nextCode)) return { nextIndex: lt + 1, nextDepth: depth };
-
-  const tagScan = scanOpeningOrSelfClosingTag(xmlText, lt, nextCode);
-  if (!tagScan) return null;
-  const effectiveDepth = depth + 1;
-  if (effectiveDepth > maxDepth) {
-    throw new Error(
-      `GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" XML iç içe geçme derinliği sınırını aştı (${effectiveDepth} > ${maxDepth}).`,
-    );
-  }
-  return { nextIndex: tagScan.nextIndex, nextDepth: tagScan.isSelfClosing ? depth : effectiveDepth };
-}
-
 function validateXmlStructureAndDepth(
   xmlText: string,
   entryPath: string,
@@ -274,18 +140,7 @@ function validateXmlStructureAndDepth(
 ): number {
   gateMetrics.structureScanCount += 1;
   const maxDepth = resolveXmlDepthLimit(options.maxDepth, entryPath);
-  const len = xmlText.length;
-  let depth = 0;
-  let i = 0;
-
-  while (i < len) {
-    const lt = xmlText.indexOf('<', i);
-    if (lt === -1 || lt + 1 >= len) break;
-    const step = stepTagDepthScan({ xmlText, lt, depth, maxDepth, entryPath });
-    if (!step) break;
-    depth = step.nextDepth;
-    i = step.nextIndex;
-  }
+  tokenizeAndValidateXmlStructure(xmlText, { entryPath, maxDepth });
   return maxDepth;
 }
 
