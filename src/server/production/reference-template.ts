@@ -4,8 +4,14 @@ import path from 'node:path';
 import {z} from 'zod';
 import {inspectIdmlBuffer} from '../../../packages/idml-core/src/index.ts';
 import {composeIdmlStories} from '../../../packages/idml-core/src/composer/index.ts';
+import type { AppleEventScriptRunner } from '../../../packages/native-bridge/src/appleevent-runner.ts';
 import {exportIdmlFromIndd} from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import {COORDINATED_HOST_LOCK_PATH, withDurableHostLock} from '../../../packages/native-bridge/src/durable-host-lock.ts';
+import {
+  getLeaseWriterFenceToken,
+  requireWriterFenceToken,
+  tryAcquireProjectWriterLease,
+} from '../writer-authority.ts';
 import {resolveStageRunner} from './neon106/native-stage-executor.ts';
 import {templateStorySlots, type TemplateStorySlot} from '../template-story-slots.ts';
 import {isContentsPlaceholder} from './native-contents-target.ts';
@@ -21,23 +27,60 @@ type Input = z.output<typeof PrepareReference>;
 export const fingerprint = (data:Buffer|string) => createHash('sha256').update(data).digest('hex');
 const inspect = (data:Buffer) => inspectIdmlBuffer(data,{fileId:'reference',fileName:'reference.idml'});
 
-export async function convertReference(data:Buffer, root:string, env:NodeJS.ProcessEnv, allowLaunch:boolean) {
-  const {runner,hostIdentity} = await resolveStageRunner({root,options:{env,allowLaunch}});
-  const runDir=await mkdtemp(path.join(root,'reference-'));
-  const sourceInddPath=path.join(runDir,'source.indd');
-  const destinationIdmlPath=path.join(runDir,'reference.idml');
-  await writeFile(sourceInddPath,data,{flag:'wx',mode:0o600});
-  const receipt=await withDurableHostLock(randomUUID(), lock =>
-    exportIdmlFromIndd({sourceInddPath,destinationIdmlPath,runDir,runner:async request=>{
-      await lock.transitionState('dispatched',{step:request.stepName});
-      const result=await runner(request);
-      await lock.transitionState('response-received');
-      return result;
-    }}),{hostIdentity,lockFilePath:COORDINATED_HOST_LOCK_PATH});
-  const output=await readFile(destinationIdmlPath);
-  if(receipt.exportedIdmlSha256!==fingerprint(output)||receipt.sourceInddSha256!==fingerprint(data)) throw Error('REFERENCE_CHANGED');
-  await rm(runDir,{recursive:true});
-  return output;
+export type ConvertReferenceOptions = {
+  runner?: AppleEventScriptRunner;
+  syntheticHostLockPath?: string;
+  onBeforeWrite?: () => void | Promise<void>;
+};
+
+export async function convertReference(
+  data: Buffer,
+  root: string,
+  env: NodeJS.ProcessEnv,
+  allowLaunch: boolean,
+  options?: ConvertReferenceOptions,
+) {
+  const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
+  if (!lease.acquired) throw Error('WORKSPACE_WRITER_BUSY');
+  const fenceToken = getLeaseWriterFenceToken(lease.lease);
+  let runDir: string | undefined;
+  try {
+    const {runner, hostIdentity} = await resolveStageRunner({
+      root,
+      options: {env, allowLaunch, runner: options?.runner},
+    });
+    requireWriterFenceToken(fenceToken);
+    runDir = await mkdtemp(path.join(root, 'reference-'));
+    const sourceInddPath = path.join(runDir, 'source.indd');
+    const destinationIdmlPath = path.join(runDir, 'reference.idml');
+    await options?.onBeforeWrite?.();
+    requireWriterFenceToken(fenceToken);
+    await writeFile(sourceInddPath, data, {flag: 'wx', mode: 0o600});
+    const receipt = await withDurableHostLock(randomUUID(), lock =>
+      exportIdmlFromIndd({
+        sourceInddPath,
+        destinationIdmlPath,
+        runDir: runDir!,
+        runner: async request => {
+          await lock.transitionState('dispatched', {step: request.stepName});
+          const result = await runner(request);
+          await lock.transitionState('response-received');
+          return result;
+        },
+      }), {hostIdentity, lockFilePath: options?.syntheticHostLockPath ?? COORDINATED_HOST_LOCK_PATH});
+    requireWriterFenceToken(fenceToken);
+    const output = await readFile(destinationIdmlPath);
+    if (receipt.exportedIdmlSha256 !== fingerprint(output) || receipt.sourceInddSha256 !== fingerprint(data)) {
+      throw Error('REFERENCE_CHANGED');
+    }
+    return output;
+  } finally {
+    try {
+      if (runDir) await rm(runDir, {recursive: true, force: true});
+    } finally {
+      await lease.lease.release();
+    }
+  }
 }
 
 function contentsHint(slot:TemplateStorySlot) {

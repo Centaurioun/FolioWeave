@@ -1,7 +1,12 @@
 import path from 'node:path';
 import { isExplicitAutoLocalMode } from '../mcp/standalone-auto-writer.ts';
 import { ProjectRepository } from '../repository.ts';
-import { tryAcquireProjectWriterLease } from '../writer-authority.ts';
+import {
+  getLeaseWriterFenceToken,
+  isProjectWriterAuthorityError,
+  tryAcquireProjectWriterLease,
+  type WriterFencePolicy,
+} from '../writer-authority.ts';
 import { IssueError } from './issue.ts';
 import { savedRecipe } from './run.ts';
 import { currentNativeProof, type NativeStageRecord } from './neon106/native-run-stages.ts';
@@ -12,6 +17,7 @@ import { writeNativeDraftDelivery } from './native-draft-delivery.ts';
 import { inspectDraftLinks } from './native-draft-links.ts';
 
 type Expected = { expectedPdfSha256: string; expectedInddSha256: string };
+type PackageHooks = { onBeforeLink?: () => void | Promise<void> };
 
 function requireCompleteInventory(proof: NativeStageRecord, placements: number) {
   // A pre-save inspection cannot establish where the reopened derivative resolved its links.
@@ -21,7 +27,13 @@ function requireCompleteInventory(proof: NativeStageRecord, placements: number) 
   }
 }
 
-async function packageCurrentProof(root: string, selection: RunSelectionData, expected: Expected) {
+async function packageCurrentProof(
+  root: string,
+  selection: RunSelectionData,
+  expected: Expected,
+  fencePolicy: WriterFencePolicy,
+  hooks?: PackageHooks,
+) {
   const repo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
   await repo.ensureInitialized();
   const resolved = await resolveNativeRun(root, repo, selection);
@@ -37,18 +49,32 @@ async function packageCurrentProof(root: string, selection: RunSelectionData, ex
   requireCompleteInventory(proof, inventory.placements);
   if (inventory.digest !== proof.draftLinksSha256) throw new IssueError('NATIVE_DRAFT_LINK_CHANGED');
   return writeNativeDraftDelivery({
-    root, runRef: selection.runRef, proof, links: inventory.links, placementNames: inventory.placementNames,
+    root,
+    runRef: selection.runRef,
+    proof,
+    links: inventory.links,
+    placementNames: inventory.placementNames,
+    fencePolicy,
+    onBeforeLink: hooks?.onBeforeLink,
   });
 }
 
-export async function packageNativeDraft(root: string, selection: RunSelectionData, expected: Expected, env: NodeJS.ProcessEnv) {
+export async function packageNativeDraft(
+  root: string,
+  selection: RunSelectionData,
+  expected: Expected,
+  env: NodeJS.ProcessEnv,
+  hooks?: PackageHooks,
+) {
   if (!isExplicitAutoLocalMode(env)) throw new IssueError('NATIVE_DRAFT_AUTOMATIC_LOCAL_REQUIRED');
   const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
   if (!lease.acquired) throw new IssueError('WORKSPACE_WRITER_BUSY');
   try {
-    return await packageCurrentProof(root, selection, expected);
+    const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease.lease) };
+    return await packageCurrentProof(root, selection, expected, fencePolicy, hooks);
   } catch (error) {
     if (error instanceof IssueError) throw error;
+    if (isProjectWriterAuthorityError(error)) throw new IssueError(error.message);
     throw new IssueError('NATIVE_DRAFT_PACKAGE_UNAVAILABLE');
   } finally {
     await lease.lease.release();
