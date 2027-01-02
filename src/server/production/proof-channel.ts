@@ -1,5 +1,6 @@
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
-import { chmod, lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
+import { rmdirSync, unlinkSync } from 'node:fs';
+import { chmod, lstat, mkdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { randomBytes, createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { fingerprint } from '../agent-proposal-store.ts';
@@ -46,8 +47,23 @@ function authenticate(grant: string, domain: 'request' | 'response', message: un
   return { nonce, data: JSON.parse(payload) as unknown };
 }
 
-const active = new Map<string, { actor: string; stop: () => void }>();
 const dir = (grant: string) => '/tmp/fw-proof-' + fingerprint(ProofGrant.parse(grant)).slice(0, 48);
+
+async function removeProofFolder(folder: string): Promise<void> {
+  await unlink(folder + '/p').catch(() => {});
+  await rmdir(folder).catch(() => {});
+}
+
+function removeProofFolderSync(folder: string): void {
+  try { unlinkSync(folder + '/p'); } catch {}
+  try { rmdirSync(folder); } catch {}
+}
+
+interface ActiveProofChannel {
+  readonly actor: string;
+  readonly stop: () => Promise<void>;
+  readonly stopSync: () => void;
+}
 
 function receive(socket: Socket, limit: number): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -132,79 +148,144 @@ async function listenAndSecureProofServer(
 
 // A paired browser gives one local agent temporary access to one verified output.
 // No credentials, workspace paths or user-provided filenames cross this channel.
-export async function shareProof(
+export class ProofChannelRegistry {
+  private readonly active = new Map<string, ActiveProofChannel>();
+
+  get size(): number {
+    return this.active.size;
+  }
+
+  async shareProof(
+    root: string,
+    actor: string,
+    allowPages: boolean,
+    valid: () => boolean,
+    load: (query: Query) => Promise<unknown>,
+  ) {
+    if (this.active.size >= 8 || !valid()) throw new Error('PROOF_SHARE_UNAVAILABLE');
+    const grant = randomBytes(24).toString('hex');
+    const folder = dir(grant);
+    const workspace = fingerprint(await realpath(root));
+    const expiresAt = Date.now() + 600000;
+    let busy = false;
+    let remaining = 120;
+    let revoked = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopPromise: Promise<void> | undefined;
+    const sockets = new Set<Socket>();
+    const used = new Set<string>();
+    const allowed = () => {
+      if (revoked || Date.now() >= expiresAt) return false;
+      return valid();
+    };
+    const canAccept = () => {
+      if (busy || remaining <= 0) return false;
+      return allowed();
+    };
+    const session: ProofSessionContext = {
+      grant,
+      workspace,
+      allowPages,
+      expiresAt,
+      used,
+      allowed,
+      load,
+      consumeRequest: () => { remaining--; },
+    };
+    const server = createServer({ allowHalfOpen: true }, (socket) => {
+      socket.on('error', () => socket.destroy());
+      if (!canAccept()) return socket.destroy();
+      busy = true;
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
+      void (async () => {
+        try {
+          await handleProofConnection(socket, session);
+        } catch {
+          socket.destroy();
+        } finally {
+          busy = false;
+        }
+      })();
+    });
+    const clearExpiryTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const destroySockets = () => {
+      for (const socket of sockets) socket.destroy();
+      sockets.clear();
+    };
+    const stop = (): Promise<void> => {
+      if (stopPromise) return stopPromise;
+      const alreadyRevoked = revoked;
+      revoked = true;
+      clearExpiryTimer();
+      this.active.delete(grant);
+      destroySockets();
+      if (alreadyRevoked) return Promise.resolve();
+      stopPromise = new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }).then(() => removeProofFolder(folder));
+      return stopPromise;
+    };
+    const stopSync = (): void => {
+      revoked = true;
+      clearExpiryTimer();
+      this.active.delete(grant);
+      destroySockets();
+      try { server.close(); } catch {}
+      removeProofFolderSync(folder);
+    };
+    await mkdir(folder, { mode: 0o700 });
+    this.active.set(grant, { actor, stop, stopSync });
+    try {
+      await listenAndSecureProofServer(server, folder, () => { void stop(); }, allowed);
+      timer = setTimeout(() => { void stop(); }, 600000);
+      timer.unref();
+      return { grant, expiresAt, allowPages };
+    } catch (e) {
+      await stop();
+      throw e;
+    }
+  }
+
+  revokeProof(actor: string, grant: string): void {
+    const entry = this.active.get(grant);
+    if (entry?.actor === actor) void entry.stop();
+  }
+
+  async closeAll(): Promise<void> {
+    const entries = [...this.active.values()];
+    await Promise.all(entries.map((entry) => entry.stop()));
+  }
+
+  closeAllSync(): void {
+    const entries = [...this.active.values()];
+    for (const entry of entries) entry.stopSync();
+  }
+}
+
+export function createProofChannelRegistry(): ProofChannelRegistry {
+  return new ProofChannelRegistry();
+}
+
+const defaultProofChannels = createProofChannelRegistry();
+
+export function shareProof(
   root: string,
   actor: string,
   allowPages: boolean,
   valid: () => boolean,
   load: (query: Query) => Promise<unknown>,
 ) {
-  if (active.size >= 8 || !valid()) throw new Error('PROOF_SHARE_UNAVAILABLE');
-  const grant = randomBytes(24).toString('hex');
-  const folder = dir(grant);
-  const workspace = fingerprint(await realpath(root));
-  const expiresAt = Date.now() + 600000;
-  let busy = false;
-  let remaining = 120;
-  let revoked = false;
-  const sockets = new Set<Socket>();
-  const used = new Set<string>();
-  const allowed = () => {
-    if (revoked || Date.now() >= expiresAt) return false;
-    return valid();
-  };
-  const canAccept = () => {
-    if (busy || remaining <= 0) return false;
-    return allowed();
-  };
-  const session: ProofSessionContext = {
-    grant,
-    workspace,
-    allowPages,
-    expiresAt,
-    used,
-    allowed,
-    load,
-    consumeRequest: () => { remaining--; },
-  };
-  const server = createServer({ allowHalfOpen: true }, (socket) => {
-    socket.on('error', () => socket.destroy());
-    if (!canAccept()) return socket.destroy();
-    busy = true;
-    sockets.add(socket);
-    socket.once('close', () => sockets.delete(socket));
-    void (async () => {
-      try {
-        await handleProofConnection(socket, session);
-      } catch {
-        socket.destroy();
-      } finally {
-        busy = false;
-      }
-    })();
-  });
-  const stop = () => {
-    if (revoked) return;
-    revoked = true;
-    active.delete(grant);
-    for (const socket of sockets) socket.destroy();
-    server.close(() => void rmdir(folder).catch(() => {}));
-  };
-  await mkdir(folder, { mode: 0o700 });
-  try {
-    await listenAndSecureProofServer(server, folder, stop, allowed);
-    active.set(grant, { actor, stop });
-    setTimeout(stop, 600000).unref();
-    return { grant, expiresAt, allowPages };
-  } catch (e) {
-    stop();
-    throw e;
-  }
+  return defaultProofChannels.shareProof(root, actor, allowPages, valid, load);
 }
 
 export function revokeProof(actor: string, grant: string) {
-  const entry = active.get(grant);
-  if (entry?.actor === actor) entry.stop();
+  defaultProofChannels.revokeProof(actor, grant);
 }
 
 async function assertSecureProofEndpoint(folder: string): Promise<void> {

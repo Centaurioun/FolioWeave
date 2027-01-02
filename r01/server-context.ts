@@ -19,6 +19,7 @@ import type { IssueCompositionService } from '../src/server/issue-composition-se
 import type { PreviewIssuePlanOptimizationOptions } from '../src/server/issue-plan-optimizer-preview.ts';
 import type { AIConsentGrants } from '../src/server/ai-consent.ts';
 import type { StoryFlowReviewService } from '../src/server/story-flow-service.ts';
+import type { ProofChannelRegistry } from '../src/server/production/proof-channel.ts';
 
 export const DOWNLOAD_CSP_HEADER = "default-src 'none'; sandbox";
 export const LOCAL_SERVER_HOST = '127.0.0.1' as const;
@@ -171,6 +172,7 @@ export interface ServerRouteContext {
   nativeDiscovery: NativeDiscoverySessionStore;
   storyFlowReviewService: StoryFlowReviewService;
   aiConsentGrants: AIConsentGrants;
+  proofChannels: ProofChannelRegistry;
   issueCompositionService: IssueCompositionService;
   dryRunAdapter: DryRunStructuralRendererAdapter;
   indesignAdapter: AdobeInDesignUxpRendererAdapter;
