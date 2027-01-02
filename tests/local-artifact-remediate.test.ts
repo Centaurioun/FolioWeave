@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -344,8 +344,9 @@ test('failed EXDEV copies unlink destPath and are not recorded, while valid EXDE
         throw createExdevError();
       },
       async onAfterExdevCopy({ sourcePath }) {
-        await rm(sourcePath);
-        await writeFile(sourcePath, tamperedBytes, { mode: 0o600 });
+        const replacementPath = path.join(root, 'replacement.blob');
+        await writeFile(replacementPath, tamperedBytes, { mode: 0o600 });
+        await rename(replacementPath, sourcePath);
       },
     }),
     /changed during quarantine copy/i,
