@@ -116,11 +116,12 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
         ? editorNativeScope(ctx, selection.data)
         : executionProjection(executionAuthorityRoot, await resolveExecutionDescriptor(ctx, value));
     },
-    openAuthority: () => {
+    openAuthority: (openOptions) => {
       if (ctx.restoreQuarantine) {
         throw new Error('EXECUTION_AUTHORITY_NOT_INITIALIZED');
       }
-      const receipts = approvalHmacKey
+      const readOnly = openOptions?.readOnly === true;
+      const receipts = !readOnly && approvalHmacKey
         ? createCoordinatedRecoveryReceipts({
             directory: path.join(executionAuthorityRoot, 'recovery-receipts'),
             key: Buffer.from(approvalHmacKey, 'utf8'),
@@ -129,9 +130,10 @@ export function registerExecutionAuthorityDomainRoutes(ctx: ServerRouteContext):
         : undefined;
       return openExecutionAuthority({
         dataRoot: executionAuthorityRoot,
+        ...(readOnly ? { readOnly: true } : {}),
         ...(receipts ? { recoveryVerifier: receipts.verifier, preIntentVerifier: receipts.preIntentVerifier } : {}),
         ...(options.now ? { now: options.now } : {}),
-        ...(writerFenceToken ? { fenceToken: writerFenceToken } : {}),
+        ...(!readOnly && writerFenceToken ? { fenceToken: writerFenceToken } : {}),
       });
     },
     execute: async (authority, input) => {

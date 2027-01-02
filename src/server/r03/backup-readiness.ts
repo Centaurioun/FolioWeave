@@ -17,7 +17,7 @@ export async function assertBackupReady(source: string) {
   if (state === 'absent') return;
   if (marker) throw Error('RESTORE_REPROVISION_REQUIRED');
   if (state !== 'present') throw Error('BACKUP_AUTHORITY_UNAVAILABLE');
-  const authority = openExecutionAuthority({dataRoot});
+  const authority = openExecutionAuthority({dataRoot, readOnly: true});
   try {
     if (authority.recoveryState().pending) throw Error('BACKUP_NATIVE_WORK_PENDING');
   } finally {

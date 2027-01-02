@@ -19,7 +19,7 @@ type Authority = ReturnType<typeof openExecutionAuthority>;
 export interface ExecutionAuthorityRouteDependencies {
   authenticate(req: Request): string | null | Promise<string | null>;
   resolveScope(input: unknown, actorId: string): Promise<unknown>;
-  openAuthority(): Authority;
+  openAuthority(options?: { readOnly?: boolean }): Authority;
   execute(authority: Authority, input: { runId: string; actorId: string; admissionId: string }): Promise<unknown>;
   now?: () => number;
   runWriterOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
@@ -77,7 +77,7 @@ export function registerExecutionAuthorityRoutes(app: Express, deps: ExecutionAu
         if (isMutatingAction) {
           deps.assertWritable?.();
         }
-        const authority = deps.openAuthority();
+        const authority = deps.openAuthority(isMutatingAction ? undefined : { readOnly: true });
         try {
           const result = await handle(authority, actorId, parsed.data as never);
           if (!res.headersSent && !res.destroyed) res.json(result);
