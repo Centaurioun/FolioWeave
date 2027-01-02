@@ -5,6 +5,9 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFil
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { initializeAutoModeAuthority } from '../r01/server-startup-helpers.ts';
 import { LocalArtifactStore } from '../src/server/artifact-store.ts';
 import { openExecutionAuthority } from '../src/server/execution-authority-store.ts';
 import {
@@ -19,7 +22,10 @@ import { NativeJobStore } from '../src/server/native-job-store.ts';
 import { encodeApprovalClaimEvent, ZERO_DIGEST } from '../src/server/r02/claim-journal-codec.ts';
 import { CLAIM_JOURNAL_FILENAME, CLAIM_WRITER_LOCK_FILENAME } from '../src/server/r02/claim-journal-io.ts';
 import { ProjectRepository } from '../src/server/repository.ts';
+import { executeStandaloneAutoDraft } from '../src/server/mcp/standalone-auto-writer.ts';
+import { startStdioMcpServer } from '../src/server/mcp/stdio.ts';
 import { createAppServer, listenLocalOnly } from '../server.ts';
+import { initializeWorkspaceOnDisk, parseSetupArgs, runSetup } from '../tools/setup-cli.ts';
 import { buildSyntheticDocxBuffer } from '../packages/fixtures/src/index.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
@@ -371,3 +377,132 @@ test('createAppServer enforces strict restore quarantine on read-write startup a
   assert.equal(postHealth.executionAuthorityProvisioned, true);
   assert.equal(postHealth.approvalKeyConfigured, true);
 });
+
+test('non-HTTP entrypoints enforce restore quarantine without mutating stores and preserve clean reprovisioning', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-non-http-quarantine-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot, project } = await buildQuiescedDataRoot(root);
+
+  const bundle = path.join(root, 'bundle');
+  await createApplicationBackup(dataRoot, bundle);
+  const restoredRoot = path.join(root, 'restored');
+  await restoreApplicationBackup(bundle, restoredRoot);
+
+  const workspacePath = path.join(restoredRoot, 'projects-v1', 'workspace-v1.json');
+  const workspaceBytesBefore = await readFile(workspacePath);
+  const initialMode = (await lstat(restoredRoot)).mode & 0o777;
+
+  // 1. setup-cli initializeWorkspaceOnDisk and runSetup abort with RESTORE_REPROVISION_REQUIRED before chmod or lease acquisition
+  await assert.rejects(
+    initializeWorkspaceOnDisk({
+      dataDir: restoredRoot,
+      mode: 'auto',
+      withSample: true,
+    }),
+    /RESTORE_REPROVISION_REQUIRED[\s\S]*tools\/local-backup\.ts reprovision-restored/,
+  );
+  const fakeHome = path.join(root, 'home');
+  await mkdir(fakeHome, { mode: 0o700 });
+  await assert.rejects(
+    runSetup(parseSetupArgs([
+      'setup',
+      '--home', fakeHome,
+      '--data-dir', restoredRoot,
+      '--client', 'none',
+      '--skip-build',
+      '--with-sample',
+      '--node', process.execPath,
+    ])),
+    /RESTORE_REPROVISION_REQUIRED[\s\S]*tools\/local-backup\.ts reprovision-restored/,
+  );
+  assert.equal(
+    (await lstat(restoredRoot)).mode & 0o777,
+    initialMode,
+    'initializeWorkspaceOnDisk and runSetup must not alter permissions on a quarantined root',
+  );
+
+  // 2. executeStandaloneAutoDraft fails closed with RESTORE_REPROVISION_REQUIRED before lease acquisition
+  await assert.rejects(
+    executeStandaloneAutoDraft(restoredRoot, 'req-quarantined-1', { FOLIOWEAVE_LOCAL_MODE: 'auto' }),
+    /RESTORE_REPROVISION_REQUIRED/,
+  );
+
+  // 3. Direct initializeAutoModeAuthority call without restoreQuarantine flag still refuses provisioning
+  await chmod(restoredRoot, 0o700);
+  const leasedRepo = await createLeasedTestProjectRepository(restoredRoot);
+  try {
+    const key = await initializeAutoModeAuthority({
+      dataRoot: restoredRoot,
+      executionAuthorityRoot: path.join(restoredRoot, 'execution-authority-v1'),
+      explicitAuthorityRoot: false,
+      automaticLocal: true,
+      readOnly: false,
+      repository: leasedRepo,
+    });
+    assert.equal(key, undefined, 'initializeAutoModeAuthority must return undefined on a quarantined root');
+  } finally {
+    await releaseLeasedTestProjectRepository(leasedRepo);
+  }
+
+  // 4. startStdioMcpServer downgrades to strictly read-only even when FOLIOWEAVE_AGENT_PROPOSALS=1 and auto mode are set
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const session = await startStdioMcpServer({
+    env: {
+      FOLIOWEAVE_DATA_DIR: restoredRoot,
+      FOLIOWEAVE_AGENT_PROPOSALS: '1',
+      FOLIOWEAVE_LOCAL_MODE: 'auto',
+    },
+    transport: serverTransport,
+  });
+  const client = new Client({ name: 'quarantine-stdio-test', version: '1.0.0' });
+  await client.connect(clientTransport);
+  t.after(async () => {
+    await client.close();
+    await session.server.close();
+  });
+
+  const { tools } = await client.listTools();
+  assert.ok(tools.some((tool) => tool.name === 'list_projects'));
+  assert.ok(tools.some((tool) => tool.name === 'get_project_overview'));
+  for (const tool of tools) {
+    assert.equal(
+      tool.annotations?.readOnlyHint,
+      true,
+      `quarantined STDIO MCP must only register read-only tools (found ${tool.name})`,
+    );
+  }
+  assert.equal(
+    tools.some((tool) => tool.name.startsWith('propose_')),
+    false,
+    'quarantined STDIO MCP must not register proposal write tools',
+  );
+
+  const listResult = await client.callTool({ name: 'list_projects', arguments: {} });
+  assert.ok(!listResult.isError);
+  const listedText = (listResult.content as Array<{ text: string }>)[0]?.text ?? '';
+  assert.ok(listedText.includes(project.projectId));
+
+  await client.close();
+  await session.server.close();
+
+  // 5. Verify zero writes occurred to protected stores or authority files while quarantined
+  assert.deepEqual(
+    await readFile(workspacePath),
+    workspaceBytesBefore,
+    'projects-v1/workspace-v1.json must remain untouched while quarantined',
+  );
+  const entriesAfterNonHttpCalls = await readdir(restoredRoot);
+  assert.equal(entriesAfterNonHttpCalls.includes('execution-authority-v1'), false);
+  assert.equal(entriesAfterNonHttpCalls.includes('native-approval-hmac.key'), false);
+  assert.equal(entriesAfterNonHttpCalls.includes('agent-proposals-v1'), false);
+  assert.equal(
+    entriesAfterNonHttpCalls.some((name) => name.startsWith('approval-records-restored-')),
+    false,
+  );
+
+  // 6. Offline completeRestoreReprovision succeeds cleanly after all attempted non-HTTP calls
+  const reprovision = await completeRestoreReprovision(restoredRoot, { initializeIfMissing: true });
+  assert.equal(reprovision.markerRemoved, true);
+  await assert.rejects(lstat(path.join(restoredRoot, 'application-restore-state-v1.json')), { code: 'ENOENT' });
+});
+
