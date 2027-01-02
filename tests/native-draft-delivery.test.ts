@@ -55,7 +55,8 @@ async function syntheticDraft(t: TestContext, revised = false, withLinks = true)
       },
     } : {}),
   };
-  return { root, runRef, proof, links, placementNames: placements.map(row => row.name), dir, indd, pdf };
+  const fencePolicy = { mode: 'explicit-unfenced' as const, reason: 'unit-test' as const };
+  return { root, runRef, proof, links, placementNames: placements.map(row => row.name), dir, indd, pdf, fencePolicy };
 }
 
 test('draft ZIP restores exact proof bytes and dated planned and fixed links without granting print or relocation approval', async t => {

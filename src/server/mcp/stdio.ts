@@ -4,6 +4,11 @@ import { fileURLToPath } from 'node:url';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { ProjectRepository, WorkspaceNotInitializedError } from '../repository.ts';
+import {
+  getLeaseWriterFenceToken,
+  tryAcquireProjectWriterLease,
+  type WriterFencePolicy,
+} from '../writer-authority.ts';
 import { registerAgentProposals } from './agent-proposals.ts';
 import { registerComposition } from './composition.ts';
 import { registerEditorialDiagnostics } from './editorial-diagnostics.ts';
@@ -134,6 +139,20 @@ async function shouldEnableProposals(
   return automaticDraftMode(canonicalDataDir, env);
 }
 
+async function withShortLivedWriterFence<T>(
+  root: string,
+  work: (fencePolicy: WriterFencePolicy) => Promise<T>,
+): Promise<T> {
+  const lease = await tryAcquireProjectWriterLease(root, { createRoot: false });
+  if (!lease.acquired) throw new Error('WORKSPACE_WRITER_BUSY');
+  try {
+    const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease.lease) };
+    return await work(fencePolicy);
+  } finally {
+    await lease.lease.release();
+  }
+}
+
 export async function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
 ): Promise<{ server: McpServer; repository: ProjectRepository; preflight: ValidatedMcpDataDir }> {
@@ -149,7 +168,12 @@ export async function startStdioMcpServer(
 
   registerManuscriptTools(server, read);
   registerPublicationDesign(server, read, {
-    root: preflight.canonicalDataDir, writable: proposalsEnabled, inbox: env.FOLIOWEAVE_INBOX_DIR,
+    root: preflight.canonicalDataDir,
+    writable: proposalsEnabled,
+    inbox: env.FOLIOWEAVE_INBOX_DIR,
+    withWriterFence: proposalsEnabled
+      ? work => withShortLivedWriterFence(preflight.canonicalDataDir, work)
+      : undefined,
   });
   registerIssuePlanning(server, read);
   registerJointPlanning(server, read);

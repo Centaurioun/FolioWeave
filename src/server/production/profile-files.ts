@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { ProposalHash } from '../../../packages/contracts/src/agent-proposals.ts';
+import { fencedLinkNewFile } from '../fenced-persistence.ts';
 import { parseUniqueJsonObject } from '../strict-json-object.ts';
+import { assertWriterFencePolicy, type WriterFencePolicy } from '../writer-authority.ts';
 import { readBounded, sha256Hex } from './delivery-files.ts';
 
 export type ProfileStorage = { root: string; writable: boolean; inbox?: string };
@@ -60,8 +62,15 @@ export async function readProfileFile(
 
 // Publish complete content-addressed files once. Never replace a prior export
 // or accept an existing file with different bytes, ownership or permissions.
-export async function persistProfileFile(storage: ProfileStorage, kind: Kind, record: unknown) {
+export async function persistProfileFile(
+  storage: ProfileStorage,
+  kind: Kind,
+  record: unknown,
+  fencePolicy: WriterFencePolicy,
+  hooks?: { onBeforeLink?: () => void | Promise<void> },
+) {
   if (!storage.writable) throw new Error('PROFILE_STORAGE_READ_ONLY');
+  assertWriterFencePolicy(fencePolicy);
   const bytes = Buffer.from(JSON.stringify(record));
   parse(bytes);
   const hash = sha256Hex(bytes);
@@ -69,20 +78,16 @@ export async function persistProfileFile(storage: ProfileStorage, kind: Kind, re
   const name = basename(kind, hash);
   const path = join(dir, name);
   const pending = join(dir, '.' + randomUUID());
-  const file = await open(pending, 'wx', 0o600);
-  try {
-    try {
-      await file.writeFile(bytes);
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await link(pending, path).catch(error => {
-      if (error.code !== 'EEXIST') throw error;
-    });
-  } finally {
-    await unlink(pending);
-  }
+  await fencedLinkNewFile({
+    targetPath: path,
+    tempPath: pending,
+    content: bytes,
+    directoryPath: dir,
+    fencePolicy,
+    mode: 0o600,
+    ignoreEexist: true,
+    onBeforeLink: hooks?.onBeforeLink,
+  });
   await verifiedBytes(path, hash);
   return { hash, fileName: name, sizeBytes: bytes.length, validationStatus: 'structural-draft' as const };
 }

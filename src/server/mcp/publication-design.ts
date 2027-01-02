@@ -12,6 +12,7 @@ import type { ProjectRepository } from '../repository.ts';
 import { fingerprint } from '../agent-proposal-store.ts';
 import { inspectProjectManuscript } from '../manuscript-readiness.ts';
 import { sanitizeUntrustedLabel } from './untrusted-label.ts';
+import type { WriterFencePolicy } from '../writer-authority.ts';
 import type { ProfileStorage } from '../production/profile-files.ts';
 import {
   InspectPublicationProfile, ExportPublicationProfile, ImportPublicationProfile,
@@ -463,12 +464,25 @@ async function profileResponse(work: () => Promise<unknown>) {
     const known = [
       'PROFILE_CHANGED', 'PROFILE_REFERENCE_CHANGED', 'PROFILE_FILE_CHANGED',
       'SELECT_REFERENCE_SET', 'REFERENCE_MISSING', 'UNSAFE_PROFILE_INBOX',
+      'WORKSPACE_WRITER_BUSY',
     ];
     return respond(known.includes(code) ? code : 'PUBLICATION_PROFILE_UNAVAILABLE', true);
   }
 }
 
-function registerPortableProfiles(server: McpServer, read: RepoReader, storage?: ProfileStorage) {
+export type PublicationProfileStorage = ProfileStorage & {
+  withWriterFence?: <T>(work: (fencePolicy: WriterFencePolicy) => Promise<T>) => Promise<T>;
+};
+
+async function runFencedProfileWrite<T>(
+  storage: PublicationProfileStorage,
+  work: (fencePolicy: WriterFencePolicy) => Promise<T>,
+): Promise<T> {
+  if (!storage.withWriterFence) throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED');
+  return storage.withWriterFence(work);
+}
+
+function registerPortableProfiles(server: McpServer, read: RepoReader, storage?: PublicationProfileStorage) {
   server.registerTool('inspect_publication_profile', {
     title: 'Inspect a versioned publication profile',
     description: 'Use eraId and stateVersion as expectedVersion from get_publication_design. Checks 2–6 distinct IDML sources against project bytes. Supply draftSha256 for an imported local draft. Page through rules, layouts or exceptions with view and offset. No source text or paths returned.',
@@ -481,15 +495,19 @@ function registerPortableProfiles(server: McpServer, read: RepoReader, storage?:
     title: 'Export a private publication profile draft',
     description: 'Use expectedDigest from inspect_publication_profile. Writes a new file in publication-profiles-v1. Returns the filename and bundleSha256. No editor approvals, private assets or source text exported.',
     annotations, inputSchema: ExportPublicationProfile,
-  }, input => profileResponse(() => exportPublicationProfile(read, input, storage)));
+  }, input => profileResponse(() => runFencedProfileWrite(storage, fencePolicy =>
+    exportPublicationProfile(read, input, storage, fencePolicy),
+  )));
   server.registerTool('import_publication_profile', {
     title: 'Import a local publication profile for review',
     description: 'Use the exported bundleSha256. The file profile-<bundleSha256>.json must be in publication-profiles-v1 (local) or the configured private inbox (inbox). Checks publication, version, era and live references. Creates a draft only. Never changes active layouts or transfers approval.',
     annotations, inputSchema: ImportPublicationProfile,
-  }, input => profileResponse(() => importPublicationProfile(read, input, storage)));
+  }, input => profileResponse(() => runFencedProfileWrite(storage, fencePolicy =>
+    importPublicationProfile(read, input, storage, fencePolicy),
+  )));
 }
 
-export function registerPublicationDesign(server: McpServer, read: RepoReader, storage?: ProfileStorage) {
+export function registerPublicationDesign(server: McpServer, read: RepoReader, storage?: PublicationProfileStorage) {
   registerTemplateComparisonTools(server, read);
   registerDesignProfileTools(server, read);
   registerPortableProfiles(server, read, storage);

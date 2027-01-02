@@ -23,13 +23,24 @@ async function temp(t: TestContext) {
 
 async function project(t: TestContext, issnOrCode = 'T01') {
   const root = await temp(t);
-  const repo = await createLeasedTestProjectRepository(root);
-  t.after(() => releaseLeasedTestProjectRepository(repo));
+  let repo = await createLeasedTestProjectRepository(root);
   const { projectId } = repo.createProject({ name: 'Synthetic', publicationTitle: 'Dergi', issnOrCode });
   for (const variant of ['minimal-valid', 'three-active-stories', 'turkish-multipage-base'] as const) {
     await repo.ingestBuffer(projectId, 'PRIVATE-' + variant + '.idml', await buildSyntheticIdmlBuffer(variant), false);
   }
   const dna = repo.getDesignDnaSummary(projectId)!;
+  await releaseLeasedTestProjectRepository(repo);
+  async function mutate<T>(work: (writer: typeof repo) => Promise<T> | T): Promise<T> {
+    const writer = await createLeasedTestProjectRepository(root);
+    await writer.ensureInitialized();
+    try {
+      const out = await work(writer);
+      repo = writer;
+      return out;
+    } finally {
+      await releaseLeasedTestProjectRepository(writer);
+    }
+  }
   const storage = { root, inbox: await temp(t), writable: true };
   const client = new Client({ name: 'profile-client', version: '1' });
   const [local, host] = InMemoryTransport.createLinkedPair();
@@ -46,11 +57,12 @@ async function project(t: TestContext, issnOrCode = 'T01') {
     if (result.isError) throw new Error(text);
     return JSON.parse(text);
   }
-  return { root, repo, projectId, dna, call, storage, selection };
+  return { root, get repo() { return repo; }, mutate, projectId, dna, call, storage, selection };
 }
 
 test('MCP exports three verified IDML references, reopens an immutable draft and holds stale snapshots', async t => {
-  const { root, repo, projectId, dna, call } = await project(t);
+  const ctx = await project(t);
+  const { root, projectId, dna, call } = ctx;
   const live = await call('inspect_publication_profile');
   assert.equal(live.sourceDigests.length, 3);
   assert.ok(live.layouts > 0);
@@ -75,11 +87,11 @@ test('MCP exports three verified IDML references, reopens an immutable draft and
     live.sourceDigests.some((s: { sha256: string }) => s.sha256 === item.sourceSha256)));
   assert.doesNotMatch(JSON.stringify(rows.items), /PRIVATE-|\.idml/);
   assert.equal((await call('import_publication_profile', { bundleSha256 })).draftSha256, draft.draftSha256);
-  assert.equal(repo.getDesignDnaSummary(projectId)!.stateVersion, dna.stateVersion);
+  assert.equal(ctx.repo.getDesignDnaSummary(projectId)!.stateVersion, dna.stateVersion);
   const layout = dna.archetypes[0];
-  repo.reviewDesignDnaArchetype(projectId, layout.archetypeId, {
+  await ctx.mutate(writer => writer.reviewDesignDnaArchetype(projectId, layout.archetypeId, {
     decision: 'approved', reason: 'PRIVATE-review', actorId: 'tester', expectedStateVersion: dna.stateVersion,
-  });
+  }));
   await assert.rejects(call('import_publication_profile', { bundleSha256 }), /PROFILE_CHANGED/);
   await assert.rejects(call('inspect_publication_profile', {
     draftSha256: draft.draftSha256, expectedVersion: dna.stateVersion + 1,
@@ -89,8 +101,10 @@ test('MCP exports three verified IDML references, reopens an immutable draft and
   const redacted = await call('export_publication_profile', { expectedVersion, expectedDigest: reviewed.expectedDigest });
   const portable = await readFile(join(root, 'publication-profiles-v1', redacted.fileName), 'utf8');
   assert.doesNotMatch(portable, /PRIVATE-|reviewNote|reviewedBy|"approved"/);
-  await repo.ingestBuffer(projectId, 'new.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
-  const next = repo.getDesignDnaSummary(projectId)!;
+  await ctx.mutate(async writer => {
+    await writer.ingestBuffer(projectId, 'new.idml', await buildSyntheticIdmlBuffer('threaded-story'), false);
+  });
+  const next = ctx.repo.getDesignDnaSummary(projectId)!;
   assert.ok(next.archetypes.some(a => a.archetypeId === layout.archetypeId));
   assert.ok(next.archetypes.every(a => a.status !== 'approved'));
   assert.deepEqual(await readFile(file), bytes);
@@ -134,9 +148,12 @@ test('private inbox import checks bytes, issue identity, source set and authorit
 });
 
 test('duplicate IDML copies do not create extra source votes or archetypes', async t => {
-  const { repo, projectId, dna, call } = await project(t);
-  await repo.ingestBuffer(projectId, 'copy.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
-  const next = repo.getDesignDnaSummary(projectId)!;
+  const ctx = await project(t);
+  const { projectId, dna, call } = ctx;
+  await ctx.mutate(async writer => {
+    await writer.ingestBuffer(projectId, 'copy.idml', await buildSyntheticIdmlBuffer('minimal-valid'), false);
+  });
+  const next = ctx.repo.getDesignDnaSummary(projectId)!;
   assert.equal(next.archetypes.length, dna.archetypes.length);
   const result = await call('inspect_publication_profile', { expectedVersion: next.stateVersion });
   assert.equal(result.sourceDigests.length, 3);
@@ -144,17 +161,17 @@ test('duplicate IDML copies do not create extra source votes or archetypes', asy
 });
 
 test('equivalent fixed selections retain the source era without changing the target library', async t => {
-  const select = ({ repo, projectId, dna }: Awaited<ReturnType<typeof project>>) => {
-    const references = repo.getProjectOverview(projectId)!.files.map(f => ({ fileId: f.fileId, sourceSha256: f.sha256 }));
-    const expectedStateVersion = dna.stateVersion;
-    const { eraId } = prepareReferenceEra(repo, { projectId, references, expectedStateVersion, label: 'Series' });
-    const { designDna } = repo.extractDesignDna(projectId, { eraId, expectedStateVersion, selectedReferences: references });
+  const select = async (ctx: Awaited<ReturnType<typeof project>>) => ctx.mutate(writer => {
+    const references = writer.getProjectOverview(ctx.projectId)!.files.map(f => ({ fileId: f.fileId, sourceSha256: f.sha256 }));
+    const expectedStateVersion = ctx.dna.stateVersion;
+    const { eraId } = prepareReferenceEra(writer, { projectId: ctx.projectId, references, expectedStateVersion, label: 'Series' });
+    const { designDna } = writer.extractDesignDna(ctx.projectId, { eraId, expectedStateVersion, selectedReferences: references });
     return { eraId, expectedVersion: designDna.stateVersion };
-  };
+  });
   const origin = await project(t);
   const target = await project(t);
-  const source = select(origin);
-  const destination = select(target);
+  const source = await select(origin);
+  const destination = await select(target);
   assert.notEqual(source.eraId, destination.eraId);
   const { expectedDigest } = await origin.call('inspect_publication_profile', source);
   const { fileName, bundleSha256 } = await origin.call('export_publication_profile', { ...source, expectedDigest });
