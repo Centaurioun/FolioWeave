@@ -463,6 +463,7 @@ async function profileResponse(work: () => Promise<unknown>) {
     const known = [
       'PROFILE_CHANGED', 'PROFILE_REFERENCE_CHANGED', 'PROFILE_FILE_CHANGED',
       'SELECT_REFERENCE_SET', 'REFERENCE_MISSING', 'UNSAFE_PROFILE_INBOX',
+      'PROFILE_STORAGE_READ_ONLY',
     ];
     return respond(known.includes(code) ? code : 'PUBLICATION_PROFILE_UNAVAILABLE', true);
   }

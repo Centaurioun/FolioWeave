@@ -149,7 +149,7 @@ export async function startStdioMcpServer(
 
   registerManuscriptTools(server, read);
   registerPublicationDesign(server, read, {
-    root: preflight.canonicalDataDir, writable: proposalsEnabled, inbox: env.FOLIOWEAVE_INBOX_DIR,
+    root: preflight.canonicalDataDir, writable: false, inbox: env.FOLIOWEAVE_INBOX_DIR,
   });
   registerIssuePlanning(server, read);
   registerJointPlanning(server, read);

@@ -1,9 +1,11 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
+import {chmod, mkdtemp, readFile, realpath, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {z} from 'zod';
 import {inspectIdmlBuffer} from '../../../packages/idml-core/src/index.ts';
 import {composeIdmlStories} from '../../../packages/idml-core/src/composer/index.ts';
+import type {AppleEventScriptRunner} from '../../../packages/native-bridge/src/appleevent-runner.ts';
 import {exportIdmlFromIndd} from '../../../packages/native-bridge/src/r14/native-composition-primitives.ts';
 import {COORDINATED_HOST_LOCK_PATH, withDurableHostLock} from '../../../packages/native-bridge/src/durable-host-lock.ts';
 import {resolveStageRunner} from './neon106/native-stage-executor.ts';
@@ -21,23 +23,49 @@ type Input = z.output<typeof PrepareReference>;
 export const fingerprint = (data:Buffer|string) => createHash('sha256').update(data).digest('hex');
 const inspect = (data:Buffer) => inspectIdmlBuffer(data,{fileId:'reference',fileName:'reference.idml'});
 
-export async function convertReference(data:Buffer, root:string, env:NodeJS.ProcessEnv, allowLaunch:boolean) {
-  const {runner,hostIdentity} = await resolveStageRunner({root,options:{env,allowLaunch}});
-  const runDir=await mkdtemp(path.join(root,'reference-'));
-  const sourceInddPath=path.join(runDir,'source.indd');
-  const destinationIdmlPath=path.join(runDir,'reference.idml');
-  await writeFile(sourceInddPath,data,{flag:'wx',mode:0o600});
-  const receipt=await withDurableHostLock(randomUUID(), lock =>
-    exportIdmlFromIndd({sourceInddPath,destinationIdmlPath,runDir,runner:async request=>{
-      await lock.transitionState('dispatched',{step:request.stepName});
-      const result=await runner(request);
-      await lock.transitionState('response-received');
-      return result;
-    }}),{hostIdentity,lockFilePath:COORDINATED_HOST_LOCK_PATH});
-  const output=await readFile(destinationIdmlPath);
-  if(receipt.exportedIdmlSha256!==fingerprint(output)||receipt.sourceInddSha256!==fingerprint(data)) throw Error('REFERENCE_CHANGED');
-  await rm(runDir,{recursive:true});
-  return output;
+type ConvertReferenceOptions = boolean | {
+  allowLaunch: boolean;
+  runner?: AppleEventScriptRunner;
+  lockFilePath?: string;
+};
+
+export async function convertReference(
+  data: Buffer,
+  root: string,
+  env: NodeJS.ProcessEnv,
+  launchOrOptions: ConvertReferenceOptions,
+) {
+  const opts = typeof launchOrOptions === 'boolean' ? { allowLaunch: launchOrOptions } : launchOrOptions;
+  const { runner, hostIdentity } = await resolveStageRunner({
+    root,
+    options: { env, allowLaunch: opts.allowLaunch, runner: opts.runner },
+  });
+  const runDir = await mkdtemp(path.join(await realpath(tmpdir()), 'folioweave-reference-'));
+  await chmod(runDir, 0o700);
+  try {
+    const sourceInddPath = path.join(runDir, 'source.indd');
+    const destinationIdmlPath = path.join(runDir, 'reference.idml');
+    await writeFile(sourceInddPath, data, { flag: 'wx', mode: 0o600 });
+    const receipt = await withDurableHostLock(randomUUID(), lock =>
+      exportIdmlFromIndd({
+        sourceInddPath,
+        destinationIdmlPath,
+        runDir,
+        runner: async request => {
+          await lock.transitionState('dispatched', { step: request.stepName });
+          const result = await runner(request);
+          await lock.transitionState('response-received');
+          return result;
+        },
+      }), { hostIdentity, lockFilePath: opts.lockFilePath ?? COORDINATED_HOST_LOCK_PATH });
+    const output = await readFile(destinationIdmlPath);
+    if (receipt.exportedIdmlSha256 !== fingerprint(output) || receipt.sourceInddSha256 !== fingerprint(data)) {
+      throw Error('REFERENCE_CHANGED');
+    }
+    return output;
+  } finally {
+    await rm(runDir, { recursive: true, force: true });
+  }
 }
 
 function contentsHint(slot:TemplateStorySlot) {

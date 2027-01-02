@@ -8,6 +8,11 @@ import JSZip from 'jszip';
 import { restoreDownloadedDelivery, verifyDualRootOfflinePackage } from '../src/server/native-issue-delivery.ts';
 import { writeNativeDraftDelivery, type NativeDraftLink } from '../src/server/production/native-draft-delivery.ts';
 import type { NativeStageRecord } from '../src/server/production/neon106/native-run-stages.ts';
+import {
+  acquireProjectWriterLease,
+  getLeaseWriterFenceToken,
+  type WriterFencePolicy,
+} from '../src/server/writer-authority.ts';
 
 const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 
@@ -55,7 +60,8 @@ async function syntheticDraft(t: TestContext, revised = false, withLinks = true)
       },
     } : {}),
   };
-  return { root, runRef, proof, links, placementNames: placements.map(row => row.name), dir, indd, pdf };
+  const fencePolicy: WriterFencePolicy = { mode: 'explicit-unfenced', reason: 'unit-test' };
+  return { root, runRef, proof, links, placementNames: placements.map(row => row.name), fencePolicy, dir, indd, pdf };
 }
 
 test('draft ZIP restores exact proof bytes and dated planned and fixed links without granting print or relocation approval', async t => {
@@ -248,4 +254,37 @@ test('draft restore independently rejects digest, inventory, identity and claim 
     await writeFile(archive, tampered, { mode: 0o600 });
     await assert.rejects(restoreDownloadedDelivery(archive, sha(tampered), { destinationParent: input.root }), mutation);
   }
+});
+
+test('publishArchive rejects missing fence policies and aborts before link on mid-flight lease revocation', async t => {
+  const input = await syntheticDraft(t);
+  await assert.rejects(
+    writeNativeDraftDelivery({ ...input, fencePolicy: undefined as unknown as WriterFencePolicy }),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  assert.equal((await readdir(input.dir)).some(file => file.endsWith('.zip')), false);
+
+  const lease = await acquireProjectWriterLease(input.root, { createRoot: false });
+  const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease) };
+  await assert.rejects(
+    writeNativeDraftDelivery({
+      ...input,
+      fencePolicy,
+      onBeforeLink: async () => {
+        await lease.release();
+      },
+    }),
+    /PROJECT_WRITER_AUTHORITY_RELEASED/,
+  );
+  const afterRevoke = await readdir(input.dir);
+  assert.equal(afterRevoke.some(file => file.endsWith('.zip')), false);
+  assert.equal(afterRevoke.some(file => file.startsWith('.')), false);
+
+  const liveLease = await acquireProjectWriterLease(input.root, { createRoot: false });
+  t.after(() => liveLease.release());
+  const published = await writeNativeDraftDelivery({
+    ...input,
+    fencePolicy: { mode: 'fenced', token: getLeaseWriterFenceToken(liveLease) },
+  });
+  assert.equal((await lstat(published.path)).mode & 0o777, 0o600);
 });

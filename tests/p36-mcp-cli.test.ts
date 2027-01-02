@@ -77,10 +77,15 @@ test('installed folioweave symlink enters the bundled CLI, including help and in
   for (const [command, tool] of Object.entries({
     'issue joint-plan': 'evaluate_joint_issue_plan',
     'publication profile': 'inspect_publication_profile',
+  })) {
+    assert.ok(commands.includes(command));
+    assert.equal(aliases[command], tool);
+  }
+  for (const [command, tool] of Object.entries({
     'publication export': 'export_publication_profile',
     'publication import': 'import_publication_profile',
   })) {
-    assert.ok(commands.includes(command));
+    assert.equal(commands.includes(command), false);
     assert.equal(aliases[command], tool);
   }
 });
@@ -143,18 +148,18 @@ async function verifyModeGuide(
   assert.equal(stages.includes('package_native_draft'), automatic);
   assert.equal(stages.includes('list_issue_runs'), writable);
   assert.ok(stages.includes('inspect_native_stages'));
-  for (const [tool, readOnly] of [
-    ['evaluate_joint_issue_plan', true], ['inspect_publication_profile', true],
-    ['export_publication_profile', false], ['import_publication_profile', false],
-  ] as const) {
-    assert.equal(stages.includes(tool), readOnly || writable, tool);
+  for (const tool of ['evaluate_joint_issue_plan', 'inspect_publication_profile'] as const) {
+    assert.equal(stages.includes(tool), true, tool);
     const item = registered.find(row => row.name === tool);
-    assert.equal(Boolean(item), readOnly || writable);
-    if (!item) continue;
-    assert.equal(item.annotations?.readOnlyHint, readOnly);
+    assert.ok(item, tool);
+    assert.equal(item.annotations?.readOnlyHint, true);
     assert.equal(item.inputSchema.additionalProperties, false);
     const reply = await client.callTool({ name: tool, arguments: { path: 'outside', expectedVersion: 0 } });
     assert.equal(reply.isError, true, tool);
+  }
+  for (const tool of ['export_publication_profile', 'import_publication_profile'] as const) {
+    assert.equal(stages.includes(tool), false, tool);
+    assert.equal(registered.some(row => row.name === tool), false, tool);
   }
 }
 
