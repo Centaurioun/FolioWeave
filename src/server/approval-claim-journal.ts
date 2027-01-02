@@ -36,6 +36,7 @@ import {
   isMissingFileError,
   quarantineAndTruncateTornTail,
   readPrivateClaimJournalFile,
+  verifyExistingPrivateJournalRoot,
   withClaimWriterLock,
 } from './r02/claim-journal-io.ts';
 import {
@@ -172,6 +173,14 @@ export class ApprovalClaimJournal {
   }
 
   async load(): Promise<void> {
+    await this.loadInternal(false);
+  }
+
+  async loadReadOnly(): Promise<void> {
+    await this.loadInternal(true);
+  }
+
+  private async loadInternal(readOnly: boolean): Promise<void> {
     if (this.poisoned) {
       throw new ApprovalAdmissionError(
         'JOURNAL_CORRUPT_RECONCILIATION_REQUIRED',
@@ -180,7 +189,15 @@ export class ApprovalClaimJournal {
       );
     }
     if (this.loaded) return;
-    await ensurePrivateJournalRoot(this.root);
+    if (readOnly) {
+      const rootExists = await verifyExistingPrivateJournalRoot(this.root);
+      if (!rootExists) {
+        this.loaded = true;
+        return;
+      }
+    } else {
+      await ensurePrivateJournalRoot(this.root);
+    }
 
     const journalPath = path.join(this.root, CLAIM_JOURNAL_FILENAME);
     let bytes: Buffer;
@@ -198,17 +215,23 @@ export class ApprovalClaimJournal {
     const completeBytes = bytes.subarray(0, completeLength);
     const tailBytes = bytes.subarray(completeLength);
     if (tailBytes.length > 0) {
-      await quarantineAndTruncateTornTail({
-        root: this.root,
-        journalPath,
-        tailBytes,
-        completeLength,
-        fenceToken: this.fenceToken,
-        fault: this.fault,
-        onDiagnostic: (message) => {
-          this.diagnostics.push(message);
-        },
-      });
+      if (readOnly) {
+        this.diagnostics.push(
+          'Final unterminated approval claim journal bytes were ignored in read-only mode; the active journal was left unmodified.',
+        );
+      } else {
+        await quarantineAndTruncateTornTail({
+          root: this.root,
+          journalPath,
+          tailBytes,
+          completeLength,
+          fenceToken: this.fenceToken,
+          fault: this.fault,
+          onDiagnostic: (message) => {
+            this.diagnostics.push(message);
+          },
+        });
+      }
     }
 
     const lines = completeBytes.toString('utf8').split('\n').filter(Boolean);

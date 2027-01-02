@@ -991,6 +991,9 @@ test('read-only facades reject every mutating method across all five auxiliary s
 
   // 1. NativeJobStore write methods
   await assert.rejects(jobStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(jobStore.loadReadOnly(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  assert.deepEqual(await jobStore.list(), []);
+  assert.equal(await jobStore.get('job-1'), null);
   await assert.rejects(
     jobStore.create({
       projectId: 'project-1',
@@ -1022,6 +1025,10 @@ test('read-only facades reject every mutating method across all five auxiliary s
 
   // 2. LocalArtifactStore write methods
   await assert.rejects(artifactStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(artifactStore.loadReadOnly(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  assert.deepEqual(await artifactStore.list(), []);
+  assert.equal(await artifactStore.get('art_11111111-1111-4111-8111-111111111111'), null);
+  assert.deepEqual(await artifactStore.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
   await assert.rejects(
     artifactStore.putSource({ projectId: 'project-1', bytes: Buffer.from('synthetic') }),
     /PROJECT_WRITER_AUTHORITY_REQUIRED/,
@@ -1059,6 +1066,8 @@ test('read-only facades reject every mutating method across all five auxiliary s
     capabilities: ['inspect'],
   };
   await assert.rejects(approvalStore.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(approvalStore.loadReadOnly(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  assert.equal(await approvalStore.get('approval-1'), null);
   await assert.rejects(approvalStore.reload(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
   await assert.rejects(
     approvalStore.create(sampleScope, 'actor-1', new Date(Date.now() + 60_000).toISOString()),
@@ -1069,6 +1078,8 @@ test('read-only facades reject every mutating method across all five auxiliary s
 
   // 4. ApprovalClaimJournal write methods
   await assert.rejects(claimJournal.load(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  await assert.rejects(claimJournal.loadReadOnly(), /PROJECT_WRITER_AUTHORITY_REQUIRED/);
+  assert.deepEqual(await claimJournal.listClaims(), []);
   await assert.rejects(
     claimJournal.reconcileApprovalClaims({ approvalStore, jobStore }),
     /PROJECT_WRITER_AUTHORITY_REQUIRED/,
@@ -1136,4 +1147,355 @@ test('read-only discovery store reports expired active records without modifying
   assert.deepEqual(await store.list(), [expected]);
   assert.deepEqual(await readFile(journalPath), beforeBytes, 'read-only discovery status must not rewrite journal.json');
   assert.equal((await stat(journalPath)).mtimeMs, beforeMtimeMs, 'read-only discovery status must not touch journal.json mtime');
+});
+
+test('read-only startup loads populated auxiliary stores on read-only directories and serves allowed HTTP routes without mutating disk', async (t) => {
+  const { chmod, readFile, realpath } = await import('node:fs/promises');
+  const express = (await import('express')).default;
+  const { LocalPairing } = await import('../src/server/local-pairing.ts');
+  const { NativeHostChannelService } = await import('../src/server/native-channel-service.ts');
+  const { registerPostJsonNativeTransportRoutes } = await import('../r01/native-transport-routes.ts');
+  const { resolveApprovalStorePath } = await import('../r01/server-startup-helpers.ts');
+
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-populated-')));
+  const lockedDirs: string[] = [];
+  t.after(async () => {
+    for (const dir of [...lockedDirs].reverse()) {
+      await chmod(dir, 0o700).catch(() => undefined);
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Populate repository and all four auxiliary stores using a real writer lease.
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, repository);
+  await repository.ensureInitialized();
+  const project = repository.listProjects()[0]!;
+
+  const writerJobStore = new NativeJobStore(path.join(root, 'native-jobs-v1'), { fenceToken });
+  const writerArtifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { fenceToken });
+  const writerApprovalStore = new LocalApprovalStore(resolveApprovalStorePath(root), { fenceToken });
+  const writerClaimJournal = new ApprovalClaimJournal(path.join(root, 'approval-claims-v1'), {
+    fenceToken,
+    approvalStorePath: writerApprovalStore.getStoragePath(),
+  });
+  await Promise.all([
+    writerJobStore.load(),
+    writerArtifactStore.load(),
+    writerApprovalStore.load(),
+    writerClaimJournal.load(),
+  ]);
+
+  const artifactPayload = Buffer.from('{"synthetic":true,"kind":"report"}', 'utf8');
+  const storedArtifact = await writerArtifactStore.putSource({
+    projectId: project.projectId,
+    bytes: artifactPayload,
+    validationStatus: 'structural',
+  });
+  const createdJob = await writerJobStore.create({
+    projectId: project.projectId,
+    idempotencyKey: 'readonly-route-job-1',
+    requestDigest: 'a'.repeat(64),
+    mode: 'inspect',
+    documentId: 'doc-readonly-1',
+    sourceArtifactId: storedArtifact.artifactId,
+    sourceSha256: storedArtifact.sha256,
+    issuePlanId: 'plan-readonly-1',
+    issuePlanVersion: 1,
+  });
+  await writerJobStore.transition(createdJob.jobId, 'running');
+  await writerJobStore.transition(createdJob.jobId, 'succeeded', { resultArtifactIds: [storedArtifact.artifactId] });
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const channelExpiresIso = new Date(nowMs + 30_000).toISOString();
+  const approvalExpiresIso = new Date(nowMs + 300_000).toISOString();
+  const channelSessionId = 'a'.repeat(32);
+  await writerJobStore.recordHostChannelLifecycle(createdJob.jobId, {
+    sessionId: channelSessionId,
+    requestId: '22222222-2222-4222-8222-222222222222',
+    credentialDigest: 'c'.repeat(64),
+    nonceDigest: 'd'.repeat(64),
+    targetScopeDigest: 'e'.repeat(64),
+    activationScopeDigest: 'f'.repeat(64),
+    expectedHostVersion: '21.6.0',
+    expectedUxpVersion: '9.3.0',
+    pluginSha256: '1'.repeat(64),
+    phase: 'pairing-active',
+    issuedAt: nowIso,
+    expiresAt: channelExpiresIso,
+    updatedAt: nowIso,
+  });
+  const createdApproval = await writerApprovalStore.create(
+    {
+      projectId: project.projectId,
+      documentId: 'doc-readonly-1',
+      sourceSha256: storedArtifact.sha256,
+      documentFingerprint: '2'.repeat(64),
+      operationDigest: '3'.repeat(64),
+      planId: 'plan-readonly-1',
+      planVersion: 1,
+      capabilities: ['inspect'],
+    },
+    'local-operator-1',
+    approvalExpiresIso,
+  );
+  lease.releaseSync();
+
+  const snapshotTree = async () => {
+    const entries = (await readdir(root, { recursive: true })).sort();
+    const files: Record<string, string> = {};
+    for (const entry of entries) {
+      const fullPath = path.join(root, entry);
+      try {
+        files[entry] = (await readFile(fullPath)).toString('base64');
+      } catch {
+        // directory
+      }
+    }
+    return files;
+  };
+  const beforeDisk = await snapshotTree();
+
+  // Remove write permission from auxiliary store directories to prove read-only loading never writes.
+  for (const dir of [
+    path.join(root, 'native-jobs-v1'),
+    path.join(root, 'artifacts-v1', 'objects', 'source'),
+    path.join(root, 'artifacts-v1', 'objects', 'derivative'),
+    path.join(root, 'artifacts-v1', 'objects', 'report'),
+    path.join(root, 'artifacts-v1', 'objects'),
+    path.join(root, 'artifacts-v1'),
+    path.join(root, 'approval-claims-v1'),
+  ]) {
+    await chmod(dir, 0o500);
+    lockedDirs.push(dir);
+  }
+
+  // 1. Verify read-only initializeBoundServerStores loads all four stores on 0500 directories.
+  const readOnlyRepo = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  const readOnlyStores = await initializeBoundServerStores({
+    dataRoot: root,
+    readOnly: true,
+    repository: readOnlyRepo,
+  });
+  assert.equal((await readOnlyStores.jobStore.list()).length, 1);
+  assert.equal((await readOnlyStores.artifactStore.get(storedArtifact.artifactId))?.sha256, storedArtifact.sha256);
+  assert.equal((await readOnlyStores.approvalStore.get(createdApproval.approvalId))?.actorId, 'local-operator-1');
+  assert.deepEqual(await readOnlyStores.claimJournal.listClaims(), []);
+
+  // 2. Verify GET /api/render-jobs and GET /api/artifacts/:artifactId/download on a read-only app server.
+  const app = await createAppServer({ dataRoot: root, readOnly: true, projectRepository: readOnlyRepo });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => listener.close(() => resolve())); });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const headers = {
+    'X-FolioWeave-Local-Token': app.locals.localApiToken as string,
+    Origin: origin,
+  };
+
+  const jobsRes = await fetch(`${origin}/api/render-jobs?projectId=${encodeURIComponent(project.projectId)}`, { headers });
+  assert.equal(jobsRes.status, 200);
+  const jobsBody = (await jobsRes.json()) as { jobs: Array<{ jobId: string; state: string; resultArtifactIds: string[] }> };
+  assert.equal(jobsBody.jobs.length, 1);
+  assert.equal(jobsBody.jobs[0]!.jobId, createdJob.jobId);
+  assert.equal(jobsBody.jobs[0]!.state, 'succeeded');
+  assert.deepEqual(jobsBody.jobs[0]!.resultArtifactIds, [storedArtifact.artifactId]);
+
+  const artifactRes = await fetch(`${origin}/api/artifacts/${encodeURIComponent(storedArtifact.artifactId)}/download`, { headers });
+  assert.equal(artifactRes.status, 200);
+  assert.equal(artifactRes.headers.get('x-artifact-sha256'), storedArtifact.sha256);
+  assert.deepEqual(Buffer.from(await artifactRes.arrayBuffer()), artifactPayload);
+
+  // 3. Verify GET /api/native-channel/sessions/:jobId returns HTTP 200 on the read-only job store.
+  const pairingSecret = 'readonly-channel-pairing-secret-0123456789abcdef';
+  const localPairing = new LocalPairing(pairingSecret);
+  const paired = localPairing.pair(pairingSecret);
+  assert.ok(paired);
+  const channelService = new NativeHostChannelService({
+    artifacts: readOnlyStores.artifactStore,
+    jobs: readOnlyStores.jobStore,
+    lookupCurrent: async () => null,
+    materializationWorkspace: path.join(root, 'materializations'),
+  });
+  const channelApp = express();
+  registerPostJsonNativeTransportRoutes({
+    app: channelApp,
+    localPairing,
+    nativeChannel: channelService,
+    nativeDiscovery: { enabled: false } as never,
+    discoveryEndpointOrigin: undefined,
+    isStandardLoopbackApiRequest: () => true,
+    isSameOriginLoopbackBrowserRequest: () => true,
+    assertWritable: () => { throw new Error('PROJECT_WRITER_AUTHORITY_REQUIRED'); },
+    wrapWriterRoute: (handler: unknown) => handler,
+  } as never);
+  const channelListener = channelApp.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => channelListener.close(() => resolve())); });
+  await new Promise<void>((resolve) => channelListener.once('listening', resolve));
+  const channelAddr = channelListener.address();
+  assert.ok(channelAddr && typeof channelAddr !== 'string');
+  const sessionRes = await fetch(
+    `http://127.0.0.1:${channelAddr.port}/api/native-channel/sessions/${encodeURIComponent(createdJob.jobId)}`,
+    { headers: { Cookie: `folio_local_session=${paired.sessionToken}` } },
+  );
+  assert.equal(sessionRes.status, 200);
+  const sessionBody = (await sessionRes.json()) as {
+    session: { sessionId: string; durablePhase: string; reconciliationRequired: boolean };
+  };
+  assert.equal(sessionBody.session.sessionId, channelSessionId);
+  assert.equal(sessionBody.session.durablePhase, 'pairing-active');
+  assert.equal(sessionBody.session.reconciliationRequired, true);
+
+  assert.deepEqual(await snapshotTree(), beforeDisk, 'read-only startup and route reads must not create or modify any file on disk');
+});
+
+test('read-only loaders replay complete lines and record torn-tail diagnostics without truncating journals or writing sidecars', async (t) => {
+  const { appendFile, chmod, mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { encodeApprovalClaimEvent } = await import('../src/server/r02/claim-journal-codec.ts');
+  const { CLAIM_JOURNAL_FILENAME } = await import('../src/server/r02/claim-journal-io.ts');
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-torn-tail-'));
+  const jobsRoot = path.join(root, 'native-jobs-v1');
+  const claimsRoot = path.join(root, 'approval-claims-v1');
+  t.after(async () => {
+    await chmod(jobsRoot, 0o700).catch(() => undefined);
+    await chmod(claimsRoot, 0o700).catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // Seed NativeJobStore with one complete job and an unterminated torn tail.
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const writerJobs = new NativeJobStore(jobsRoot, { fenceToken });
+  await writerJobs.load();
+  const job = await writerJobs.create({
+    projectId: 'project-torn-1',
+    idempotencyKey: 'idem-torn-1',
+    requestDigest: 'a'.repeat(64),
+    mode: 'inspect',
+    documentId: 'doc-torn-1',
+    sourceArtifactId: 'art_11111111-1111-4111-8111-111111111111',
+    sourceSha256: 'b'.repeat(64),
+    issuePlanId: 'plan-torn-1',
+    issuePlanVersion: 1,
+  });
+  lease.releaseSync();
+
+  const jobsJournalPath = path.join(jobsRoot, 'jobs.journal');
+  await appendFile(jobsJournalPath, '{"sequence":2,"partial_torn_tail":');
+  const jobsBeforeBytes = await readFile(jobsJournalPath);
+
+  // Seed ApprovalClaimJournal with one complete claim event and an unterminated torn tail.
+  await mkdir(claimsRoot, { recursive: true, mode: 0o700 });
+  await chmod(claimsRoot, 0o700);
+  const claimId = '22222222-2222-4222-8222-222222222222';
+  const { line: validClaimLine } = encodeApprovalClaimEvent({
+    sequence: 1,
+    previousDigest: '0'.repeat(64),
+    occurredAtMs: Date.parse('2026-01-01T00:00:00.000Z'),
+    input: {
+      claimId,
+      approvalId: '33333333-3333-4333-8333-333333333333',
+      actorId: 'local-operator-1',
+      projectId: 'project-torn-1',
+      idempotencyKey: 'idem-claim-torn-1',
+      requestDigest: '1'.repeat(64),
+      mode: 'inspect',
+      bindingDigest: '2'.repeat(64),
+      operationDigest: 'e'.repeat(64),
+      resolvedTargetDigest: 'f'.repeat(64),
+      sourceArtifactId: 'art_11111111-1111-4111-8111-111111111111',
+      expiresAt: '2026-01-01T00:10:00.000Z',
+      state: 'claim_pending',
+    },
+  });
+  const claimsJournalPath = path.join(claimsRoot, CLAIM_JOURNAL_FILENAME);
+  await writeFile(claimsJournalPath, `${validClaimLine}{"sequence":2,"torn_claim":`, { mode: 0o600 });
+  await chmod(claimsJournalPath, 0o600);
+  const claimsBeforeBytes = await readFile(claimsJournalPath);
+
+  // Lock both directories read-only before running loadReadOnly().
+  await chmod(jobsRoot, 0o500);
+  await chmod(claimsRoot, 0o500);
+
+  const readOnlyJobs = new NativeJobStore(jobsRoot);
+  await readOnlyJobs.loadReadOnly();
+  assert.equal((await readOnlyJobs.get(job.jobId))?.jobId, job.jobId);
+  assert.equal(readOnlyJobs.getRecoveryDiagnostics().length, 1);
+  assert.match(readOnlyJobs.getRecoveryDiagnostics()[0]!, /unterminated/i);
+  assert.deepEqual(await readFile(jobsJournalPath), jobsBeforeBytes);
+  assert.deepEqual((await readdir(jobsRoot)).sort(), ['jobs.journal']);
+
+  const readOnlyClaims = new ApprovalClaimJournal(claimsRoot);
+  await readOnlyClaims.loadReadOnly();
+  assert.equal((await readOnlyClaims.getClaim(claimId))?.state, 'claim_pending');
+  assert.equal(readOnlyClaims.getRecoveryDiagnostics().length, 1);
+  assert.match(readOnlyClaims.getRecoveryDiagnostics()[0]!, /unterminated/i);
+  assert.deepEqual(await readFile(claimsJournalPath), claimsBeforeBytes);
+  assert.deepEqual((await readdir(claimsRoot)).sort(), [CLAIM_JOURNAL_FILENAME]);
+});
+
+test('GET /api/artifacts/:artifactId/download maps unloaded store to HTTP 503 and corrupted artifact bytes to HTTP 409', async (t) => {
+  const { writeFile } = await import('node:fs/promises');
+  const express = (await import('express')).default;
+  const { registerWorkspaceRoutes } = await import('../r01/workspace-routes.ts');
+
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-artifact-download-errors-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // Case 1: Unloaded artifact store must return HTTP 503, not a misleading HTTP 409 integrity failure.
+  const unloadedStore = new LocalArtifactStore(path.join(root, 'unloaded-artifacts'));
+  const unloadedApp = express();
+  registerWorkspaceRoutes({
+    app: unloadedApp,
+    repository: {} as never,
+    artifactStore: unloadedStore,
+    storyFlowReviewService: {} as never,
+    isSupportedDownloadRequest: () => true,
+    wrapWriterRoute: (handler: unknown) => handler,
+    persistCommittedSourceArtifact: async () => undefined,
+  } as never);
+  const unloadedListener = unloadedApp.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => unloadedListener.close(() => resolve())); });
+  await new Promise<void>((resolve) => unloadedListener.once('listening', resolve));
+  const unloadedAddr = unloadedListener.address();
+  assert.ok(unloadedAddr && typeof unloadedAddr !== 'string');
+  const unloadedRes = await fetch(
+    `http://127.0.0.1:${unloadedAddr.port}/api/artifacts/art_11111111-1111-4111-8111-111111111111/download`,
+  );
+  assert.equal(unloadedRes.status, 503);
+
+  // Case 2: Genuine artifact integrity corruption must still return HTTP 409.
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  const artifactsRoot = path.join(root, 'artifacts-v1');
+  const store = new LocalArtifactStore(artifactsRoot, { fenceToken });
+  await store.load();
+  const artifact = await store.putSource({ projectId: 'project-1', bytes: Buffer.from('original-bytes', 'utf8') });
+  lease.releaseSync();
+  await writeFile(path.join(artifactsRoot, 'objects', 'source', `${artifact.artifactId}.blob`), Buffer.from('corrupted-byte', 'utf8'), { mode: 0o600 });
+
+  const corruptApp = express();
+  registerWorkspaceRoutes({
+    app: corruptApp,
+    repository: {} as never,
+    artifactStore: store,
+    storyFlowReviewService: {} as never,
+    isSupportedDownloadRequest: () => true,
+    wrapWriterRoute: (handler: unknown) => handler,
+    persistCommittedSourceArtifact: async () => undefined,
+  } as never);
+  const corruptListener = corruptApp.listen(0, '127.0.0.1');
+  t.after(async () => { await new Promise<void>((resolve) => corruptListener.close(() => resolve())); });
+  await new Promise<void>((resolve) => corruptListener.once('listening', resolve));
+  const corruptAddr = corruptListener.address();
+  assert.ok(corruptAddr && typeof corruptAddr !== 'string');
+  const corruptRes = await fetch(
+    `http://127.0.0.1:${corruptAddr.port}/api/artifacts/${encodeURIComponent(artifact.artifactId)}/download`,
+  );
+  assert.equal(corruptRes.status, 409);
 });

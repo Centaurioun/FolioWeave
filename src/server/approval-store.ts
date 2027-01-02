@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { lstat, mkdir, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
 import { withStoreWriterLock, type StoreWriterLockErrorMessages } from './store-writer-lock.ts';
@@ -365,10 +366,19 @@ export class LocalApprovalStore {
     if (this.poisoned) throw new Error('APPROVAL_STORE_UNCERTAIN_STATE');
     if (this.loaded) return this.records.map(cloneRecord);
     if (!this.loadPromise) this.loadPromise = this.readStore();
-    const rows = await this.loadPromise;
-    this.records = rows;
-    this.loaded = true;
-    return this.records.map(cloneRecord);
+    try {
+      const rows = await this.loadPromise;
+      this.records = rows;
+      this.loaded = true;
+      return this.records.map(cloneRecord);
+    } catch (error) {
+      this.loadPromise = undefined;
+      throw error;
+    }
+  }
+
+  async loadReadOnly(): Promise<ApprovalRecord[]> {
+    return this.load();
   }
 
   async reload(): Promise<ApprovalRecord[]> {
@@ -515,9 +525,20 @@ export class LocalApprovalStore {
   private async readStore(): Promise<ApprovalRecord[]> {
     try {
       const info = await lstat(this.storagePath);
-      if (!info.isFile() || info.isSymbolicLink()) throw new Error('APPROVAL_STORE_NOT_REGULAR_FILE');
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error('APPROVAL_STORE_NOT_REGULAR_FILE');
       if ((info.mode & 0o077) !== 0) throw new Error('APPROVAL_STORE_PERMISSIONS_TOO_BROAD');
-      const text = await readFile(this.storagePath, 'utf8');
+      const handle = await open(this.storagePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      let text: string;
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== info.dev || opened.ino !== info.ino) {
+          throw new Error('APPROVAL_STORE_NOT_REGULAR_FILE');
+        }
+        if ((opened.mode & 0o077) !== 0) throw new Error('APPROVAL_STORE_PERMISSIONS_TOO_BROAD');
+        text = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
       let parsed: unknown;
       try { parsed = JSON.parse(text); } catch { throw new Error('APPROVAL_STORE_CORRUPT_JSON'); }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('APPROVAL_STORE_INVALID_SCHEMA');

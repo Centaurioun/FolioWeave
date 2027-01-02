@@ -45,6 +45,20 @@ export async function ensurePrivateJournalRoot(root: string): Promise<void> {
   }
 }
 
+export async function verifyExistingPrivateJournalRoot(root: string): Promise<boolean> {
+  let rootStat: Stats;
+  try {
+    rootStat = await lstat(root);
+  } catch (error) {
+    if (isMissingFileError(error)) return false;
+    throw error;
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || (rootStat.mode & 0o077) !== 0) {
+    throw new Error('Approval claim journal root must be a private, non-symlink directory');
+  }
+  return true;
+}
+
 export async function readPrivateClaimJournalFile(filePath: string): Promise<Buffer> {
   const before = await lstat(filePath);
   if (!isPrivateRegularLstat(before)) {
