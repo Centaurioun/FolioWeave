@@ -96,7 +96,6 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
       : inspectAuthorityStorage(ctx.executionAuthorityRoot) === 'present';
     const approvalKeyConfigured = Boolean(ctx.approvalHmacKey);
     const sessionAuthenticated = Boolean(localPairing.authenticate(getCookie(req, 'folio_local_session')));
-    const probeRequested = req.query.probeNative === '1';
     const liveBridge = await evaluateLiveNativeBridgeStatus(
       app,
       {
@@ -106,7 +105,7 @@ export function registerWorkspaceRoutes(ctx: ServerRouteContext): void {
         executionAuthorityProvisioned,
         approvalKeyConfigured,
       },
-      { probe: probeRequested },
+      { probe: false },
     );
 
     const securityNotice = restoreQuarantine
