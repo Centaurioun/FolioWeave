@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -212,4 +212,173 @@ test('orphan quarantine refuses symlinked/hardlinked orphan blobs and unexpected
 
   await writeFile(path.join(dataRoot, 'artifacts-v1', 'objects', 'report', 'unexpected.txt'), 'x', { mode: 0o600 });
   await assert.rejects(quarantineOrphanArtifacts(dataRoot, path.join(root, 'q-unexp')), /Unexpected non-blob/i);
+});
+
+async function writeOrphanBlob(dataRoot: string, kind: 'source' | 'derivative' | 'report', payload: Buffer) {
+  const artifactId = `art_${randomUUID()}`;
+  const blobPath = path.join(dataRoot, 'artifacts-v1', 'objects', kind, `${artifactId}.blob`);
+  await writeFile(blobPath, payload, { mode: 0o600 });
+  return { artifactId, blobPath, payload };
+}
+
+function createExdevError(): NodeJS.ErrnoException {
+  const error = new Error('Simulated cross-device link') as NodeJS.ErrnoException;
+  error.code = 'EXDEV';
+  return error;
+}
+
+async function replaceFileWithNewInode(targetPath: string, bytes: Buffer, tempDir: string): Promise<void> {
+  const stagingPath = path.join(tempDir, `replace-${randomUUID()}`);
+  await writeFile(stagingPath, bytes, { mode: 0o600 });
+  await rename(stagingPath, targetPath);
+}
+
+test('orphan quarantine rolls back moved blobs and removes empty target dirs on mid-loop failure', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-q-rollback-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+
+  const first = await writeOrphanBlob(dataRoot, 'source', Buffer.from('orphan-one-bytes'));
+  const second = await writeOrphanBlob(dataRoot, 'derivative', Buffer.from('orphan-two-bytes'));
+  const quarantineDest = path.join(root, 'quarantine-mid-fail');
+
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, quarantineDest, {
+      fault: async (event) => {
+        if (event.point === 'before-move-blob' && event.index === 1) {
+          throw new Error('simulated mid-loop move error');
+        }
+      },
+    }),
+    /simulated mid-loop move error/,
+  );
+
+  // Both blobs are restored/present in artifacts-v1 with intact bytes and 0o600 permissions
+  assert.deepEqual(await readFile(first.blobPath), first.payload);
+  assert.deepEqual(await readFile(second.blobPath), second.payload);
+  assert.equal((await lstat(first.blobPath)).mode & 0o777, 0o600);
+  // Empty quarantine directory tree was cleaned up
+  await assert.rejects(lstat(quarantineDest), { code: 'ENOENT' });
+});
+
+test('EXDEV copyAcrossDevicesAndUnlink removes destPath on hash mismatch and post-copy inode change', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-q-exdev-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+
+  // Case 1: SHA-256 mismatch (same size and inode overwritten in place before EXDEV copy)
+  const hashOrphan = await writeOrphanBlob(dataRoot, 'source', Buffer.from('aaaa1111'));
+  const hashDest = path.join(root, 'quarantine-exdev-hash');
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, hashDest, {
+      fault: async (event) => {
+        if (event.point !== 'force-exdev-on-rename') return;
+        await writeFile(hashOrphan.blobPath, Buffer.from('bbbb2222'), { mode: 0o600 });
+        throw createExdevError();
+      },
+    }),
+    /Quarantine copy integrity check failed/,
+  );
+  await assert.rejects(lstat(path.join(hashDest, 'objects', 'source', `${hashOrphan.artifactId}.blob`)), { code: 'ENOENT' });
+  await assert.rejects(lstat(hashDest), { code: 'ENOENT' });
+  await rm(hashOrphan.blobPath);
+
+  // Case 2: Post-copy source (dev, ino) change during EXDEV fallback
+  const inoOrphan = await writeOrphanBlob(dataRoot, 'report', Buffer.from('cccc3333'));
+  const inoDest = path.join(root, 'quarantine-exdev-ino');
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, inoDest, {
+      fault: async (event) => {
+        if (event.point === 'force-exdev-on-rename') throw createExdevError();
+        if (event.point !== 'after-exdev-copy-before-source-check') return;
+        await replaceFileWithNewInode(inoOrphan.blobPath, Buffer.from('cccc3333'), root);
+      },
+    }),
+    /Orphan artifact changed during quarantine copy/,
+  );
+  await assert.rejects(lstat(path.join(inoDest, 'objects', 'report', `${inoOrphan.artifactId}.blob`)), { code: 'ENOENT' });
+  await assert.rejects(lstat(inoDest), { code: 'ENOENT' });
+});
+
+test('rollback failure writes partial forensic manifest and never overwrites existing sourcePath', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-q-partial-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+
+  const first = await writeOrphanBlob(dataRoot, 'source', Buffer.from('first-orphan'));
+  const second = await writeOrphanBlob(dataRoot, 'derivative', Buffer.from('second-orphan'));
+  const third = await writeOrphanBlob(dataRoot, 'report', Buffer.from('third-orphan'));
+  const replacementBytes = Buffer.from('new-file-at-source-path');
+  const quarantineDest = path.join(root, 'quarantine-partial');
+
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, quarantineDest, {
+      fault: async (event) => {
+        if (event.point === 'before-move-blob' && event.index === 2) {
+          throw new Error('third blob failed');
+        }
+        if (event.point === 'before-rollback-blob' && event.artifactId === first.artifactId) {
+          await writeFile(first.blobPath, replacementBytes, { mode: 0o600 });
+        }
+      },
+    }),
+    /partial forensic manifest written/i,
+  );
+
+  // Second blob rolled back cleanly; first blob stayed in quarantine without overwriting new file at sourcePath
+  assert.deepEqual(await readFile(second.blobPath), second.payload);
+  assert.deepEqual(await readFile(first.blobPath), replacementBytes);
+  assert.deepEqual(await readFile(third.blobPath), third.payload);
+  const strandedPath = path.join(quarantineDest, 'objects', 'source', `${first.artifactId}.blob`);
+  assert.deepEqual(await readFile(strandedPath), first.payload);
+
+  const manifestPath = path.join(quarantineDest, 'quarantine-manifest-v1.json');
+  assert.equal((await lstat(manifestPath)).mode & 0o777, 0o600);
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+    status: string;
+    quarantinedCount: number;
+    totalBytes: number;
+    entries: Array<{ artifactId: string; sha256: string }>;
+  };
+  assert.equal(manifest.status, 'partial-rollback-failed');
+  assert.equal(manifest.quarantinedCount, 1);
+  assert.equal(manifest.totalBytes, first.payload.length);
+  assert.equal(manifest.entries.length, 1);
+  assert.equal(manifest.entries[0]?.artifactId, first.artifactId);
+  assert.equal(manifest.entries[0]?.sha256, sha256(first.payload));
+});
+
+test('manifest drift and application-restore-state-v1.json abort quarantine before any move occurs', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-q-guards-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { dataRoot } = await createOfflineDataRoot(root);
+
+  const orphan = await writeOrphanBlob(dataRoot, 'source', Buffer.from('guarded-orphan'));
+  const manifestPath = path.join(dataRoot, 'artifacts-v1', 'artifact-manifest-v1.json');
+
+  // Case 1: Manifest replaced (new inode) between scan and move loop
+  const driftDest = path.join(root, 'quarantine-drift');
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, driftDest, {
+      fault: async (event) => {
+        if (event.point !== 'before-manifest-reverify') return;
+        const current = await readFile(manifestPath);
+        await replaceFileWithNewInode(manifestPath, current, root);
+      },
+    }),
+    /Artifact manifest changed before orphan quarantine move execution/,
+  );
+  assert.deepEqual(await readFile(orphan.blobPath), orphan.payload);
+  await assert.rejects(lstat(driftDest), { code: 'ENOENT' });
+
+  // Case 2: application-restore-state-v1.json blocks quarantine before scan or dir creation
+  const restoreStatePath = path.join(dataRoot, 'application-restore-state-v1.json');
+  await writeFile(restoreStatePath, JSON.stringify({ status: 'pending' }), { mode: 0o600 });
+  const restoreDest = path.join(root, 'quarantine-restore-blocked');
+  await assert.rejects(
+    quarantineOrphanArtifacts(dataRoot, restoreDest),
+    /application-restore-state-v1\.json/i,
+  );
+  assert.deepEqual(await readFile(orphan.blobPath), orphan.payload);
+  await assert.rejects(lstat(restoreDest), { code: 'ENOENT' });
 });
