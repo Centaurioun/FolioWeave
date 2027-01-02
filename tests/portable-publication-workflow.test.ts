@@ -1,16 +1,25 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFile, lstat, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { buildSyntheticIdmlBuffer } from '../packages/fixtures/src/index.ts';
 import { exportPortablePublicationProfileBundle } from '../packages/design-dna/src/publication-profile.ts';
+import { registerPublicationDesign } from '../src/server/mcp/publication-design.ts';
 import { startStdioMcpServer } from '../src/server/mcp/stdio.ts';
+import { persistProfileFile, readProfileFile, type ProfileStorage } from '../src/server/production/profile-files.ts';
 import { prepareReferenceEra } from '../src/server/reference-era.ts';
 import { reviewReferenceIntake } from '../src/server/production/reference-intake.ts';
+import {
+  acquireProjectWriterLease,
+  getLeaseWriterFenceToken,
+  getProjectWriterFenceToken,
+  type WriterFencePolicy,
+} from '../src/server/writer-authority.ts';
 import { createLeasedTestProjectRepository, releaseLeasedTestProjectRepository } from './helpers/project-repository.ts';
 
 const digest = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
@@ -30,13 +39,13 @@ async function project(t: TestContext, issnOrCode = 'T01') {
     await repo.ingestBuffer(projectId, 'PRIVATE-' + variant + '.idml', await buildSyntheticIdmlBuffer(variant), false);
   }
   const dna = repo.getDesignDnaSummary(projectId)!;
-  const storage = { root, inbox: await temp(t), writable: true };
+  const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getProjectWriterFenceToken(repo) };
+  const storage = { root, inbox: await temp(t), writable: true as const, fencePolicy };
   const client = new Client({ name: 'profile-client', version: '1' });
   const [local, host] = InMemoryTransport.createLinkedPair();
-  const { server } = await startStdioMcpServer({
-    transport: host,
-    env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_INBOX_DIR: storage.inbox, FOLIOWEAVE_AGENT_PROPOSALS: '1' },
-  });
+  const server = new McpServer({ name: 'profile-server', version: '1' });
+  registerPublicationDesign(server, async () => repo, storage);
+  await server.connect(host);
   await client.connect(local);
   t.after(async () => { await client.close(); await server.close(); });
   const selection = { projectId, eraId: dna.activeEraId, expectedVersion: dna.stateVersion };
@@ -189,4 +198,58 @@ test('reference intake separates declared cover, print, interior, ambiguous and 
   assert.deepEqual(result.pendingInteriorExports, [digest('one')]);
   assert.equal(result.nativeExportAuthorized, false);
   assert.equal(result.interiorsVerified, false);
+});
+
+test('MCP stdio keeps publication-profiles-v1 read-only even with proposals enabled while readProfileFile stays functional', async t => {
+  const { root, storage, selection, call } = await project(t);
+  const live = await call('inspect_publication_profile');
+  const [local, host] = InMemoryTransport.createLinkedPair();
+  const { server } = await startStdioMcpServer({
+    transport: host,
+    env: { FOLIOWEAVE_DATA_DIR: root, FOLIOWEAVE_INBOX_DIR: storage.inbox, FOLIOWEAVE_AGENT_PROPOSALS: '1' },
+  });
+  const stdioClient = new Client({ name: 'stdio-ro-client', version: '1' });
+  await stdioClient.connect(local);
+  t.after(async () => { await stdioClient.close(); await server.close(); });
+  const toolNames = (await stdioClient.listTools()).tools.map(tool => tool.name);
+  assert.ok(toolNames.includes('inspect_publication_profile'));
+  assert.equal(toolNames.includes('export_publication_profile'), false);
+  assert.equal(toolNames.includes('import_publication_profile'), false);
+  const stdioInspect = await stdioClient.callTool({ name: 'inspect_publication_profile', arguments: selection });
+  assert.equal(stdioInspect.isError, false);
+  assert.equal(JSON.parse((stdioInspect.content as Array<{ text: string }>)[0].text).expectedDigest, live.expectedDigest);
+  assert.equal((await readdir(root)).includes('publication-profiles-v1'), false);
+
+  const exported = await call('export_publication_profile', { expectedDigest: live.expectedDigest });
+  await copyFile(join(root, 'publication-profiles-v1', exported.fileName), join(storage.inbox!, exported.fileName));
+  const readOnlyStorage: ProfileStorage = { root, inbox: storage.inbox, writable: false };
+  const fromLocal = await readProfileFile(readOnlyStorage, 'profile', exported.bundleSha256, 'local');
+  const fromInbox = await readProfileFile(readOnlyStorage, 'profile', exported.bundleSha256, 'inbox');
+  assert.deepEqual(fromLocal, fromInbox);
+});
+
+test('persistProfileFile rejects read-only storage and missing or revoked fence tokens before linking', async t => {
+  const root = await temp(t);
+  const readOnly: ProfileStorage = { root, writable: false };
+  const unfenced: WriterFencePolicy = { mode: 'explicit-unfenced', reason: 'unit-test' };
+  await assert.rejects(persistProfileFile(readOnly, 'profile', { ok: true }, unfenced), /PROFILE_STORAGE_READ_ONLY/);
+
+  const lease = await acquireProjectWriterLease(root, { createRoot: false });
+  const fencePolicy: WriterFencePolicy = { mode: 'fenced', token: getLeaseWriterFenceToken(lease) };
+  const writableStorage: ProfileStorage = { root, writable: true, fencePolicy };
+  await assert.rejects(
+    persistProfileFile(writableStorage, 'profile', { ok: true }, undefined as unknown as WriterFencePolicy),
+    /PROJECT_WRITER_AUTHORITY_REQUIRED/,
+  );
+  assert.equal((await readdir(root)).includes('publication-profiles-v1'), false);
+
+  const saved = await persistProfileFile(writableStorage, 'profile', { ok: true }, fencePolicy);
+  assert.equal(saved.validationStatus, 'structural-draft');
+  await lease.release();
+  await assert.rejects(
+    persistProfileFile(writableStorage, 'profile', { ok: false }, fencePolicy),
+    /PROJECT_WRITER_AUTHORITY_RELEASED/,
+  );
+  const files = await readdir(join(root, 'publication-profiles-v1'));
+  assert.deepEqual(files, [saved.fileName]);
 });

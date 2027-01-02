@@ -194,11 +194,12 @@ export async function inspectPublicationProfile(
 export async function exportPublicationProfile(
   read: Reader, input: z.infer<typeof ExportPublicationProfile>, storage: ProfileStorage,
 ) {
+  if (!storage.writable) throw new Error('PROFILE_STORAGE_READ_ONLY');
   const { profile, expectedDigest } = current(await read(), input);
   if (expectedDigest !== input.expectedDigest) throw new Error('PROFILE_CHANGED');
   validateSources(profile, profile);
   const bundle = exportPortablePublicationProfileBundle(draftOnly(profile));
-  const { hash, ...file } = await persistProfileFile(storage, 'profile', bundle);
+  const { hash, ...file } = await persistProfileFile(storage, 'profile', bundle, storage.fencePolicy);
   return {
     status: 'exported-draft', bundleSha256: hash, profileSha256: bundle.profileSha256,
     ...file, ...summary(bundle.profile, expectedDigest),
@@ -208,6 +209,7 @@ export async function exportPublicationProfile(
 export async function importPublicationProfile(
   read: Reader, input: z.infer<typeof ImportPublicationProfile>, storage: ProfileStorage,
 ) {
+  if (!storage.writable) throw new Error('PROFILE_STORAGE_READ_ONLY');
   const raw = await readProfileFile(storage, 'profile', input.bundleSha256, input.source);
   const { profile: live, expectedDigest } = current(await read(), input);
   const { profile } = importProjectPublicationProfile(raw, {
@@ -217,7 +219,7 @@ export async function importPublicationProfile(
   const draft = draftSchema.parse({
     projectId: input.projectId, expectedDigest, bundleSha256: input.bundleSha256, profile: draftOnly(profile),
   });
-  const { hash, ...file } = await persistProfileFile(storage, 'draft', draft);
+  const { hash, ...file } = await persistProfileFile(storage, 'draft', draft, storage.fencePolicy);
   return {
     status: 'imported-draft', draftSha256: hash, bundleSha256: input.bundleSha256,
     ...file, ...importedSummary(draft.profile, expectedDigest, input.eraId),
