@@ -83,6 +83,36 @@ export const PROJECT_WRITER_AUTHORITY_ERROR_CODES = new Set<string>([
 export function isProjectWriterAuthorityError(error: unknown): error is Error {
   return error instanceof Error && PROJECT_WRITER_AUTHORITY_ERROR_CODES.has(error.message);
 }
+
+export function rethrowWriterAuthorityError(error: unknown): void {
+  if (isProjectWriterAuthorityError(error)) {
+    throw error;
+  }
+}
+
+export function withWriterAuthorityPassthroughSync<T>(
+  fn: () => T,
+  onDomainError: (error: unknown) => T,
+): T {
+  try {
+    return fn();
+  } catch (error) {
+    rethrowWriterAuthorityError(error);
+    return onDomainError(error);
+  }
+}
+
+export async function withWriterAuthorityPassthrough<T>(
+  fn: () => Promise<T> | T,
+  onDomainError: (error: unknown) => Promise<T> | T,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    rethrowWriterAuthorityError(error);
+    return await onDomainError(error);
+  }
+}
 const leases = new WeakMap<ProjectWriterLease, LeaseRecord>();
 const repositories = new WeakMap<WriterBoundRepository, LeaseRecord>();
 const fenceTokens = new WeakMap<WriterFenceToken, FenceTokenBinding>();

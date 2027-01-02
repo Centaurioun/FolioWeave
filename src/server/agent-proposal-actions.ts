@@ -24,7 +24,11 @@ import {
   loadProposal,
   proposalStatus,
 } from './agent-proposal-store.ts';
-import { withProjectWriterOperation, type WriterFencePolicy } from './writer-authority.ts';
+import {
+  withProjectWriterOperation,
+  withWriterAuthorityPassthrough,
+  type WriterFencePolicy,
+} from './writer-authority.ts';
 
 export function proposalBaseline(repo: ProjectRepository, action: ProposalAction) {
   if (action.kind === 'create_project') {
@@ -417,12 +421,11 @@ async function applyInboxIngestAction(
     expected: ctx.proposal.before,
   };
   for (const entry of action.files) {
-    try {
-      const earlyReceipt = await ingestSingleInboxEntry(ctx, action, entry, progress);
-      if (earlyReceipt) return earlyReceipt;
-    } catch {
-      return buildIngestReceipt(ctx, action, 'uncertain', progress);
-    }
+    const earlyReceipt = await withWriterAuthorityPassthrough(
+      () => ingestSingleInboxEntry(ctx, action, entry, progress),
+      () => buildIngestReceipt(ctx, action, 'uncertain', progress),
+    );
+    if (earlyReceipt) return earlyReceipt;
   }
   return buildIngestReceipt(ctx, action, 'applied', progress);
 }
@@ -561,9 +564,8 @@ export async function applyAutomaticProposal(
     const actorId = input.actorId ?? 'local-automation';
     const decision = input.decision ?? 'apply-local-draft';
     const claimed = await claimProposal(input.root, input.requestId, actorId, decision, input.fencePolicy);
-    let receipt: ProposalReceipt;
-    try {
-      receipt = await applyProposal(
+    const receipt: ProposalReceipt = await withWriterAuthorityPassthrough(
+      () => applyProposal(
         input.repo,
         input.root,
         input.inbox,
@@ -571,10 +573,9 @@ export async function applyAutomaticProposal(
         input.requestId,
         claimed,
         input.composition,
-      );
-    } catch {
-      receipt = { requestId: input.requestId, state: 'uncertain' };
-    }
+      ),
+      () => ({ requestId: input.requestId, state: 'uncertain' as const }),
+    );
     return finishProposal(input.root, receipt, input.fencePolicy);
   });
 }
