@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import { DEFAULT_READONLY_MAX_METADATA_BYTES, readOwnedPrivateFile } from './readonly-fs-helpers.ts';
 import { withStoreWriterLock, type StoreWriterLockErrorMessages } from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
@@ -410,6 +411,29 @@ export class LocalApprovalStore {
     });
   }
 
+  async readOnlyGet(approvalId: string): Promise<ApprovalRecord | null> {
+    const records = await this.readOnlyRecords();
+    const record = records.find((row) => row.approvalId === approvalId);
+    return record ? cloneRecord(record) : null;
+  }
+
+  async readOnlyVerify(approvalId: string, expectedScope: ApprovalScope, actorId: string): Promise<boolean> {
+    const scope = tryValidateScope(expectedScope);
+    if (!scope || !isNonEmptyString(actorId)) return false;
+    const records = await this.readOnlyRecords();
+    return isVerifiedApproval(records, approvalId, scope, actorId, this.now);
+  }
+
+  async readOnlyVerifyConsumedLineageApproval(expected: ConsumedLineageApprovalExpectation): Promise<boolean> {
+    if (!hasConsumedLineageScopeInput(expected)) return false;
+    const expectedScope = tryValidateScope(expected.scope);
+    if (!expectedScope || !hasValidConsumedLineageFields(expected)) return false;
+    const records = await this.readOnlyRecords();
+    const record = records.find((row) => row.approvalId === expected.approvalId);
+    if (!record || !matchesConsumedLineageRecord(record, expected, this.now)) return false;
+    return sameScope(record.scope, expectedScope);
+  }
+
   async revoke(approvalId: string, actorId: string): Promise<ApprovalRecord> {
     return this.serialized(async () => {
       return this.withWriterLock(async () => {
@@ -512,25 +536,23 @@ export class LocalApprovalStore {
     return record;
   }
 
+  private async readOnlyRecords(): Promise<ApprovalRecord[]> {
+    const file = await readOwnedPrivateFile(this.storagePath, {
+      maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+      unsafeMessage: 'APPROVAL_STORE_NOT_REGULAR_FILE',
+      changedMessage: 'APPROVAL_STORE_CHANGED_DURING_READ',
+      tooLargeMessage: 'APPROVAL_STORE_TOO_LARGE',
+    });
+    if (!file) return [];
+    return parseApprovalStoreText(file.bytes.toString('utf8'));
+  }
+
   private async readStore(): Promise<ApprovalRecord[]> {
     try {
       const info = await lstat(this.storagePath);
       if (!info.isFile() || info.isSymbolicLink()) throw new Error('APPROVAL_STORE_NOT_REGULAR_FILE');
       if ((info.mode & 0o077) !== 0) throw new Error('APPROVAL_STORE_PERMISSIONS_TOO_BROAD');
-      const text = await readFile(this.storagePath, 'utf8');
-      let parsed: unknown;
-      try { parsed = JSON.parse(text); } catch { throw new Error('APPROVAL_STORE_CORRUPT_JSON'); }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('APPROVAL_STORE_INVALID_SCHEMA');
-      const file = parsed as Record<string, unknown>;
-      exactKeys(file, ['schemaVersion', 'records'], 'STORE');
-      if (file.schemaVersion !== SCHEMA_VERSION || !Array.isArray(file.records)) {
-        throw new Error('APPROVAL_STORE_UNSUPPORTED_SCHEMA');
-      }
-      const rows = file.records.map(validateRecord);
-      if (new Set(rows.map((row) => row.approvalId)).size !== rows.length) {
-        throw new Error('APPROVAL_STORE_DUPLICATE_ID');
-      }
-      return rows;
+      return parseApprovalStoreText(await readFile(this.storagePath, 'utf8'));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw error;
@@ -599,6 +621,50 @@ export class LocalApprovalStore {
       },
     });
   }
+}
+
+function tryValidateScope(input: unknown): ApprovalScope | null {
+  try {
+    return validateScope(input);
+  } catch {
+    return null;
+  }
+}
+
+function hasConsumedLineageScopeInput(expected: ConsumedLineageApprovalExpectation): boolean {
+  if (!expected || typeof expected !== 'object') return false;
+  if (!expected.scope || typeof expected.scope !== 'object') return false;
+  return Object.hasOwn(expected.scope, LINEAGE_SCOPE_KEY);
+}
+
+function isVerifiedApproval(
+  records: readonly ApprovalRecord[],
+  approvalId: string,
+  scope: ApprovalScope,
+  actorId: string,
+  now: () => number,
+): boolean {
+  const record = records.find((row) => row.approvalId === approvalId);
+  if (!record || record.actorId !== actorId) return false;
+  if (!sameScope(record.scope, scope)) return false;
+  if (Date.parse(record.expiresAt) <= now()) return false;
+  return !record.revokedAt && !record.consumedAt;
+}
+
+function parseApprovalStoreText(text: string): ApprovalRecord[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new Error('APPROVAL_STORE_CORRUPT_JSON'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('APPROVAL_STORE_INVALID_SCHEMA');
+  const file = parsed as Record<string, unknown>;
+  exactKeys(file, ['schemaVersion', 'records'], 'STORE');
+  if (file.schemaVersion !== SCHEMA_VERSION || !Array.isArray(file.records)) {
+    throw new Error('APPROVAL_STORE_UNSUPPORTED_SCHEMA');
+  }
+  const rows = file.records.map(validateRecord);
+  if (new Set(rows.map((row) => row.approvalId)).size !== rows.length) {
+    throw new Error('APPROVAL_STORE_DUPLICATE_ID');
+  }
+  return rows;
 }
 
 export function bindApprovalStoreWriterFence(store: LocalApprovalStore, token: WriterFenceToken): void {

@@ -1,10 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import { mkdir, open, readFile, readdir, lstat, link, unlink, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NativeArtifactMetadata, NativeArtifactMetadataSchema, type NativeJobState } from '../../packages/contracts/src/index.ts';
 import { fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import {
+  assertOwnedPrivateDirectory,
+  DEFAULT_READONLY_MAX_ARTIFACT_BYTES,
+  DEFAULT_READONLY_MAX_METADATA_BYTES,
+  isMissingFsError,
+  isUnchangedFileStat,
+  readOwnedPrivateFile,
+} from './readonly-fs-helpers.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
 const MANIFEST = 'artifact-manifest-v1.json';
@@ -165,6 +173,54 @@ export class LocalArtifactStore {
   async list(): Promise<NativeArtifactMetadata[]> {
     this.requireLoaded();
     return [...this.artifacts.values()].map(value => ({ ...value }));
+  }
+
+  async readOnlyGet(artifactId: string): Promise<NativeArtifactMetadata | null> {
+    if (!SAFE_ID.test(artifactId)) return null;
+    const { artifacts } = await this.readOnlySnapshot();
+    const value = artifacts.get(artifactId);
+    return value ? { ...value } : null;
+  }
+
+  async readOnlyList(): Promise<NativeArtifactMetadata[]> {
+    const { artifacts } = await this.readOnlySnapshot();
+    return [...artifacts.values()].map((value) => ({ ...value }));
+  }
+
+  async readOnlyRead(artifactId: string): Promise<Buffer> {
+    if (!SAFE_ID.test(artifactId)) throw new Error('Artifact not found');
+    const { artifacts, manifestStat } = await this.readOnlySnapshot();
+    const metadata = artifacts.get(artifactId);
+    if (!metadata || !manifestStat) throw new Error('Artifact not found');
+    const bytes = await this.readOnlyObjectBytes(metadata);
+    const currentManifest = await lstat(join(this.root, MANIFEST));
+    if (!isUnchangedFileStat(manifestStat, currentManifest)) {
+      throw new Error('ARTIFACT_INDEX_CHANGED');
+    }
+    return bytes;
+  }
+
+  async readOnlyAudit(): Promise<{ orphanFileIds: string[]; missingArtifactIds: string[]; corruptArtifactIds: string[] }> {
+    const { exists, artifacts } = await this.readOnlySnapshot();
+    if (!exists) {
+      return { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] };
+    }
+    const orphanFileIds = await this.collectReadOnlyOrphans(new Set(artifacts.keys()));
+    const missingArtifactIds: string[] = [];
+    const corruptArtifactIds: string[] = [];
+    for (const metadata of artifacts.values()) {
+      try {
+        await this.readOnlyObjectBytes(metadata);
+      } catch (error) {
+        if (isMissingFsError(error)) missingArtifactIds.push(metadata.artifactId);
+        else corruptArtifactIds.push(metadata.artifactId);
+      }
+    }
+    return {
+      orphanFileIds: orphanFileIds.sort(),
+      missingArtifactIds: missingArtifactIds.sort(),
+      corruptArtifactIds: corruptArtifactIds.sort(),
+    };
   }
 
   async recordMaterialization(record: NonNullable<NativeArtifactMetadata['materializations']>[number]): Promise<void> {
@@ -361,6 +417,68 @@ export class LocalArtifactStore {
     });
   }
 
+  private async readOnlySnapshot(): Promise<{
+    exists: boolean;
+    artifacts: Map<string, NativeArtifactMetadata>;
+    manifestStat: Stats | null;
+  }> {
+    const rootStat = await assertOwnedPrivateDirectory(this.root, 'ARTIFACT_DIRECTORY_UNAVAILABLE');
+    if (!rootStat) return { exists: false, artifacts: new Map(), manifestStat: null };
+    const manifestPath = join(this.root, MANIFEST);
+    const manifest = await readOwnedPrivateFile(manifestPath, {
+      maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+      unsafeMessage: 'Unsafe artifact manifest',
+      changedMessage: 'Artifact manifest changed during open',
+      tooLargeMessage: 'ARTIFACT_INDEX_UNAVAILABLE',
+    });
+    if (!manifest) return { exists: true, artifacts: new Map(), manifestStat: null };
+    return {
+      exists: true,
+      artifacts: parseArtifactManifestText(manifest.bytes.toString('utf8')),
+      manifestStat: manifest.stat,
+    };
+  }
+
+  private async readOnlyObjectBytes(metadata: NativeArtifactMetadata): Promise<Buffer> {
+    if (metadata.sizeBytes > DEFAULT_READONLY_MAX_ARTIFACT_BYTES) {
+      throw new Error('ARTIFACT_UNAVAILABLE');
+    }
+    await assertOwnedPrivateDirectory(join(this.root, 'objects'), 'ARTIFACT_DIRECTORY_UNAVAILABLE');
+    await assertOwnedPrivateDirectory(join(this.root, 'objects', metadata.kind), 'ARTIFACT_DIRECTORY_UNAVAILABLE');
+    const objectFile = await readOwnedPrivateFile(this.objectPath(metadata), {
+      maxBytes: DEFAULT_READONLY_MAX_ARTIFACT_BYTES,
+      unsafeMessage: 'Unsafe artifact object',
+      changedMessage: 'Artifact object changed during read',
+      tooLargeMessage: 'ARTIFACT_UNAVAILABLE',
+    });
+    if (!objectFile) {
+      const missing = new Error('Artifact not found') as NodeJS.ErrnoException;
+      missing.code = 'ENOENT';
+      throw missing;
+    }
+    if (objectFile.bytes.length !== metadata.sizeBytes || HASH(objectFile.bytes) !== metadata.sha256) {
+      throw new Error('Artifact integrity check failed');
+    }
+    return objectFile.bytes;
+  }
+
+  private async collectReadOnlyOrphans(known: ReadonlySet<string>): Promise<string[]> {
+    const orphanFileIds: string[] = [];
+    const objectsDir = await assertOwnedPrivateDirectory(join(this.root, 'objects'), 'ARTIFACT_DIRECTORY_UNAVAILABLE');
+    if (!objectsDir) return orphanFileIds;
+    for (const kind of ['source', 'derivative', 'report'] as const) {
+      const kindPath = join(this.root, 'objects', kind);
+      const kindStat = await assertOwnedPrivateDirectory(kindPath, 'ARTIFACT_DIRECTORY_UNAVAILABLE');
+      if (!kindStat) continue;
+      const entries = await readdir(kindPath, { withFileTypes: true });
+      for (const entry of entries) {
+        const match = /^(art_[a-f0-9-]{36})\.blob$/.exec(entry.name);
+        if (match && !known.has(match[1])) orphanFileIds.push(match[1]);
+      }
+    }
+    return orphanFileIds;
+  }
+
   private async readManifest(manifestPath: string): Promise<Map<string, NativeArtifactMetadata>> {
     const stat = await lstat(manifestPath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('Unsafe artifact manifest');
@@ -368,14 +486,7 @@ export class LocalArtifactStore {
     try {
       const opened = await file.stat();
       if (opened.dev !== stat.dev || opened.ino !== stat.ino || !opened.isFile() || opened.nlink !== 1) throw new Error('Artifact manifest changed during open');
-      const value = LocalArtifactManifestSchema.parse(JSON.parse(await file.readFile('utf8')));
-      const map = new Map<string, NativeArtifactMetadata>();
-      for (const raw of value.artifacts) {
-        const entry = NativeArtifactMetadataSchema.parse(raw);
-        if (!SAFE_ID.test(entry.artifactId) || map.has(entry.artifactId)) throw new Error('Invalid or duplicate artifact identity');
-        map.set(entry.artifactId, { ...entry, cleanupState: entry.cleanupState ?? 'active' });
-      }
-      return map;
+      return parseArtifactManifestText(await file.readFile('utf8'));
     } finally { await file.close(); }
   }
 
@@ -422,6 +533,19 @@ export class LocalArtifactStore {
     await prior;
     try { return await operation(); } finally { release(); }
   }
+}
+
+function parseArtifactManifestText(text: string): Map<string, NativeArtifactMetadata> {
+  const value = LocalArtifactManifestSchema.parse(JSON.parse(text));
+  const map = new Map<string, NativeArtifactMetadata>();
+  for (const raw of value.artifacts) {
+    const entry = NativeArtifactMetadataSchema.parse(raw);
+    if (!SAFE_ID.test(entry.artifactId) || map.has(entry.artifactId)) {
+      throw new Error('Invalid or duplicate artifact identity');
+    }
+    map.set(entry.artifactId, { ...entry, cleanupState: entry.cleanupState ?? 'active' });
+  }
+  return map;
 }
 
 export function bindArtifactStoreWriterFence(store: LocalArtifactStore, token: WriterFenceToken): void {

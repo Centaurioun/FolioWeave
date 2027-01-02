@@ -15,6 +15,12 @@ import {
 import { evaluateIdmlInddLineage, idmlInddLineageApprovalScopeDigest, idmlInddLineageScopeDigest } from '../../packages/native-bridge/src/idml-indd-lineage.ts';
 import type { LocalApprovalStore } from './approval-store.ts';
 import { fencedAppendJournalLine, fencedAtomicReplaceFile } from './fenced-persistence.ts';
+import {
+  assertOwnedPrivateDirectory,
+  DEFAULT_READONLY_MAX_METADATA_BYTES,
+  inspectJournalTailSync,
+  readOwnedPrivateFile,
+} from './readonly-fs-helpers.ts';
 import { withStoreWriterLock, type StoreWriterLockErrorMessages } from './store-writer-lock.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 
@@ -345,6 +351,53 @@ export class NativeJobStore {
   async list(): Promise<NativeJobRecord[]> {
     this.assertLoaded();
     return [...this.jobs.values()].map((job) => structuredClone(job));
+  }
+
+  async readOnlyGet(jobId: string): Promise<NativeJobRecord | null> {
+    const snapshot = await this.readOnlySnapshot();
+    const job = snapshot.jobs.get(jobId);
+    return job ? structuredClone(job) : null;
+  }
+
+  async readOnlyFindIdempotent(projectId: string, key: string): Promise<NativeJobRecord | null> {
+    const snapshot = await this.readOnlySnapshot();
+    const jobId = snapshot.idempotency.get(idempotencyKey(projectId, key));
+    if (!jobId) return null;
+    const job = snapshot.jobs.get(jobId);
+    return job ? structuredClone(job) : null;
+  }
+
+  async readOnlyList(): Promise<NativeJobRecord[]> {
+    const snapshot = await this.readOnlySnapshot();
+    return [...snapshot.jobs.values()].map((job) => structuredClone(job));
+  }
+
+  readOnlyGetRecoveryDiagnostics(): readonly string[] {
+    return inspectJournalTailSync(this.root, 'jobs.journal', {
+      maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+      tornTailDiagnostic: 'Final unterminated journal bytes were observed in read-only mode without modifying disk.',
+      unsafeDiagnostic: 'Native job journal could not be verified in read-only mode.',
+    });
+  }
+
+  private async readOnlySnapshot(): Promise<NativeJobStore> {
+    const staging = new NativeJobStore(this.root, { now: this.options.now, snapshotEvery: this.options.snapshotEvery });
+    const rootStat = await assertOwnedPrivateDirectory(this.root, 'Native job store root must be a private, non-symlink directory');
+    if (!rootStat) return staging;
+    const checkpoint = await readOnlyJobSnapshotCheckpoint(this.root);
+    const journal = await readOwnedPrivateFile(path.join(this.root, 'jobs.journal'), {
+      maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+      unsafeMessage: 'Native job store file is not private and regular: jobs.journal',
+      changedMessage: 'Native job store file changed during read: jobs.journal',
+      tooLargeMessage: 'Native job journal exceeds read-only size limit',
+    });
+    if (!journal) {
+      if (checkpoint && checkpoint.sequence > 0) throw new Error('Native job snapshot exists without its journal; reads are blocked');
+      return staging;
+    }
+    const completeLength = journal.bytes.lastIndexOf(0x0a) + 1;
+    staging.replayJournalLines(journal.bytes.subarray(0, completeLength), checkpoint);
+    return staging;
   }
 
   async recover(): Promise<NativeJobRecord[]> {
@@ -801,6 +854,23 @@ async function assertConsumedLineageApproval(
   if (!verified) {
     throw new Error('Persisted consumed lineage approval is missing or does not match the job and lineage scope');
   }
+}
+
+async function readOnlyJobSnapshotCheckpoint(root: string): Promise<Snapshot | undefined> {
+  const file = await readOwnedPrivateFile(path.join(root, 'jobs.snapshot'), {
+    maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+    unsafeMessage: 'Native job store file is not private and regular: jobs.snapshot',
+    changedMessage: 'Native job store file changed during read: jobs.snapshot',
+    tooLargeMessage: 'Native job snapshot exceeds read-only size limit',
+  });
+  if (!file) return undefined;
+  let checkpoint: Snapshot;
+  try { checkpoint = SnapshotSchema.parse(JSON.parse(file.bytes.toString('utf8'))); }
+  catch { throw new Error('Native job snapshot is corrupt or has an unknown schema'); }
+  if (new Set(checkpoint.jobs.map((job) => job.jobId)).size !== checkpoint.jobs.length) {
+    throw new Error('Native job snapshot contains duplicate job IDs');
+  }
+  return checkpoint;
 }
 
 async function readPrivateFile(filePath: string): Promise<Buffer> {

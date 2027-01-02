@@ -7,6 +7,12 @@ import {
 import type { LocalApprovalStore } from './approval-store.ts';
 import type { LocalPairingIdentity } from './local-pairing.ts';
 import { IdempotencyConflictError, type NativeJobStore } from './native-job-store.ts';
+import {
+  assertOwnedPrivateDirectory,
+  DEFAULT_READONLY_MAX_METADATA_BYTES,
+  inspectJournalTailSync,
+  readOwnedPrivateFile,
+} from './readonly-fs-helpers.ts';
 import { assertWriterFenceToken, type WriterFenceToken } from './writer-authority.ts';
 import {
   computeTargetSafetyFacts,
@@ -236,6 +242,69 @@ export class ApprovalClaimJournal {
   async getClaimHistory(claimId: string): Promise<ApprovalClaimEvent[]> {
     this.assertLoaded();
     return this.projection.getClaimHistory(claimId);
+  }
+
+  readOnlyGetRecoveryDiagnostics(): readonly string[] {
+    return inspectJournalTailSync(this.root, CLAIM_JOURNAL_FILENAME, {
+      maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+      tornTailDiagnostic: 'Final unterminated approval claim journal bytes were observed in read-only mode without modifying disk.',
+      unsafeDiagnostic: 'Approval claim journal could not be verified in read-only mode.',
+    });
+  }
+
+  async readOnlyGetClaim(claimId: string): Promise<ApprovalClaimRecord | null> {
+    const projection = await this.readOnlySnapshot();
+    return projection.getClaim(claimId);
+  }
+
+  async readOnlyFindByIdempotency(projectId: string, key: string): Promise<ApprovalClaimRecord | null> {
+    const projection = await this.readOnlySnapshot();
+    return projection.findByIdempotency(projectId, key);
+  }
+
+  async readOnlyListClaims(): Promise<ApprovalClaimRecord[]> {
+    const projection = await this.readOnlySnapshot();
+    return projection.listClaims();
+  }
+
+  async readOnlyGetClaimHistory(claimId: string): Promise<ApprovalClaimEvent[]> {
+    const projection = await this.readOnlySnapshot();
+    return projection.getClaimHistory(claimId);
+  }
+
+  private async readOnlySnapshot(): Promise<ClaimJournalProjection> {
+    const projection = new ClaimJournalProjection();
+    const rootStat = await assertOwnedPrivateDirectory(
+      this.root,
+      'Approval claim journal root must be a private, non-symlink directory',
+    );
+    if (!rootStat) return projection;
+    const journalPath = path.join(this.root, CLAIM_JOURNAL_FILENAME);
+    const file = await readOwnedPrivateFile(journalPath, {
+      maxBytes: DEFAULT_READONLY_MAX_METADATA_BYTES,
+      unsafeMessage: `Approval claim journal file is not private and regular: ${CLAIM_JOURNAL_FILENAME}`,
+      changedMessage: `Approval claim journal file changed during read: ${CLAIM_JOURNAL_FILENAME}`,
+      tooLargeMessage: 'Approval claim journal exceeds read-only size limit',
+    });
+    if (!file) return projection;
+    const completeLength = file.bytes.lastIndexOf(0x0a) + 1;
+    const lines = file.bytes.subarray(0, completeLength).toString('utf8').split('\n').filter(Boolean);
+    const onCorrupt = (message: string) => new ApprovalAdmissionError(
+      'JOURNAL_CORRUPT_RECONCILIATION_REQUIRED',
+      503,
+      'JOURNAL_CORRUPT_RECONCILIATION_REQUIRED',
+      `JOURNAL_CORRUPT_RECONCILIATION_REQUIRED: Approval claim journal ${message}`,
+    );
+    for (const line of lines) {
+      const event = decodeAndVerifyClaimJournalLine(
+        line,
+        projection.getSequence() + 1,
+        projection.getLastDigest(),
+        onCorrupt,
+      );
+      projection.applyEvent(event, onCorrupt);
+    }
+    return projection;
   }
 
   /**

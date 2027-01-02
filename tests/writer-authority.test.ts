@@ -1137,3 +1137,246 @@ test('read-only discovery store reports expired active records without modifying
   assert.deepEqual(await readFile(journalPath), beforeBytes, 'read-only discovery status must not rewrite journal.json');
   assert.equal((await stat(journalPath)).mtimeMs, beforeMtimeMs, 'read-only discovery status must not touch journal.json mtime');
 });
+
+async function chmodTreeRecursive(target: string, dirMode: number, fileMode: number): Promise<void> {
+  const { chmod, lstat } = await import('node:fs/promises');
+  const st = await lstat(target);
+  if (!st.isDirectory()) {
+    await chmod(target, fileMode);
+    return;
+  }
+  const entries = await readdir(target);
+  if ((dirMode & 0o200) !== 0) await chmod(target, dirMode);
+  for (const name of entries) {
+    await chmodTreeRecursive(path.join(target, name), dirMode, fileMode);
+  }
+  if ((dirMode & 0o200) === 0) await chmod(target, dirMode);
+}
+
+async function seedJobAndArtifact(root: string, projectId: string, label: string) {
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  try {
+    const artifactStore = new LocalArtifactStore(path.join(root, 'artifacts-v1'), { fenceToken });
+    const jobStore = new NativeJobStore(path.join(root, 'native-jobs-v1'), { fenceToken });
+    await artifactStore.load();
+    await jobStore.load();
+    const bytes = Buffer.from(`%PDF-1.4\n% synthetic ${label}\n`, 'utf8');
+    const artifact = await artifactStore.putSource({ projectId, bytes, validationStatus: 'structural' });
+    const job = await jobStore.create({
+      projectId,
+      idempotencyKey: `idem-${label}`,
+      requestDigest: 'a'.repeat(64),
+      mode: 'inspect',
+      documentId: `doc-${label}`,
+      sourceArtifactId: artifact.artifactId,
+      sourceSha256: artifact.sha256,
+      issuePlanId: 'plan-1',
+      issuePlanVersion: 1,
+    });
+    return { artifact, bytes, job };
+  } finally {
+    lease.releaseSync();
+  }
+}
+
+async function seedChannelSessionOnJob(root: string, jobId: string): Promise<string> {
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const fenceToken = getLeaseWriterFenceToken(lease);
+  try {
+    const jobStore = new NativeJobStore(path.join(root, 'native-jobs-v1'), { fenceToken });
+    await jobStore.load();
+    await jobStore.transition(jobId, 'running');
+    await jobStore.transition(jobId, 'succeeded');
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + 60_000).toISOString();
+    const sessionId = 'f'.repeat(32);
+    await jobStore.recordHostChannelLifecycle(jobId, {
+      sessionId,
+      requestId: 'request-1',
+      credentialDigest: '1'.repeat(64),
+      nonceDigest: '2'.repeat(64),
+      targetScopeDigest: '3'.repeat(64),
+      activationScopeDigest: '4'.repeat(64),
+      expectedHostVersion: '21.0.0',
+      expectedUxpVersion: '8.0.0',
+      pluginSha256: '5'.repeat(64),
+      phase: 'pairing-active',
+      issuedAt: nowIso,
+      expiresAt: expiresIso,
+      updatedAt: nowIso,
+    });
+    return sessionId;
+  } finally {
+    lease.releaseSync();
+  }
+}
+
+test('read-only auxiliary store facades return empty results on missing roots without touching disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-empty-stores-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  const { jobStore, artifactStore, approvalStore, claimJournal } = await initializeBoundServerStores({
+    dataRoot: root,
+    readOnly: true,
+    repository,
+  });
+
+  assert.equal(await jobStore.get('missing-job'), null);
+  assert.equal(await jobStore.findIdempotent('project-1', 'idem-1'), null);
+  assert.deepEqual(await jobStore.list(), []);
+  assert.deepEqual(jobStore.getRecoveryDiagnostics(), []);
+
+  assert.equal(await artifactStore.get('art_00000000-0000-0000-0000-000000000000'), null);
+  assert.deepEqual(await artifactStore.list(), []);
+  assert.deepEqual(await artifactStore.audit(), { orphanFileIds: [], missingArtifactIds: [], corruptArtifactIds: [] });
+  await assert.rejects(artifactStore.read('art_00000000-0000-0000-0000-000000000000'), /Artifact not found/);
+
+  assert.equal(await approvalStore.get('missing-approval'), null);
+  assert.equal(
+    await approvalStore.verify('missing-approval', {
+      projectId: 'project-1', documentId: 'doc-1', sourceSha256: 'b'.repeat(64),
+      documentFingerprint: 'c'.repeat(64), operationDigest: 'd'.repeat(64),
+      planId: 'plan-1', planVersion: 1, capabilities: ['inspect'],
+    }, 'actor-1'),
+    false,
+  );
+
+  assert.equal(await claimJournal.getClaim('missing-claim'), null);
+  assert.equal(await claimJournal.findByIdempotency('project-1', 'idem-1'), null);
+  assert.deepEqual(await claimJournal.listClaims(), []);
+  assert.deepEqual(await claimJournal.getClaimHistory('missing-claim'), []);
+  assert.deepEqual(claimJournal.getRecoveryDiagnostics(), []);
+
+  assert.deepEqual(await readdir(root, { recursive: true }), [], 'empty read-only reads must never create files');
+});
+
+async function startReadOnlyTestServer(
+  t: test.TestContext,
+  root: string,
+): Promise<{ origin: string; headers: Record<string, string> }> {
+  const app = await createAppServer({
+    dataRoot: root,
+    projectRepository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+    readOnly: true,
+  });
+  const listener = app.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await chmodTreeRecursive(root, 0o700, 0o600).catch(() => undefined);
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = `http://127.0.0.1:${address.port}`;
+  const headers = { 'X-FolioWeave-Local-Token': app.locals.localApiToken as string, Origin: origin };
+  return { origin, headers };
+}
+
+async function seedProjectRoot(prefix: string): Promise<{ root: string; projectId: string }> {
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
+  const lease = await acquireProjectWriterLease(root, { adjustRootPermissions: false });
+  const writer = new ProjectRepository(path.join(root, 'projects-v1'));
+  bindProjectRepository(lease, writer);
+  await writer.ensureInitialized();
+  const project = writer.listProjects()[0]!;
+  lease.releaseSync();
+  return { root, projectId: project.projectId };
+}
+
+test('read-only HTTP routes succeed on empty, populated, and read-only-permission roots and observe live commits', async (t) => {
+  const { root, projectId } = await seedProjectRoot('folioweave-readonly-http-live-');
+  const { origin, headers } = await startReadOnlyTestServer(t, root);
+
+  const emptyJobs = await fetch(`${origin}/api/render-jobs?projectId=${encodeURIComponent(projectId)}`, { headers });
+  assert.equal(emptyJobs.status, 200);
+  assert.deepEqual((await emptyJobs.json() as { jobs: unknown[] }).jobs, []);
+  const missingArtifact = await fetch(`${origin}/api/artifacts/art_00000000-0000-0000-0000-000000000000/download`, { headers });
+  assert.equal(missingArtifact.status, 404);
+
+  const first = await seedJobAndArtifact(root, projectId, 'first');
+  const sessionId = await seedChannelSessionOnJob(root, first.job.jobId);
+
+  const jobsAfterFirst = await fetch(`${origin}/api/render-jobs?projectId=${encodeURIComponent(projectId)}`, { headers });
+  assert.equal(jobsAfterFirst.status, 200);
+  assert.deepEqual((await jobsAfterFirst.json() as { jobs: Array<{ jobId: string }> }).jobs.map((j) => j.jobId), [first.job.jobId]);
+
+  const firstDownload = await fetch(`${origin}/api/artifacts/${encodeURIComponent(first.artifact.artifactId)}/download`, { headers });
+  assert.equal(firstDownload.status, 200);
+  assert.deepEqual(Buffer.from(await firstDownload.arrayBuffer()), first.bytes);
+
+  const channelResp = await fetch(`${origin}/api/native-channel/sessions/${encodeURIComponent(first.job.jobId)}`, { headers });
+  assert.equal(channelResp.status, 401);
+  const { NativeHostChannelService } = await import('../src/server/native-channel-service.ts');
+  const roStores = await initializeBoundServerStores({
+    dataRoot: root,
+    readOnly: true,
+    repository: new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' }),
+  });
+  const channelService = new NativeHostChannelService({
+    artifacts: roStores.artifactStore,
+    jobs: roStores.jobStore,
+    lookupCurrent: async () => null,
+    materializationWorkspace: path.join(root, 'native-workspace-v1'),
+  });
+  const channelStatus = await channelService.status(first.job.jobId);
+  assert.equal((channelStatus?.session as { sessionId?: string } | undefined)?.sessionId, sessionId);
+
+  const second = await seedJobAndArtifact(root, projectId, 'second');
+  const jobsAfterSecond = await fetch(`${origin}/api/render-jobs?projectId=${encodeURIComponent(projectId)}`, { headers });
+  assert.equal(jobsAfterSecond.status, 200);
+  const secondJobIds = (await jobsAfterSecond.json() as { jobs: Array<{ jobId: string }> }).jobs.map((j) => j.jobId).sort();
+  assert.deepEqual(secondJobIds, [first.job.jobId, second.job.jobId].sort());
+
+  const secondDownload = await fetch(`${origin}/api/artifacts/${encodeURIComponent(second.artifact.artifactId)}/download`, { headers });
+  assert.equal(secondDownload.status, 200);
+  assert.deepEqual(Buffer.from(await secondDownload.arrayBuffer()), second.bytes);
+
+  await chmodTreeRecursive(path.join(root, 'native-jobs-v1'), 0o500, 0o400);
+  await chmodTreeRecursive(path.join(root, 'artifacts-v1'), 0o500, 0o400);
+  assert.equal((await fetch(`${origin}/api/render-jobs?projectId=${encodeURIComponent(projectId)}`, { headers })).status, 200);
+  const roDownload = await fetch(`${origin}/api/artifacts/${encodeURIComponent(first.artifact.artifactId)}/download`, { headers });
+  assert.equal(roDownload.status, 200);
+  assert.deepEqual(Buffer.from(await roDownload.arrayBuffer()), first.bytes);
+  assert.equal((await fetch(`${origin}/api/health`, { headers })).status, 200);
+});
+
+test('read-only artifact download maps missing, corrupt, and unavailable store errors to 404, 409, and 503', async (t) => {
+  const { root, projectId } = await seedProjectRoot('folioweave-readonly-download-status-');
+  const seeded = await seedJobAndArtifact(root, projectId, 'integrity');
+  const { origin, headers } = await startReadOnlyTestServer(t, root);
+
+  const { chmod, writeFile } = await import('node:fs/promises');
+  const blobPath = path.join(root, 'artifacts-v1', 'objects', 'source', `${seeded.artifact.artifactId}.blob`);
+  await writeFile(blobPath, Buffer.from('corrupted-bytes', 'utf8'));
+  const corruptResp = await fetch(`${origin}/api/artifacts/${encodeURIComponent(seeded.artifact.artifactId)}/download`, { headers });
+  assert.equal(corruptResp.status, 409);
+
+  await chmod(path.join(root, 'artifacts-v1'), 0o755);
+  const unavailableResp = await fetch(`${origin}/api/artifacts/${encodeURIComponent(seeded.artifact.artifactId)}/download`, { headers });
+  assert.equal(unavailableResp.status, 503);
+});
+
+test('read-only job facade reads committed records past a torn journal tail without truncating disk', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'folioweave-readonly-torn-tail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const seeded = await seedJobAndArtifact(root, 'project-1', 'torn-tail');
+  const { appendFile, readFile } = await import('node:fs/promises');
+  const journalPath = path.join(root, 'native-jobs-v1', 'jobs.journal');
+  await appendFile(journalPath, '{"partial": true');
+  const beforeBytes = await readFile(journalPath);
+  const beforeEntries = (await readdir(path.join(root, 'native-jobs-v1'))).sort();
+
+  const repository = new ProjectRepository(path.join(root, 'projects-v1'), undefined, { accessMode: 'read-only' });
+  const { jobStore } = await initializeBoundServerStores({ dataRoot: root, readOnly: true, repository });
+
+  const jobs = await jobStore.list();
+  assert.deepEqual(jobs.map((j) => j.jobId), [seeded.job.jobId]);
+  assert.equal(jobStore.getRecoveryDiagnostics().length, 1);
+  assert.deepEqual(await readFile(journalPath), beforeBytes, 'read-only read must never truncate torn journal tail');
+  assert.deepEqual((await readdir(path.join(root, 'native-jobs-v1'))).sort(), beforeEntries, 'read-only read must never create sidecars');
+});
