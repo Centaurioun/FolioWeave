@@ -47,35 +47,360 @@ function isNameChar(code: number): boolean {
   return isNameStartChar(code) || isAsciiDigit(code) || code === 0x2d || code === 0x2e;
 }
 
-function throwSyntaxError(entryPath: string, reason: string, offset: number): never {
-  throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${entryPath}" malformed XML — ${reason} (offset ${offset}).`);
+interface DelimitedConstruct {
+  readonly delimiter: string;
+  readonly unclosedReason: string;
 }
 
-function throwDepthError(entryPath: string, effectiveDepth: number, maxDepth: number, offset: number): never {
-  throw new Error(
-    `GUVENLIK_IHLALI_XML_DEPTH: "${entryPath}" XML iç içe geçme derinliği sınırını aştı (${effectiveDepth} > ${maxDepth}, offset ${offset}).`,
-  );
-}
+const PI_CONSTRUCT: DelimitedConstruct = {
+  delimiter: '?>',
+  unclosedReason: 'içinde kapatılmamış XML işleme yönergesi tespit edildi',
+};
 
-function throwBangDeclarationError(xmlText: string, i: number, tokenStart: number, entryPath: string): never {
-  const len = xmlText.length;
-  let kwStart = i;
-  while (kwStart < len && isXmlWhitespace(xmlText.charCodeAt(kwStart))) kwStart += 1;
-  let kwEnd = kwStart;
-  while (kwEnd < len && isAsciiLetter(xmlText.charCodeAt(kwEnd))) kwEnd += 1;
+const COMMENT_CONSTRUCT: DelimitedConstruct = {
+  delimiter: '-->',
+  unclosedReason: 'içinde kapatılmamış XML yorumu tespit edildi',
+};
 
-  if (kwEnd > kwStart) {
-    const keyword = xmlText.slice(kwStart, kwEnd).toUpperCase();
-    const boundaryOk = kwEnd >= len || !isAsciiWordChar(xmlText.charCodeAt(kwEnd));
-    if (boundaryOk && FORBIDDEN_DTD_KEYWORDS.has(keyword)) {
-      throw new Error(
-        `GUVENLIK_IHLALI_XXE: "${entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi (offset ${tokenStart}).`,
+const CDATA_CONSTRUCT: DelimitedConstruct = {
+  delimiter: ']]>',
+  unclosedReason: 'içinde kapatılmamış CDATA bölümü tespit edildi',
+};
+
+type StateStepHandler = (session: XmlTokenizerSession) => void;
+
+class XmlTokenizerSession {
+  private readonly xmlText: string;
+  private readonly entryPath: string;
+  private readonly maxDepth: number;
+  private readonly len: number;
+  private readonly stack: string[] = [];
+
+  private state: XmlTokenizerState = 'TEXT';
+  private pos = 0;
+  private tokenStart = 0;
+  private tagNameStart = 0;
+  private currentTagName = '';
+  private sawAttrSpace = false;
+  private attrQuote = 0;
+  private attrQuoteStart = 0;
+  private maxObservedDepth = 0;
+
+  constructor(xmlText: string, options: XmlTokenizerOptions) {
+    this.xmlText = xmlText;
+    this.entryPath = options.entryPath;
+    this.maxDepth = options.maxDepth;
+    this.len = xmlText.length;
+  }
+
+  run(): XmlTokenizerResult {
+    while (this.pos < this.len) {
+      STATE_HANDLERS[this.state](this);
+    }
+    this.validateEndOfInput();
+    return { maxObservedDepth: this.maxObservedDepth };
+  }
+
+  private currentChar(): number {
+    return this.xmlText.charCodeAt(this.pos);
+  }
+
+  private skipWhile(predicate: (code: number) => boolean): number {
+    const start = this.pos;
+    while (this.pos < this.len && predicate(this.currentChar())) {
+      this.pos += 1;
+    }
+    return this.pos - start;
+  }
+
+  private failSyntax(reason: string, offset = this.pos): never {
+    throw new Error(`GUVENLIK_IHLALI_XML_SYNTAX: "${this.entryPath}" malformed XML — ${reason} (offset ${offset}).`);
+  }
+
+  private failDepth(effectiveDepth: number): never {
+    throw new Error(
+      `GUVENLIK_IHLALI_XML_DEPTH: "${this.entryPath}" XML iç içe geçme derinliği sınırını aştı (${effectiveDepth} > ${this.maxDepth}, offset ${this.tokenStart}).`,
+    );
+  }
+
+  private assertNotEof(reason: string): void {
+    if (this.pos >= this.len) {
+      this.failSyntax(reason, this.tokenStart);
+    }
+  }
+
+  private isAtCdataClose(): boolean {
+    return (
+      this.pos + 2 < this.len &&
+      this.xmlText.charCodeAt(this.pos + 1) === 0x5d &&
+      this.xmlText.charCodeAt(this.pos + 2) === 0x3e
+    );
+  }
+
+  private enterElement(isSelfClosing: boolean): void {
+    const effectiveDepth = this.stack.length + 1;
+    if (effectiveDepth > this.maxDepth) {
+      this.failDepth(effectiveDepth);
+    }
+    if (effectiveDepth > this.maxObservedDepth) {
+      this.maxObservedDepth = effectiveDepth;
+    }
+    if (!isSelfClosing) {
+      this.stack.push(this.currentTagName);
+    }
+  }
+
+  private consumeSelfClosingTag(): void {
+    if (this.pos + 1 >= this.len || this.xmlText.charCodeAt(this.pos + 1) !== 0x3e) {
+      this.failSyntax(`bozuk kendi kendini kapatan etiket <${this.currentTagName}/> tespit edildi`);
+    }
+    this.enterElement(true);
+    this.state = 'TEXT';
+    this.pos += 2;
+  }
+
+  private tryCloseOpeningTag(): boolean {
+    const ch = this.currentChar();
+    if (ch === 0x3e) {
+      this.enterElement(false);
+      this.state = 'TEXT';
+      this.pos += 1;
+      return true;
+    }
+    if (ch === 0x2f) {
+      this.consumeSelfClosingTag();
+      return true;
+    }
+    return false;
+  }
+
+  private enterBangConstruct(): void {
+    if (this.xmlText.startsWith('!--', this.pos)) {
+      this.state = 'COMMENT';
+      this.pos += 3;
+      return;
+    }
+    if (this.xmlText.startsWith('![CDATA[', this.pos)) {
+      this.state = 'CDATA';
+      this.pos += 8;
+      return;
+    }
+    this.state = 'BANG_DECL';
+    this.pos += 1;
+  }
+
+  consumeDelimited(construct: DelimitedConstruct): void {
+    const end = this.xmlText.indexOf(construct.delimiter, this.pos);
+    if (end === -1) {
+      this.failSyntax(construct.unclosedReason, this.tokenStart);
+    }
+    this.state = 'TEXT';
+    this.pos = end + construct.delimiter.length;
+  }
+
+  private popMatchingTag(closeName: string): void {
+    if (this.stack.length === 0) {
+      this.failSyntax(`eşleşmeyen XML kapanış etiketi </${closeName}> tespit edildi`, this.tokenStart);
+    }
+    const expected = this.stack.pop()!;
+    if (expected !== closeName) {
+      this.failSyntax(
+        `uyumsuz XML kapanış etiketi </${closeName}> tespit edildi (beklenen </${expected}>)`,
+        this.tokenStart,
       );
     }
   }
 
-  throwSyntaxError(entryPath, 'içinde izin verilmeyen XML bildirimi tespit edildi', tokenStart);
+  private extractBangKeyword(): string | null {
+    this.skipWhile(isXmlWhitespace);
+    const kwStart = this.pos;
+    this.skipWhile(isAsciiLetter);
+    if (this.pos === kwStart) {
+      return null;
+    }
+    const hasBoundary = this.pos >= this.len || !isAsciiWordChar(this.currentChar());
+    return hasBoundary ? this.xmlText.slice(kwStart, this.pos).toUpperCase() : null;
+  }
+
+  failBangDeclaration(): never {
+    const keyword = this.extractBangKeyword();
+    if (keyword !== null && FORBIDDEN_DTD_KEYWORDS.has(keyword)) {
+      throw new Error(
+        `GUVENLIK_IHLALI_XXE: "${this.entryPath}" içinde yasaklanmış XML DOCTYPE veya ENTITY bildirimi tespit edildi (offset ${this.tokenStart}).`,
+      );
+    }
+    this.failSyntax('içinde izin verilmeyen XML bildirimi tespit edildi', this.tokenStart);
+  }
+
+  stepText(): void {
+    const ch = this.currentChar();
+    if (ch === 0x3c) {
+      this.tokenStart = this.pos;
+      this.state = 'TAG_OPEN';
+      this.pos += 1;
+      return;
+    }
+    if (ch === 0x5d && this.isAtCdataClose()) {
+      this.failSyntax('metin içeriğinde geçersiz "]]>" dizisi tespit edildi');
+    }
+    this.pos += 1;
+  }
+
+  stepTagOpen(): void {
+    const ch = this.currentChar();
+    if (ch === 0x21) {
+      this.enterBangConstruct();
+      return;
+    }
+    if (ch === 0x3f) {
+      this.state = 'PI';
+      this.pos += 1;
+      return;
+    }
+    if (ch === 0x2f) {
+      this.state = 'CLOSING_TAG';
+      this.pos += 1;
+      return;
+    }
+    if (isNameStartChar(ch)) {
+      this.tagNameStart = this.pos;
+      this.state = 'TAG_NAME';
+      this.pos += 1;
+      return;
+    }
+    this.failSyntax('geçersiz XML etiket başlangıcı tespit edildi', this.tokenStart);
+  }
+
+  stepTagName(): void {
+    this.skipWhile(isNameChar);
+    this.currentTagName = this.xmlText.slice(this.tagNameStart, this.pos);
+    this.assertNotEof(`kapatılmamış XML açılış etiketi <${this.currentTagName}> tespit edildi`);
+    if (isXmlWhitespace(this.currentChar())) {
+      this.sawAttrSpace = true;
+      this.state = 'ATTR_SPACE';
+      this.pos += 1;
+      return;
+    }
+    if (this.tryCloseOpeningTag()) {
+      return;
+    }
+    this.failSyntax('etiket adında beklenmeyen karakter tespit edildi');
+  }
+
+  stepAttrSpace(): void {
+    if (this.skipWhile(isXmlWhitespace) > 0) {
+      this.sawAttrSpace = true;
+    }
+    this.assertNotEof(`kapatılmamış XML açılış etiketi <${this.currentTagName}> tespit edildi`);
+    if (this.tryCloseOpeningTag()) {
+      return;
+    }
+    if (!isNameStartChar(this.currentChar())) {
+      this.failSyntax('XML etiketi içinde beklenmeyen karakter tespit edildi');
+    }
+    if (!this.sawAttrSpace) {
+      this.failSyntax('XML nitelikleri arasında zorunlu boşluk eksik');
+    }
+    this.state = 'ATTR_NAME';
+    this.pos += 1;
+  }
+
+  stepAttrName(): void {
+    this.skipWhile(isNameChar);
+    this.skipWhile(isXmlWhitespace);
+    this.assertNotEof('kapatılmamış XML niteliği tespit edildi');
+    if (this.currentChar() !== 0x3d) {
+      this.failSyntax('XML niteliği sonrasında "=" bekleniyordu');
+    }
+    this.state = 'ATTR_EQ';
+    this.pos += 1;
+  }
+
+  stepAttrEq(): void {
+    this.skipWhile(isXmlWhitespace);
+    this.assertNotEof('kapatılmamış XML nitelik değeri tespit edildi');
+    const ch = this.currentChar();
+    if (ch !== 0x22 && ch !== 0x27) {
+      this.failSyntax('XML nitelik değeri tırnak içine alınmamış');
+    }
+    this.attrQuote = ch;
+    this.attrQuoteStart = this.pos;
+    this.state = 'ATTR_VALUE_QUOTED';
+    this.pos += 1;
+  }
+
+  stepAttrValueQuoted(): void {
+    while (this.pos < this.len) {
+      const ch = this.currentChar();
+      if (ch === this.attrQuote) {
+        this.sawAttrSpace = false;
+        this.state = 'ATTR_SPACE';
+        this.pos += 1;
+        return;
+      }
+      if (ch === 0x3c) {
+        this.failSyntax('XML nitelik değeri içinde ham "<" karakteri yasaktır');
+      }
+      this.pos += 1;
+    }
+  }
+
+  stepClosingTag(): void {
+    if (!isNameStartChar(this.currentChar())) {
+      this.failSyntax('bozuk XML kapanış etiketi tespit edildi', this.tokenStart);
+    }
+    const closeNameStart = this.pos;
+    this.pos += 1;
+    this.skipWhile(isNameChar);
+    const closeName = this.xmlText.slice(closeNameStart, this.pos);
+    this.skipWhile(isXmlWhitespace);
+    this.assertNotEof(`kapatılmamış XML kapanış etiketi </${closeName}> tespit edildi`);
+    if (this.currentChar() !== 0x3e) {
+      this.failSyntax(`bozuk XML kapanış etiketi </${closeName}> tespit edildi`);
+    }
+    this.popMatchingTag(closeName);
+    this.state = 'TEXT';
+    this.pos += 1;
+  }
+
+  stepPi(): void {
+    if (!isNameStartChar(this.currentChar())) {
+      this.failSyntax('bozuk XML işleme yönergesi tespit edildi', this.tokenStart);
+    }
+    this.consumeDelimited(PI_CONSTRUCT);
+  }
+
+  private validateEndOfInput(): void {
+    if (this.state === 'ATTR_VALUE_QUOTED') {
+      this.failSyntax('kapatılmamış XML nitelik tırnağı tespit edildi', this.attrQuoteStart);
+    }
+    if (this.state === 'BANG_DECL') {
+      this.failBangDeclaration();
+    }
+    if (this.state !== 'TEXT') {
+      this.failSyntax(`beklenmeyen dosya sonu (${this.state}) tespit edildi`, this.tokenStart);
+    }
+    if (this.stack.length > 0) {
+      const unclosed = this.stack[this.stack.length - 1]!;
+      this.failSyntax(`kapatılmamış XML etiketi <${unclosed}> tespit edildi`, this.len);
+    }
+  }
 }
+
+const STATE_HANDLERS: Readonly<Record<XmlTokenizerState, StateStepHandler>> = {
+  TEXT: (session) => session.stepText(),
+  TAG_OPEN: (session) => session.stepTagOpen(),
+  TAG_NAME: (session) => session.stepTagName(),
+  ATTR_SPACE: (session) => session.stepAttrSpace(),
+  ATTR_NAME: (session) => session.stepAttrName(),
+  ATTR_EQ: (session) => session.stepAttrEq(),
+  ATTR_VALUE_QUOTED: (session) => session.stepAttrValueQuoted(),
+  CLOSING_TAG: (session) => session.stepClosingTag(),
+  PI: (session) => session.stepPi(),
+  COMMENT: (session) => session.consumeDelimited(COMMENT_CONSTRUCT),
+  CDATA: (session) => session.consumeDelimited(CDATA_CONSTRUCT),
+  BANG_DECL: (session) => session.failBangDeclaration(),
+};
 
 /**
  * Single-pass, zero-dependency XML 1.0 streaming tokenizer state machine.
@@ -87,274 +412,5 @@ export function tokenizeAndValidateXmlStructure(
   xmlText: string,
   options: XmlTokenizerOptions,
 ): XmlTokenizerResult {
-  const { entryPath, maxDepth } = options;
-  const len = xmlText.length;
-  const stack: string[] = [];
-
-  let state: XmlTokenizerState = 'TEXT';
-  let i = 0;
-  let tokenStart = 0;
-  let tagNameStart = 0;
-  let currentTagName = '';
-  let sawAttrSpace = false;
-  let attrQuote = 0;
-  let attrQuoteStart = 0;
-  let maxObservedDepth = 0;
-
-  const enterElement = (isSelfClosing: boolean): void => {
-    const effectiveDepth = stack.length + 1;
-    if (effectiveDepth > maxDepth) {
-      throwDepthError(entryPath, effectiveDepth, maxDepth, tokenStart);
-    }
-    if (effectiveDepth > maxObservedDepth) {
-      maxObservedDepth = effectiveDepth;
-    }
-    if (!isSelfClosing) {
-      stack.push(currentTagName);
-    }
-  };
-
-  while (i < len) {
-    switch (state) {
-      case 'TEXT': {
-        const ch = xmlText.charCodeAt(i);
-        if (ch === 0x3c) {
-          tokenStart = i;
-          state = 'TAG_OPEN';
-          i += 1;
-        } else if (
-          ch === 0x5d &&
-          i + 2 < len &&
-          xmlText.charCodeAt(i + 1) === 0x5d &&
-          xmlText.charCodeAt(i + 2) === 0x3e
-        ) {
-          throwSyntaxError(entryPath, 'metin içeriğinde geçersiz "]]>" dizisi tespit edildi', i);
-        } else {
-          i += 1;
-        }
-        break;
-      }
-
-      case 'TAG_OPEN': {
-        const ch = xmlText.charCodeAt(i);
-        if (ch === 0x21) {
-          if (xmlText.startsWith('!--', i)) {
-            state = 'COMMENT';
-            i += 3;
-          } else if (xmlText.startsWith('![CDATA[', i)) {
-            state = 'CDATA';
-            i += 8;
-          } else {
-            state = 'BANG_DECL';
-            i += 1;
-          }
-        } else if (ch === 0x3f) {
-          state = 'PI';
-          i += 1;
-        } else if (ch === 0x2f) {
-          state = 'CLOSING_TAG';
-          i += 1;
-        } else if (isNameStartChar(ch)) {
-          tagNameStart = i;
-          state = 'TAG_NAME';
-          i += 1;
-        } else {
-          throwSyntaxError(entryPath, 'geçersiz XML etiket başlangıcı tespit edildi', tokenStart);
-        }
-        break;
-      }
-
-      case 'TAG_NAME': {
-        while (i < len && isNameChar(xmlText.charCodeAt(i))) i += 1;
-        currentTagName = xmlText.slice(tagNameStart, i);
-        if (i >= len) {
-          throwSyntaxError(entryPath, `kapatılmamış XML açılış etiketi <${currentTagName}> tespit edildi`, tokenStart);
-        }
-        const ch = xmlText.charCodeAt(i);
-        if (isXmlWhitespace(ch)) {
-          sawAttrSpace = true;
-          state = 'ATTR_SPACE';
-          i += 1;
-        } else if (ch === 0x3e) {
-          enterElement(false);
-          state = 'TEXT';
-          i += 1;
-        } else if (ch === 0x2f) {
-          if (i + 1 >= len || xmlText.charCodeAt(i + 1) !== 0x3e) {
-            throwSyntaxError(entryPath, `bozuk kendi kendini kapatan etiket <${currentTagName}/> tespit edildi`, i);
-          }
-          enterElement(true);
-          state = 'TEXT';
-          i += 2;
-        } else {
-          throwSyntaxError(entryPath, `etiket adında beklenmeyen karakter tespit edildi`, i);
-        }
-        break;
-      }
-
-      case 'ATTR_SPACE': {
-        while (i < len && isXmlWhitespace(xmlText.charCodeAt(i))) {
-          sawAttrSpace = true;
-          i += 1;
-        }
-        if (i >= len) {
-          throwSyntaxError(entryPath, `kapatılmamış XML açılış etiketi <${currentTagName}> tespit edildi`, tokenStart);
-        }
-        const ch = xmlText.charCodeAt(i);
-        if (ch === 0x3e) {
-          enterElement(false);
-          state = 'TEXT';
-          i += 1;
-        } else if (ch === 0x2f) {
-          if (i + 1 >= len || xmlText.charCodeAt(i + 1) !== 0x3e) {
-            throwSyntaxError(entryPath, `bozuk kendi kendini kapatan etiket <${currentTagName}/> tespit edildi`, i);
-          }
-          enterElement(true);
-          state = 'TEXT';
-          i += 2;
-        } else if (isNameStartChar(ch)) {
-          if (!sawAttrSpace) {
-            throwSyntaxError(entryPath, 'XML nitelikleri arasında zorunlu boşluk eksik', i);
-          }
-          state = 'ATTR_NAME';
-          i += 1;
-        } else {
-          throwSyntaxError(entryPath, 'XML etiketi içinde beklenmeyen karakter tespit edildi', i);
-        }
-        break;
-      }
-
-      case 'ATTR_NAME': {
-        while (i < len && isNameChar(xmlText.charCodeAt(i))) i += 1;
-        while (i < len && isXmlWhitespace(xmlText.charCodeAt(i))) i += 1;
-        if (i >= len) {
-          throwSyntaxError(entryPath, 'kapatılmamış XML niteliği tespit edildi', tokenStart);
-        }
-        if (xmlText.charCodeAt(i) !== 0x3d) {
-          throwSyntaxError(entryPath, 'XML niteliği sonrasında "=" bekleniyordu', i);
-        }
-        state = 'ATTR_EQ';
-        i += 1;
-        break;
-      }
-
-      case 'ATTR_EQ': {
-        while (i < len && isXmlWhitespace(xmlText.charCodeAt(i))) i += 1;
-        if (i >= len) {
-          throwSyntaxError(entryPath, 'kapatılmamış XML nitelik değeri tespit edildi', tokenStart);
-        }
-        const ch = xmlText.charCodeAt(i);
-        if (ch === 0x22 || ch === 0x27) {
-          attrQuote = ch;
-          attrQuoteStart = i;
-          state = 'ATTR_VALUE_QUOTED';
-          i += 1;
-        } else {
-          throwSyntaxError(entryPath, 'XML nitelik değeri tırnak içine alınmamış', i);
-        }
-        break;
-      }
-
-      case 'ATTR_VALUE_QUOTED': {
-        while (i < len) {
-          const ch = xmlText.charCodeAt(i);
-          if (ch === attrQuote) {
-            sawAttrSpace = false;
-            state = 'ATTR_SPACE';
-            i += 1;
-            break;
-          }
-          if (ch === 0x3c) {
-            throwSyntaxError(entryPath, 'XML nitelik değeri içinde ham "<" karakteri yasaktır', i);
-          }
-          i += 1;
-        }
-        break;
-      }
-
-      case 'CLOSING_TAG': {
-        if (!isNameStartChar(xmlText.charCodeAt(i))) {
-          throwSyntaxError(entryPath, 'bozuk XML kapanış etiketi tespit edildi', tokenStart);
-        }
-        const closeNameStart = i;
-        i += 1;
-        while (i < len && isNameChar(xmlText.charCodeAt(i))) i += 1;
-        const closeName = xmlText.slice(closeNameStart, i);
-        while (i < len && isXmlWhitespace(xmlText.charCodeAt(i))) i += 1;
-        if (i >= len) {
-          throwSyntaxError(entryPath, `kapatılmamış XML kapanış etiketi </${closeName}> tespit edildi`, tokenStart);
-        }
-        if (xmlText.charCodeAt(i) !== 0x3e) {
-          throwSyntaxError(entryPath, `bozuk XML kapanış etiketi </${closeName}> tespit edildi`, i);
-        }
-        if (stack.length === 0) {
-          throwSyntaxError(entryPath, `eşleşmeyen XML kapanış etiketi </${closeName}> tespit edildi`, tokenStart);
-        }
-        const expected = stack.pop()!;
-        if (expected !== closeName) {
-          throwSyntaxError(
-            entryPath,
-            `uyumsuz XML kapanış etiketi </${closeName}> tespit edildi (beklenen </${expected}>)`,
-            tokenStart,
-          );
-        }
-        state = 'TEXT';
-        i += 1;
-        break;
-      }
-
-      case 'PI': {
-        if (!isNameStartChar(xmlText.charCodeAt(i))) {
-          throwSyntaxError(entryPath, 'bozuk XML işleme yönergesi tespit edildi', tokenStart);
-        }
-        const end = xmlText.indexOf('?>', i);
-        if (end === -1) {
-          throwSyntaxError(entryPath, 'içinde kapatılmamış XML işleme yönergesi tespit edildi', tokenStart);
-        }
-        state = 'TEXT';
-        i = end + 2;
-        break;
-      }
-
-      case 'COMMENT': {
-        const end = xmlText.indexOf('-->', i);
-        if (end === -1) {
-          throwSyntaxError(entryPath, 'içinde kapatılmamış XML yorumu tespit edildi', tokenStart);
-        }
-        state = 'TEXT';
-        i = end + 3;
-        break;
-      }
-
-      case 'CDATA': {
-        const end = xmlText.indexOf(']]>', i);
-        if (end === -1) {
-          throwSyntaxError(entryPath, 'içinde kapatılmamış CDATA bölümü tespit edildi', tokenStart);
-        }
-        state = 'TEXT';
-        i = end + 3;
-        break;
-      }
-
-      case 'BANG_DECL': {
-        throwBangDeclarationError(xmlText, i, tokenStart, entryPath);
-      }
-    }
-  }
-
-  if (state === 'ATTR_VALUE_QUOTED') {
-    throwSyntaxError(entryPath, 'kapatılmamış XML nitelik tırnağı tespit edildi', attrQuoteStart);
-  }
-  if (state === 'BANG_DECL') {
-    throwBangDeclarationError(xmlText, i, tokenStart, entryPath);
-  }
-  if (state !== 'TEXT') {
-    throwSyntaxError(entryPath, `beklenmeyen dosya sonu (${state}) tespit edildi`, tokenStart);
-  }
-  if (stack.length > 0) {
-    const unclosed = stack[stack.length - 1]!;
-    throwSyntaxError(entryPath, `kapatılmamış XML etiketi <${unclosed}> tespit edildi`, len);
-  }
-
-  return { maxObservedDepth };
+  return new XmlTokenizerSession(xmlText, options).run();
 }
