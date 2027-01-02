@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -227,6 +227,12 @@ function createExdevError(): NodeJS.ErrnoException {
   return error;
 }
 
+async function replaceFileWithNewInode(targetPath: string, bytes: Buffer, tempDir: string): Promise<void> {
+  const stagingPath = path.join(tempDir, `replace-${randomUUID()}`);
+  await writeFile(stagingPath, bytes, { mode: 0o600 });
+  await rename(stagingPath, targetPath);
+}
+
 test('orphan quarantine rolls back moved blobs and removes empty target dirs on mid-loop failure', async (t) => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'fw-q-rollback-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -285,8 +291,7 @@ test('EXDEV copyAcrossDevicesAndUnlink removes destPath on hash mismatch and pos
       fault: async (event) => {
         if (event.point === 'force-exdev-on-rename') throw createExdevError();
         if (event.point !== 'after-exdev-copy-before-source-check') return;
-        await rm(inoOrphan.blobPath);
-        await writeFile(inoOrphan.blobPath, Buffer.from('cccc3333'), { mode: 0o600 });
+        await replaceFileWithNewInode(inoOrphan.blobPath, Buffer.from('cccc3333'), root);
       },
     }),
     /Orphan artifact changed during quarantine copy/,
@@ -358,8 +363,7 @@ test('manifest drift and application-restore-state-v1.json abort quarantine befo
       fault: async (event) => {
         if (event.point !== 'before-manifest-reverify') return;
         const current = await readFile(manifestPath);
-        await rm(manifestPath);
-        await writeFile(manifestPath, current, { mode: 0o600 });
+        await replaceFileWithNewInode(manifestPath, current, root);
       },
     }),
     /Artifact manifest changed before orphan quarantine move execution/,
